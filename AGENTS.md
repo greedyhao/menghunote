@@ -1250,9 +1250,11 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   筛选器结构化构建（属性选择器带搜索 / 12 种操作符 / 组合器 / 按属性的值选择器 /
   列表可滚动，不手写条件）；cards/list 真实只读布局；表头吸顶、分组折叠、列宽拖拽、
   列头 `ⓘ` 菜单、表头拖拽换列；kanban 分组列 + 拖拽改分组；**视图管理（新建/复制/删除/
-  类型切换/＋看板）+ groupBy/limit 配置 UI**；`.base` 导出为 `<标题>.base` 原始 YAML；
-  app `bases` lib **126 passed** + `headless_bases` **25 passed**，fmt/clippy 干净；
-  列宽只保存在本会话（不写 `.base`）；重命名/summaries UI 与 `.base` 导入/差分待做。
+  类型切换/＋看板/重命名）+ groupBy/summaries/limit 配置 UI**；视图下拉搜索/布局图标/
+  ＋添加 4 种布局 + 配置视图（名称/布局/行高/默认/复制/删除）+ 右键列头菜单（隐藏列/汇总…/
+  排序 A→Z/Z→A/清除排序/编辑属性…，汇总按列；ⓘ 仅视觉提示）；`.base` 导出为 `<标题>.base` 原始 YAML；
+  app `bases` lib **189 passed** + `headless_bases` **29 passed**，fmt/clippy 干净；
+  列宽/行高/默认视图只保存在本会话（不写 `.base`）；M4 已完成，`.base` 导入/差分待做。
   **M4 起未做**：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
   导入导出互操作、真实社区 `.base` 差分；用户文档/差异清单定稿、性能 smoke。
 

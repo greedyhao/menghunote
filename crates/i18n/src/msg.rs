@@ -216,6 +216,14 @@ define_messages! {
         SORT_DESC = "bases.sort.desc";
         SORT_EMPTY = "bases.sort.empty";
         // 列头 ⓘ 菜单项。
+        COLUMN_HIDE = "bases.column.hide";
+        COLUMN_SUMMARIES = "bases.column.summaries";
+        COLUMN_SUMMARIES_CURRENT = "bases.column.summaries_current";
+        COLUMN_SUMMARY_NONE = "bases.column.summary_none";
+        COLUMN_SORT_ASC = "bases.column.sort_asc";
+        COLUMN_SORT_DESC = "bases.column.sort_desc";
+        COLUMN_CLEAR_SORT = "bases.column.clear_sort";
+        COLUMN_EDIT_PROPERTIES = "bases.column.edit_properties";
         HEADER_SORT_ASC = "bases.header.sort_asc";
         HEADER_SORT_DESC = "bases.header.sort_desc";
         HEADER_CLEAR_SORT = "bases.header.clear_sort";
@@ -228,15 +236,29 @@ define_messages! {
         ACTION_GROUP = "bases.action.group";
         ACTION_FILTER = "bases.action.filter";
         ACTION_PROPERTIES = "bases.action.properties";
+        ACTION_SUMMARIES = "bases.action.summaries";
         ACTION_SEARCH = "bases.action.search";
         ACTION_NEW_NOTE = "bases.action.new_note";
         PANEL_VIEW = "bases.panel.view";
         PANEL_SORT = "bases.panel.sort";
         PANEL_GROUP = "bases.panel.group";
-        // 视图管理。
+        PANEL_SUMMARIES = "bases.panel.summaries";
+        // 视图管理 / 视图下拉 / 配置视图面板。
         VIEW_ADD = "bases.view.add";
-        VIEW_ADD_KANBAN = "bases.view.add_kanban";
-        VIEW_TYPE = "bases.view.type";
+        VIEW_SEARCH_PLACEHOLDER = "bases.view.search_placeholder";
+        VIEW_SEARCH_EMPTY = "bases.view.search_empty";
+        VIEW_CONFIG = "bases.view.config";
+        VIEW_NAME = "bases.view.name";
+        VIEW_LAYOUT = "bases.view.layout";
+        VIEW_ROW_HEIGHT = "bases.view.row_height";
+        VIEW_ROW_HEIGHT_LOW = "bases.view.row_height.low";
+        VIEW_ROW_HEIGHT_MEDIUM = "bases.view.row_height.medium";
+        VIEW_ROW_HEIGHT_HIGH = "bases.view.row_height.high";
+        VIEW_DEFAULT = "bases.view.default";
+        VIEW_RENAME = "bases.view.rename";
+        VIEW_RENAME_EMPTY = "bases.view.rename_empty";
+        VIEW_RENAME_TOO_LONG = "bases.view.rename_too_long";
+        VIEW_RENAME_DUPLICATE = "bases.view.rename_duplicate";
         VIEW_DUPLICATE = "bases.view.duplicate";
         VIEW_DELETE = "bases.view.delete";
         PANEL_FILTER = "bases.panel.filter";
@@ -253,6 +275,10 @@ define_messages! {
         GROUP_LIMIT_NONE = "bases.group.limit_none";
         GROUP_CYCLE_HINT = "bases.group.cycle_hint";
         GROUP_READ_ONLY = "bases.group.read_only";
+        SUMMARY_ADD = "bases.summary.add";
+        SUMMARY_EMPTY = "bases.summary.empty";
+        SUMMARY_NO_COLUMN = "bases.summary.no_column";
+        SUMMARY_HINT = "bases.summary.hint";
         SEARCH_HINT = "bases.search.hint";
 
         // ---- 结构化筛选器（组合器 / 属性 / 操作符 / 值）----

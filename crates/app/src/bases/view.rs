@@ -7,7 +7,9 @@
 //! - **工具条第一行**（`base-toolbar`）：视图选择器（`base-view-selector`，`视图 N ⌄` /
 //!   当前视图名）、结果计数（`base-result-count`，`N 个结果`）、右侧动作
 //!   （排序 / 分组 / 筛选 / 属性 / 搜索 / 新建）；
-//! - **内联面板**（工具条下方，同一时间只开一个）：View（视图列表 + 「编辑源码」）、
+//! - **内联面板**（工具条下方，同一时间只开一个）：View（**视图下拉**：搜索 + 视图列表 +
+//!   「＋ 添加视图」4 种布局 + 「编辑源码」；当前项右侧 `›` 进入**配置视图**子页面：
+//!   名称 / 布局 / 行高 / ⋮ 菜单）、
 //!   Sort（当前排序：属性 + 方向切换 + 删除；添加输入；清除）、Group（`groupBy` 只读 +
 //!   「分组编辑请用源码模式」）、Filter（**结构化构建器**：组合器 + 条件行
 //!   「属性 → 操作符 → 值」+ 「＋ 添加筛选器」；属性弹层带搜索与文件/笔记属性/公式分组，
@@ -51,6 +53,13 @@
 //! `base-view` / `base-toolbar` / `base-view-selector` / `base-result-count` /
 //! `base-action-{sort,group,filter,properties,search,new-note}` /
 //! `base-panel-{view,sort,group,filter,properties,search}` / `base-tab-{i}` /
+//! `base-view-search` / `base-view-config-open` / `base-view-add` /
+//! `base-view-add-{table,cards,list,kanban}` / `base-view-config` /
+//! `base-view-config-back` / `base-view-config-menu` / `base-view-config-close` /
+//! `base-view-layout` / `base-view-layout-{type}` / `base-view-row-height` /
+//! `base-view-row-height-{low,medium,high}` / `base-view-menu-default` /
+//! `base-view-menu-duplicate` / `base-view-menu-delete` /
+//! `base-view-rename` / `base-view-rename-input` / `base-view-rename-error` /
 //! `base-sort-row-{property}` / `base-sort-direction-{property}` /
 //! `base-sort-remove-{property}` / `base-sort-add` / `base-sort-input` / `base-sort-clear` /
 //! `base-order-row-{index}` / `base-order-up-{index}` / `base-order-down-{index}` /
@@ -82,11 +91,12 @@ use menghunote_bases_query::{
 };
 use menghunote_i18n::{msg, t, t_with};
 
-use super::model::{BaseDocument, BaseMode};
-use super::table_ui::{
-    header_menu_items, reorder_order, ColumnWidths, GroupCollapse, HeaderMenuItem,
+use super::column_menu::{
+    column_menu_items, summary_choices, ColumnMenuItem, ColumnMenuState, SummaryChoice,
 };
-use super::view_manage::ViewTypeOption;
+use super::model::{BaseDocument, BaseMode};
+use super::table_ui::{reorder_order, ColumnWidths, GroupCollapse};
+use super::view_manage::{ViewTypeOption, MAX_VIEW_NAME_CHARS};
 use crate::sidebar_rename::{RenameEvent, RenameInput};
 
 /// 工具条展开的内联面板（同一时间只开一个；再点同一动作收起）。
@@ -104,6 +114,55 @@ pub enum BasePanel {
     Properties,
     /// 搜索（客户端临时过滤，不写回）。
     Search,
+}
+
+/// 视图行高（**会话内 UI 状态**，不写回 `.base`）。
+///
+/// 只作用于表格行与列表行；看板卡片 / 卡片视图不受影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowHeight {
+    /// 低（24 逻辑像素，默认）。
+    #[default]
+    Low,
+    /// 中（32 逻辑像素）。
+    Medium,
+    /// 高（40 逻辑像素）。
+    High,
+}
+
+impl RowHeight {
+    /// 下拉顺序（低 → 中 → 高）。
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    /// 稳定标识（`base-view-row-height-{id}` 的后缀；不随语言变化）。
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// 行高（逻辑像素）：低 24 / 中 32 / 高 40。
+    #[must_use]
+    pub const fn height(self) -> f32 {
+        match self {
+            Self::Low => 24.0,
+            Self::Medium => 32.0,
+            Self::High => 40.0,
+        }
+    }
+
+    /// 当前语言标签（低 / 中 / 高）。
+    #[must_use]
+    pub fn label(self) -> String {
+        t(match self {
+            Self::Low => msg::bases::VIEW_ROW_HEIGHT_LOW,
+            Self::Medium => msg::bases::VIEW_ROW_HEIGHT_MEDIUM,
+            Self::High => msg::bases::VIEW_ROW_HEIGHT_HIGH,
+        })
+    }
 }
 
 /// 视图事件（宿主 `AppShell` 消费；视图本身不写库）。
@@ -687,6 +746,10 @@ pub struct BaseSnapshot {
     pub column_widths: Vec<(String, f32)>,
     /// 已折叠的分组 key。
     pub collapsed_groups: Vec<String>,
+    /// 会话内行高（**不写回** `.base`）。
+    pub row_height: RowHeight,
+    /// 会话内默认视图下标（`None` = 未指定；**不写回** `.base`）。
+    pub default_view: Option<usize>,
 }
 
 /// kanban 列快照（诊断 / headless 断言用）。
@@ -746,6 +809,32 @@ pub struct BaseView {
     panel_draft: String,
     /// 输入框事件订阅（重建输入框时替换，旧订阅随 drop 失效）。
     _panel_events: Option<Subscription>,
+    /// 当前视图行内重命名输入框（`None` = 未进入重命名态）。
+    view_rename_input: Option<Entity<RenameInput>>,
+    /// 重命名输入框事件订阅（重建输入框时替换，旧订阅随 drop 失效）。
+    _view_rename_events: Option<Subscription>,
+    /// 重命名校验错误（失败时保持输入态并显示提示；`None` = 无错误）。
+    view_rename_error: Option<ViewRenameError>,
+    /// 视图下拉搜索词（按名称过滤；**不写回** `.base`）。
+    view_search: String,
+    /// 视图下拉搜索输入框（`None` = 未展开；面板关闭时丢弃）。
+    view_search_input: Option<Entity<RenameInput>>,
+    /// 视图下拉搜索输入框事件订阅（重建输入框时替换，旧订阅随 drop 失效）。
+    _view_search_events: Option<Subscription>,
+    /// 「＋ 添加视图」布局菜单是否展开。
+    view_add_menu: bool,
+    /// 配置视图面板是否打开（视图下拉的子页面）。
+    view_config_open: bool,
+    /// 配置视图 ⋮ 菜单是否展开。
+    view_config_menu: bool,
+    /// 配置视图「布局」下拉是否展开。
+    view_layout_menu: bool,
+    /// 配置视图「行高」下拉是否展开。
+    view_row_height_menu: bool,
+    /// 会话内行高（不写回 `.base`）。
+    row_height: RowHeight,
+    /// 会话内默认视图下标（不写回 `.base`）。
+    default_view: Option<usize>,
     /// 客户端搜索词（**不写回**；空串 = 不过滤）。
     search: String,
     /// 结构化筛选条件（可编辑形态；只读形态为空）。
@@ -782,8 +871,122 @@ pub struct BaseView {
     column_resize: Option<ColumnResize>,
     /// 分组折叠集合（默认全部展开）。
     group_collapse: GroupCollapse,
-    /// 当前展开的列头 ⓘ 菜单（列表达式）。
-    header_menu: Option<String>,
+    /// 列头菜单状态（表达式 + 汇总子菜单）。
+    column_menu: ColumnMenuState,
+}
+
+impl BaseView {
+    /// 打开/关闭列头菜单（`expr` 为列表达式）。
+    pub fn toggle_column_menu(&mut self, expr: &str, cx: &mut Context<Self>) {
+        if self.column_menu.expr() == Some(expr) {
+            self.column_menu.close();
+        } else {
+            self.column_menu.open(expr);
+        }
+        cx.notify();
+    }
+
+    /// 关闭列头菜单。
+    pub fn close_column_menu(&mut self, cx: &mut Context<Self>) {
+        self.column_menu.close();
+        cx.notify();
+    }
+
+    /// 执行列头菜单项（操作当前打开的列）。
+    pub fn apply_column_menu_item(&mut self, item: ColumnMenuItem, cx: &mut Context<Self>) {
+        let Some(expr) = self.column_menu.expr().map(str::to_owned) else {
+            return;
+        };
+        match item {
+            ColumnMenuItem::HideColumn => {
+                if let Some(index) = self
+                    .current_order()
+                    .iter()
+                    .position(|candidate| candidate == &expr)
+                {
+                    self.remove_column(index, cx);
+                }
+            }
+            ColumnMenuItem::Summaries => {
+                self.column_menu.open_summary_submenu();
+                cx.notify();
+                return;
+            }
+            ColumnMenuItem::SortAsc | ColumnMenuItem::SortDesc => {
+                let mut sort = self.document.sort_specs().to_vec();
+                let direction = if item == ColumnMenuItem::SortAsc {
+                    SortDirection::Asc
+                } else {
+                    SortDirection::Desc
+                };
+                if let Some(spec) = sort.iter_mut().find(|spec| spec.property == expr) {
+                    spec.direction = direction;
+                } else {
+                    sort.push(SortSpec {
+                        property: expr.clone(),
+                        direction,
+                    });
+                }
+                self.emit_sort(sort, cx);
+            }
+            ColumnMenuItem::ClearSort => {
+                let sort: Vec<SortSpec> = self
+                    .document
+                    .sort_specs()
+                    .iter()
+                    .filter(|spec| spec.property != expr)
+                    .cloned()
+                    .collect();
+                self.emit_sort(sort, cx);
+            }
+            ColumnMenuItem::EditProperties => {
+                self.column_menu.close();
+                self.toggle_panel(BasePanel::Properties, cx);
+                return;
+            }
+        }
+        self.column_menu.close();
+        cx.notify();
+    }
+
+    /// 设置/清除某列的汇总（`None` = 删除该列汇总）。
+    pub fn set_summary(
+        &mut self,
+        expr: &str,
+        choice: Option<SummaryChoice>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let mut summaries = view.summaries.clone();
+        match choice {
+            Some(choice) => {
+                summaries.insert(expr.to_owned(), choice.display().to_owned());
+            }
+            None => {
+                summaries.remove(expr);
+            }
+        }
+        self.emit_doc_change(
+            ViewDocChange::SetSummaries {
+                index: self.document.view_index(),
+                summaries,
+            },
+            cx,
+        );
+        self.column_menu.close();
+        cx.notify();
+    }
+
+    /// 当前列的汇总表达式（无汇总 / 无视图时为 `None`）。
+    #[must_use]
+    pub fn summary_expression(&self, expr: &str) -> Option<&str> {
+        self.document
+            .view()
+            .and_then(|view| view.summaries.get(expr))
+            .map(String::as_str)
+    }
 }
 
 impl BaseView {
@@ -797,6 +1000,19 @@ impl BaseView {
             panel_input: None,
             panel_draft: String::new(),
             _panel_events: None,
+            view_rename_input: None,
+            _view_rename_events: None,
+            view_rename_error: None,
+            view_search: String::new(),
+            view_search_input: None,
+            _view_search_events: None,
+            view_add_menu: false,
+            view_config_open: false,
+            view_config_menu: false,
+            view_layout_menu: false,
+            view_row_height_menu: false,
+            row_height: RowHeight::default(),
+            default_view: None,
             search: String::new(),
             filter_conditions,
             filter_combinator,
@@ -815,7 +1031,7 @@ impl BaseView {
             column_widths: ColumnWidths::new(),
             column_resize: None,
             group_collapse: GroupCollapse::new(),
-            header_menu: None,
+            column_menu: ColumnMenuState::default(),
         }
     }
 
@@ -830,6 +1046,20 @@ impl BaseView {
     /// 结构化筛选状态与属性目录按新文档重新解析；弹层/值编辑在下标越界时收起。
     pub fn replace_document(&mut self, document: BaseDocument, cx: &mut Context<Self>) {
         self.document = document;
+        // 写回 / 外部重载后旧输入框与订阅都必须丢弃：它属于上一份文档，留着会悬挂。
+        self.close_view_rename_input();
+        // 视图下拉的搜索词与子菜单属于上一份视图集合，重载后一律收起。
+        self.reset_view_dropdown();
+        if self
+            .default_view
+            .is_some_and(|index| index >= self.document.views().len())
+        {
+            self.default_view = None;
+        }
+        // 视图下拉仍展开时重建搜索框（旧实体已随重置丢弃，否则搜索不可用）。
+        if self.panel == Some(BasePanel::View) {
+            self.rebuild_view_search_input(cx);
+        }
         let (combinator, conditions, editable) = parse_filter_state(&self.document);
         self.filter_combinator = combinator;
         self.filter_conditions = conditions;
@@ -983,6 +1213,8 @@ impl BaseView {
                         .collect()
                 })
                 .unwrap_or_default(),
+            row_height: self.row_height,
+            default_view: self.default_view,
         }
     }
 
@@ -1035,16 +1267,6 @@ impl BaseView {
         self.column_widths.width(expr)
     }
 
-    /// 展开/收起列头 ⓘ 菜单。
-    pub fn toggle_header_menu(&mut self, expr: &str, cx: &mut Context<Self>) {
-        if self.header_menu.as_deref() == Some(expr) {
-            self.header_menu = None;
-        } else {
-            self.header_menu = Some(expr.to_owned());
-        }
-        cx.notify();
-    }
-
     /// 当前 `order`（为空时回退到当前列表达式），供表头拖拽换列。
     fn current_order(&self) -> Vec<String> {
         let order = self
@@ -1080,58 +1302,7 @@ impl BaseView {
             return;
         }
         self.emit_order(reorder_order(&order, from_index, to_index), cx);
-        self.header_menu = None;
-    }
-
-    /// 执行列头 ⓘ 菜单项（操作 `header_menu` 当前指向的列）。
-    pub fn apply_header_menu_item(&mut self, item: HeaderMenuItem, cx: &mut Context<Self>) {
-        let Some(expr) = self.header_menu.clone() else {
-            return;
-        };
-        match item {
-            HeaderMenuItem::SortAsc | HeaderMenuItem::SortDesc => {
-                let mut sort = self.document.sort_specs().to_vec();
-                let direction = if item == HeaderMenuItem::SortAsc {
-                    SortDirection::Asc
-                } else {
-                    SortDirection::Desc
-                };
-                if let Some(spec) = sort.iter_mut().find(|spec| spec.property == expr) {
-                    spec.direction = direction;
-                } else {
-                    sort.push(SortSpec {
-                        property: expr.clone(),
-                        direction,
-                    });
-                }
-                self.emit_sort(sort, cx);
-            }
-            HeaderMenuItem::ClearSort => {
-                let sort: Vec<SortSpec> = self
-                    .document
-                    .sort_specs()
-                    .iter()
-                    .filter(|spec| spec.property != expr)
-                    .cloned()
-                    .collect();
-                self.emit_sort(sort, cx);
-            }
-            HeaderMenuItem::ResetWidth => {
-                self.column_widths.reset(&expr);
-                cx.notify();
-            }
-            HeaderMenuItem::HideColumn => {
-                if let Some(index) = self
-                    .current_order()
-                    .iter()
-                    .position(|candidate| candidate == &expr)
-                {
-                    self.remove_column(index, cx);
-                }
-            }
-        }
-        self.header_menu = None;
-        cx.notify();
+        self.column_menu.close();
     }
 
     /// 发一次结构化写回事件（宿主负责计划 / 快照校验 / 重建）。
@@ -1139,37 +1310,22 @@ impl BaseView {
         cx.emit(BaseEvent::WriteBackDoc { change });
     }
 
-    /// 新建一个 table 视图（名称 `视图 N`，N 去重）。
+    /// 新建一个 table 视图（名称 `表格 N`，N 去重）。
     pub fn add_view(&mut self, cx: &mut Context<Self>) {
-        let mut index = self.document.views().len() + 1;
-        let existing: Vec<String> = self
-            .document
-            .views()
-            .iter()
-            .filter_map(|view| view.name.clone())
-            .collect();
-        let name = loop {
-            let candidate = format!("视图 {index}");
-            if !existing
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&candidate))
-            {
-                break candidate;
-            }
-            index += 1;
-        };
-        self.emit_doc_change(
-            ViewDocChange::Add {
-                name: Some(name),
-                view_type: ViewType::Table,
-                group_by: None,
-            },
-            cx,
-        );
+        self.add_view_of_type(ViewType::Table, cx);
     }
 
     /// 新建一个 kanban 视图（默认按 `note.status` 分组，直接可见列）。
     pub fn add_kanban_view(&mut self, cx: &mut Context<Self>) {
+        self.add_view_of_type(ViewType::Kanban, cx);
+    }
+
+    /// 按类型新建视图（视图下拉「＋ 添加视图」的 4 个布局）。
+    ///
+    /// 名称 = 类型标签 + 去重序号（`表格 2` / `卡片 2` / `列表 2` / `看板 2`）；
+    /// kanban 一律带 `groupBy: note.status`，选择后直接可见列。
+    pub fn add_view_of_type(&mut self, view_type: ViewType, cx: &mut Context<Self>) {
+        let label = ViewTypeOption::label(&view_type);
         let mut index = self.document.views().len() + 1;
         let existing: Vec<String> = self
             .document
@@ -1178,7 +1334,7 @@ impl BaseView {
             .filter_map(|view| view.name.clone())
             .collect();
         let name = loop {
-            let candidate = format!("看板 {index}");
+            let candidate = format!("{label} {index}");
             if !existing
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&candidate))
@@ -1187,17 +1343,20 @@ impl BaseView {
             }
             index += 1;
         };
+        let group_by = (view_type == ViewType::Kanban).then(|| GroupBy {
+            property: "note.status".to_owned(),
+            direction: SortDirection::Asc,
+        });
+        self.view_add_menu = false;
         self.emit_doc_change(
             ViewDocChange::Add {
                 name: Some(name),
-                view_type: ViewType::Kanban,
-                group_by: Some(GroupBy {
-                    property: "note.status".to_owned(),
-                    direction: SortDirection::Asc,
-                }),
+                view_type,
+                group_by,
             },
             cx,
         );
+        cx.notify();
     }
 
     /// 复制当前视图（原文追加，保留格式）。
@@ -1381,6 +1540,10 @@ impl BaseView {
     /// 打开 Search 面板时立即创建输入框（搜索框常驻）；Sort / Properties / Filter 的
     /// 输入框由面板里的「＋ 添加」按钮按需展开（`open_panel_input`）。
     pub fn toggle_panel(&mut self, panel: BasePanel, cx: &mut Context<Self>) {
+        // 切换/收起面板一律结束行内重命名（草稿丢弃）。
+        self.close_view_rename_input();
+        // 视图下拉的搜索词 / 子菜单只在 View 面板打开期间有效。
+        self.reset_view_dropdown();
         if self.panel == Some(panel) {
             self.panel = None;
             self.close_panel_input();
@@ -1390,6 +1553,9 @@ impl BaseView {
             if panel == BasePanel::Search {
                 self.panel_draft = self.search.clone();
                 self.rebuild_panel_input(cx);
+            }
+            if panel == BasePanel::View {
+                self.rebuild_view_search_input(cx);
             }
         }
         // 筛选弹层/值编辑是 Filter 面板内部状态，切换面板一律收起。
@@ -1558,6 +1724,8 @@ impl BaseView {
         }
         self.panel = None;
         self.close_panel_input();
+        self.close_view_rename_input();
+        self.reset_view_dropdown();
         cx.emit(BaseEvent::SwitchView(index));
         cx.notify();
     }
@@ -2183,6 +2351,302 @@ impl BaseView {
         }
     }
 
+    /// 当前视图的展示名（`name` 缺失时回退视图类型，与 tab 文案一致）。
+    fn current_view_name(&self) -> String {
+        self.document
+            .view()
+            .map(|view| {
+                view.name
+                    .clone()
+                    .unwrap_or_else(|| view.view_type.to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// 进入当前视图的行内重命名（视图面板「重命名」按钮）。
+    ///
+    /// 输入框复用 [`RenameInput`]（IME / 全选 / Enter 提交 / Esc·失焦取消）；编辑期间
+    /// 按钮本身隐藏（由输入框占位），避免「点按钮 = 点输入框外部」把草稿取消掉。
+    pub fn begin_view_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.view().is_none() {
+            return;
+        }
+        if self.view_rename_input.is_none() {
+            self.rebuild_view_rename_input(cx);
+        }
+        self.focus_view_rename_input(window, cx);
+        cx.notify();
+    }
+
+    /// 用当前视图名重建重命名输入框（`RenameInput` 不可外部改文本）。
+    fn rebuild_view_rename_input(&mut self, cx: &mut Context<Self>) {
+        let initial = self.current_view_name();
+        let input = cx.new(|cx| RenameInput::new_cell_selected(&initial, cx));
+        let subscription =
+            cx.subscribe(&input, |view: &mut Self, input, event: &RenameEvent, cx| {
+                view.on_view_rename_event(&input, event, cx);
+            });
+        self.view_rename_input = Some(input);
+        self._view_rename_events = Some(subscription);
+        self.view_rename_error = None;
+    }
+
+    /// 聚焦重命名输入框（动作按钮 / 输入框重建后）。
+    fn focus_view_rename_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.view_rename_input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// 收起重命名输入框（丢弃草稿与错误提示；订阅随 drop 失效）。
+    fn close_view_rename_input(&mut self) {
+        self.view_rename_input = None;
+        self._view_rename_events = None;
+        self.view_rename_error = None;
+    }
+
+    /// 视图类型图标（视图选择器 / 视图下拉共用；`map` 与未知类型回退表格图标）。
+    fn view_type_icon(view_type: &ViewType) -> &'static str {
+        match view_type {
+            ViewType::Table => "▦",
+            ViewType::Cards => "▤",
+            ViewType::List => "☰",
+            ViewType::Kanban => "▥",
+            ViewType::Map | ViewType::Unknown(_) => "▦",
+        }
+    }
+
+    /// 视图下拉的搜索词（trim + 小写；空串 = 不过滤）。
+    fn view_search_needle(&self) -> String {
+        self.view_search.trim().to_lowercase()
+    }
+
+    /// 视图是否通过下拉搜索过滤（按名称忽略大小写；无名视图回退类型展示名）。
+    fn view_search_visible(&self, index: usize) -> bool {
+        let needle = self.view_search_needle();
+        if needle.is_empty() {
+            return true;
+        }
+        self.document.views().get(index).is_some_and(|view| {
+            let label = view
+                .name
+                .clone()
+                .unwrap_or_else(|| view.view_type.to_string());
+            label.to_lowercase().contains(&needle)
+        })
+    }
+
+    /// 收起视图下拉的搜索词与所有子菜单（关闭面板 / 切换视图 / 重载文档）。
+    fn reset_view_dropdown(&mut self) {
+        self.view_search.clear();
+        self.view_search_input = None;
+        self._view_search_events = None;
+        self.view_add_menu = false;
+        self.view_config_open = false;
+        self.view_config_menu = false;
+        self.view_layout_menu = false;
+        self.view_row_height_menu = false;
+    }
+
+    /// 重建视图下拉搜索框（`RenameInput` 不可外部改文本；IME 走同一实现）。
+    fn rebuild_view_search_input(&mut self, cx: &mut Context<Self>) {
+        let initial = self.view_search.clone();
+        let input = cx.new(|cx| RenameInput::new_cell_at_end(&initial, cx));
+        let subscription =
+            cx.subscribe(&input, |view: &mut Self, input, event: &RenameEvent, cx| {
+                view.on_view_search_event(&input, event, cx);
+            });
+        self.view_search_input = Some(input);
+        self._view_search_events = Some(subscription);
+    }
+
+    /// 聚焦视图下拉搜索框（打开下拉时）。
+    fn focus_view_search_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.view_search_input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// 视图下拉搜索框事件：输入实时过滤、Esc 关闭下拉、Enter 只保留过滤词。
+    ///
+    /// 失焦（`Blur`）不算取消：点列表项 / 「＋ 添加视图」都会先失焦。
+    fn on_view_search_event(
+        &mut self,
+        input: &Entity<RenameInput>,
+        event: &RenameEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RenameEvent::Commit(text) => {
+                self.view_search = text.clone();
+                cx.notify();
+            }
+            RenameEvent::Changed => {
+                self.view_search = input.read(cx).text().to_owned();
+                cx.notify();
+            }
+            RenameEvent::Cancel => {
+                self.panel = None;
+                self.reset_view_dropdown();
+                cx.notify();
+            }
+            RenameEvent::Blank | RenameEvent::Blur | RenameEvent::Advance { .. } => {}
+        }
+    }
+
+    /// 打开「配置视图」面板（视图下拉当前项右侧 `›`）：自动进入名称行内输入。
+    pub fn open_view_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.view().is_none() {
+            return;
+        }
+        self.view_config_open = true;
+        self.view_config_menu = false;
+        self.view_layout_menu = false;
+        self.view_row_height_menu = false;
+        self.view_add_menu = false;
+        self.view_search.clear();
+        self.view_search_input = None;
+        self._view_search_events = None;
+        self.begin_view_rename(window, cx);
+        cx.notify();
+    }
+
+    /// `‹ 配置视图`：回到视图下拉（丢弃未提交的重命名草稿）。
+    pub fn close_view_config(&mut self, cx: &mut Context<Self>) {
+        self.view_config_open = false;
+        self.view_config_menu = false;
+        self.view_layout_menu = false;
+        self.view_row_height_menu = false;
+        self.close_view_rename_input();
+        // 回到下拉后搜索框必须可用（配置视图期间它被卸载）。
+        self.rebuild_view_search_input(cx);
+        cx.notify();
+    }
+
+    /// `×`：关闭整个视图面板（收起搜索与所有子菜单）。
+    fn close_view_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel = None;
+        self.reset_view_dropdown();
+        self.close_view_rename_input();
+        cx.notify();
+    }
+
+    /// 「＋ 添加视图」：展开 / 收起 4 种布局菜单。
+    pub fn toggle_view_add_menu(&mut self, cx: &mut Context<Self>) {
+        self.view_add_menu = !self.view_add_menu;
+        self.view_config_menu = false;
+        self.view_layout_menu = false;
+        self.view_row_height_menu = false;
+        cx.notify();
+    }
+
+    /// 配置视图 ⋮ 菜单：展开 / 收起。
+    pub fn toggle_view_config_menu(&mut self, cx: &mut Context<Self>) {
+        self.view_config_menu = !self.view_config_menu;
+        self.view_layout_menu = false;
+        self.view_row_height_menu = false;
+        cx.notify();
+    }
+
+    /// 配置视图「布局」下拉：展开 / 收起。
+    pub fn toggle_view_layout_menu(&mut self, cx: &mut Context<Self>) {
+        self.view_layout_menu = !self.view_layout_menu;
+        self.view_config_menu = false;
+        self.view_row_height_menu = false;
+        cx.notify();
+    }
+
+    /// 配置视图「行高」下拉：展开 / 收起。
+    pub fn toggle_view_row_height_menu(&mut self, cx: &mut Context<Self>) {
+        self.view_row_height_menu = !self.view_row_height_menu;
+        self.view_config_menu = false;
+        self.view_layout_menu = false;
+        cx.notify();
+    }
+
+    /// 选择视图布局 → `SetType`（写回 `.base`）。
+    pub fn select_view_layout(&mut self, view_type: ViewType, cx: &mut Context<Self>) {
+        self.view_layout_menu = false;
+        let index = self.document.view_index();
+        self.emit_doc_change(ViewDocChange::SetType { index, view_type }, cx);
+        cx.notify();
+    }
+
+    /// 会话内行高（**不写回**；只影响表格行 / 列表行）。
+    pub fn set_row_height(&mut self, row_height: RowHeight, cx: &mut Context<Self>) {
+        self.row_height = row_height;
+        self.view_row_height_menu = false;
+        cx.notify();
+    }
+
+    /// 会话内默认视图（**不写回**；⋮ 菜单显示 ✓）。
+    pub fn set_default_view(&mut self, cx: &mut Context<Self>) {
+        self.default_view = Some(self.document.view_index());
+        self.view_config_menu = false;
+        cx.notify();
+    }
+
+    /// ⋮ 菜单「复制视图」：收起菜单后复用 [`Self::duplicate_view`]。
+    fn menu_duplicate_view(&mut self, cx: &mut Context<Self>) {
+        self.view_config_menu = false;
+        self.duplicate_view(cx);
+        cx.notify();
+    }
+
+    /// ⋮ 菜单「删除视图」：收起菜单后复用 [`Self::delete_view`]（最后一个视图不发事件）。
+    fn menu_delete_view(&mut self, cx: &mut Context<Self>) {
+        self.view_config_menu = false;
+        self.delete_view(cx);
+        cx.notify();
+    }
+
+    /// 校验重命名草稿（trim 非空 / 字符数上限 / 与其它视图名大小写不敏感去重）。
+    fn validate_view_rename(&self, raw: &str) -> Result<String, ViewRenameError> {
+        let names: Vec<Option<String>> = self
+            .document
+            .views()
+            .iter()
+            .map(|view| view.name.clone())
+            .collect();
+        validate_view_rename(&names, self.document.view_index(), raw)
+    }
+
+    /// 重命名输入框事件：Enter 校验后写回、Esc / 失焦取消、输入实时同步（无草稿）。
+    ///
+    /// 校验失败**保持输入态**并显示错误提示（用户可继续修改），不写回。
+    fn on_view_rename_event(
+        &mut self,
+        _input: &Entity<RenameInput>,
+        event: &RenameEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RenameEvent::Commit(text) => match self.validate_view_rename(text) {
+                Ok(name) => {
+                    let index = self.document.view_index();
+                    self.close_view_rename_input();
+                    self.emit_doc_change(ViewDocChange::Rename { index, name }, cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    self.view_rename_error = Some(error);
+                    cx.notify();
+                }
+            },
+            // `RenameInput` 的 Title 语义在空白输入时发 `Blank`；本输入框是 Cell 语义
+            // （允许空串），正常走 `Commit("")`，这里兜底成同一个空名错误。
+            RenameEvent::Blank => {
+                self.view_rename_error = Some(ViewRenameError::Empty);
+                cx.notify();
+            }
+            RenameEvent::Cancel | RenameEvent::Blur => {
+                self.close_view_rename_input();
+                cx.notify();
+            }
+            RenameEvent::Changed | RenameEvent::Advance { .. } => {}
+        }
+    }
+
     /// 工具条：第一行动作行 + 至多一个内联面板。
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
@@ -2252,7 +2716,7 @@ impl BaseView {
         toolbar.into_any_element()
     }
 
-    /// 视图选择器按钮（`视图 N ⌄` 或当前视图名）→ 展开 View 面板。
+    /// 视图选择器按钮（布局图标 + 当前视图名 + `⌄`）→ 展开视图下拉。
     fn render_view_selector(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
         let active = self.panel == Some(BasePanel::View);
@@ -2273,19 +2737,29 @@ impl BaseView {
             .child(SharedString::from(self.view_selector_label()))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(|view, _event: &MouseDownEvent, window, cx| {
                     view.toggle_panel(BasePanel::View, cx);
+                    // 打开下拉即聚焦搜索框：键入直接过滤视图名（IME 走 RenameInput）。
+                    if view.panel == Some(BasePanel::View) && !view.view_config_open {
+                        view.focus_view_search_input(window, cx);
+                    }
                     cx.stop_propagation();
                 }),
             )
             .into_any_element()
     }
 
-    /// 视图选择器文案：当前视图名 + `⌄`，无名字时回退 `视图 N ⌄`。
+    /// 视图选择器文案：布局图标 + 当前视图名 + `⌄`，无名字时回退 `视图 N ⌄`。
     fn view_selector_label(&self) -> String {
         let index = self.document.view_index();
-        match self.document.view().and_then(|view| view.name.clone()) {
-            Some(name) => format!("{name} ⌄"),
+        match self.document.view() {
+            Some(view) => {
+                let name = view
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| view.view_type.to_string());
+                format!("{} {name} ⌄", Self::view_type_icon(&view.view_type))
+            }
             None => t_with(
                 msg::bases::VIEW_SELECTOR,
                 &[("count", &(index + 1).to_string())],
@@ -2401,15 +2875,16 @@ impl BaseView {
 
     /// 面板文字按钮（固定高度 + hover 底色 + 左键点击）。
     fn panel_text_button(
-        selector: &'static str,
+        selector: impl Into<String>,
         label: String,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         let theme = crate::theme::current_theme();
+        let selector = selector.into();
         div()
-            .id(selector)
-            .debug_selector(move || selector.to_string())
+            .id(selector.clone())
+            .debug_selector(move || selector.clone())
             .h(px(24.0))
             .flex()
             .items_center()
@@ -2484,82 +2959,91 @@ impl BaseView {
     }
 
     /// View 面板：视图列表（`base-tab-{i}`）+「编辑源码」。
+    /// View 面板：视图下拉（搜索 + 视图列表 + 「＋ 添加视图」+「编辑源码」）或
+    /// 「配置视图」子页面（同一面板内切换，不新开面板）。
     fn render_view_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.view_config_open {
+            return self.render_view_config_panel(cx);
+        }
         let theme = crate::theme::current_theme();
-        let mut panel = Self::panel_container("base-panel-view")
-            .child(Self::panel_title(t(msg::bases::PANEL_VIEW)));
+        let mut panel = Self::panel_container("base-panel-view");
+        panel = panel.child(self.render_view_search_box());
+        let mut matched = 0_usize;
         for (index, view) in self.document.views().iter().enumerate() {
+            if !self.view_search_visible(index) {
+                continue;
+            }
+            matched += 1;
             let label = view
                 .name
                 .clone()
                 .unwrap_or_else(|| view.view_type.to_string());
+            let icon = Self::view_type_icon(&view.view_type);
             let active = index == self.document.view_index();
-            panel = panel.child(
-                div()
-                    .id(format!("base-tab-{index}"))
-                    .debug_selector(move || format!("base-tab-{index}"))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .rounded_sm()
-                    .text_size(px(12.0))
-                    .cursor_pointer()
-                    .when(active, |this| {
-                        this.bg(theme.sidebar_selected_bg).text_color(theme.text)
-                    })
-                    .when(!active, |this| this.text_color(theme.text_muted))
-                    .hover(|style| style.bg(theme.hover_bg))
-                    .child(SharedString::from(label))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.click_view_tab(index, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
-            );
-        }
-        if let Some(view) = self.document.view() {
-            let type_label = t_with(
-                msg::bases::VIEW_TYPE,
-                &[("name", ViewTypeOption::label(&view.view_type))],
-            );
-            panel = panel
-                .child(Self::panel_text_button(
-                    "base-view-type",
-                    type_label,
+            let tab = div()
+                .id(format!("base-tab-{index}"))
+                .debug_selector(move || format!("base-tab-{index}"))
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .rounded_sm()
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(theme.sidebar_selected_bg).text_color(theme.text)
+                })
+                .when(!active, |this| this.text_color(theme.text_muted))
+                .hover(|style| style.bg(theme.hover_bg))
+                .child(SharedString::from(icon))
+                .child(SharedString::from(label))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                        view.click_view_tab(index, cx);
+                        cx.stop_propagation();
+                    }),
+                );
+            let mut row = div().flex().flex_row().items_center().gap_1().child(tab);
+            // 当前视图右侧 `›` 进入「配置视图」（切换视图会关闭面板，所以只给当前项）。
+            if active {
+                row = row.child(Self::panel_icon_button(
+                    "base-view-config-open".to_string(),
+                    "›".to_string(),
                     cx,
-                    |view, _window, cx| view.cycle_view_type(cx),
-                ))
-                .child(Self::panel_text_button(
-                    "base-view-duplicate",
-                    t(msg::bases::VIEW_DUPLICATE),
-                    cx,
-                    |view, _window, cx| view.duplicate_view(cx),
+                    |view, window, cx| view.open_view_config(window, cx),
                 ));
-            if self.document.views().len() > 1 {
+            }
+            panel = panel.child(row);
+        }
+        if matched == 0 {
+            panel = panel.child(Self::panel_hint(t(msg::bases::VIEW_SEARCH_EMPTY)));
+        }
+        panel = panel.child(Self::panel_text_button(
+            "base-view-add",
+            t(msg::bases::VIEW_ADD),
+            cx,
+            |view, _window, cx| view.toggle_view_add_menu(cx),
+        ));
+        if self.view_add_menu {
+            for view_type in ViewTypeOption::ALL {
+                let selector = format!("base-view-add-{}", view_type.as_str());
+                let label = format!(
+                    "{} {}",
+                    Self::view_type_icon(&view_type),
+                    ViewTypeOption::label(&view_type)
+                );
                 panel = panel.child(Self::panel_text_button(
-                    "base-view-delete",
-                    t(msg::bases::VIEW_DELETE),
+                    selector,
+                    label,
                     cx,
-                    |view, _window, cx| view.delete_view(cx),
+                    move |view, _window, cx| view.add_view_of_type(view_type.clone(), cx),
                 ));
             }
         }
-        panel = panel
-            .child(Self::panel_text_button(
-                "base-view-add",
-                t(msg::bases::VIEW_ADD),
-                cx,
-                |view, _window, cx| view.add_view(cx),
-            ))
-            .child(Self::panel_text_button(
-                "base-view-add-kanban",
-                t(msg::bases::VIEW_ADD_KANBAN),
-                cx,
-                |view, _window, cx| view.add_kanban_view(cx),
-            ));
         let toggle_label = match self.document.mode() {
             BaseMode::Table => t(msg::bases::EDIT_SOURCE),
             BaseMode::Source => t(msg::bases::TABLE_VIEW),
@@ -2571,6 +3055,235 @@ impl BaseView {
                 cx,
                 |view, _window, cx| view.click_source_toggle(cx),
             ))
+            .into_any_element()
+    }
+
+    /// 视图下拉顶部搜索框（`base-view-search`；自绘 IME 输入 + 占位提示）。
+    fn render_view_search_box(&self) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut search = div()
+            .id("base-view-search")
+            .debug_selector(|| "base-view-search".to_string())
+            .relative()
+            .h(px(24.0))
+            .w(px(260.0))
+            .px_2()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.input_border)
+            .bg(theme.input_bg)
+            .overflow_hidden();
+        if self.view_search.is_empty() {
+            search = search.child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .top(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(t(msg::bases::VIEW_SEARCH_PLACEHOLDER))),
+            );
+        }
+        if let Some(input) = &self.view_search_input {
+            search = search.child(input.clone());
+        }
+        search.into_any_element()
+    }
+
+    /// 「配置视图」面板：`‹ 配置视图` + ⋮ + ×；名称 / 布局 / 行高。
+    fn render_view_config_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut panel = Self::panel_container("base-view-config");
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(Self::panel_text_button(
+                    "base-view-config-back",
+                    format!("‹ {}", t(msg::bases::VIEW_CONFIG)),
+                    cx,
+                    |view, _window, cx| view.close_view_config(cx),
+                ))
+                .child(div().flex_1())
+                .child(Self::panel_icon_button(
+                    "base-view-config-menu".to_string(),
+                    "⋮".to_string(),
+                    cx,
+                    |view, _window, cx| view.toggle_view_config_menu(cx),
+                ))
+                .child(Self::panel_icon_button(
+                    "base-view-config-close".to_string(),
+                    "×".to_string(),
+                    cx,
+                    |view, _window, cx| view.close_view_panel(cx),
+                )),
+        );
+        if self.view_config_menu {
+            panel = panel.child(self.render_view_config_menu(cx));
+        }
+        // 名称：行内输入框（编辑态）或回退按钮（Esc / 失焦取消后重新进入）。
+        let mut name_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(Self::panel_label(t(msg::bases::VIEW_NAME)));
+        if let Some(input) = &self.view_rename_input {
+            name_row = name_row.child(self.render_panel_input(input, "base-view-rename-input"));
+        } else {
+            name_row = name_row.child(Self::panel_text_button(
+                "base-view-rename",
+                self.current_view_name(),
+                cx,
+                |view, window, cx| view.begin_view_rename(window, cx),
+            ));
+        }
+        panel = panel.child(name_row);
+        if let Some(error) = self.view_rename_error {
+            panel = panel.child(
+                div()
+                    .id("base-view-rename-error")
+                    .debug_selector(|| "base-view-rename-error".to_string())
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .child(SharedString::from(t(error.message_id()))),
+            );
+        }
+        // 布局：当前布局 + ⌄ → 4 种布局（选择发 `SetType`）。
+        let layout_label = self
+            .document
+            .view()
+            .map(|view| ViewTypeOption::label(&view.view_type))
+            .unwrap_or_default();
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(Self::panel_label(t(msg::bases::VIEW_LAYOUT)))
+                .child(Self::panel_text_button(
+                    "base-view-layout",
+                    format!("{layout_label} ⌄"),
+                    cx,
+                    |view, _window, cx| view.toggle_view_layout_menu(cx),
+                )),
+        );
+        if self.view_layout_menu {
+            for view_type in ViewTypeOption::ALL {
+                let selector = format!("base-view-layout-{}", view_type.as_str());
+                let label = format!(
+                    "{} {}",
+                    Self::view_type_icon(&view_type),
+                    ViewTypeOption::label(&view_type)
+                );
+                panel = panel.child(Self::panel_text_button(
+                    selector,
+                    label,
+                    cx,
+                    move |view, _window, cx| view.select_view_layout(view_type.clone(), cx),
+                ));
+            }
+        }
+        // 行高：会话内 UI 状态（不写回 `.base`）。
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(Self::panel_label(t(msg::bases::VIEW_ROW_HEIGHT)))
+                .child(Self::panel_text_button(
+                    "base-view-row-height",
+                    format!("{} ⌄", self.row_height.label()),
+                    cx,
+                    |view, _window, cx| view.toggle_view_row_height_menu(cx),
+                )),
+        );
+        if self.view_row_height_menu {
+            for row_height in RowHeight::ALL {
+                let selector = format!("base-view-row-height-{}", row_height.id());
+                panel = panel.child(Self::panel_text_button(
+                    selector,
+                    row_height.label(),
+                    cx,
+                    move |view, _window, cx| view.set_row_height(row_height, cx),
+                ));
+            }
+        }
+        panel.into_any_element()
+    }
+
+    /// 配置视图 ⋮ 菜单：默认视图（会话内 ✓）/ 复制 / 删除（仅剩 1 个禁用）。
+    fn render_view_config_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let index = self.document.view_index();
+        let default_label = if self.default_view == Some(index) {
+            format!("✓ {}", t(msg::bases::VIEW_DEFAULT))
+        } else {
+            t(msg::bases::VIEW_DEFAULT)
+        };
+        let mut menu = div()
+            .id("base-view-config-menu-items")
+            .debug_selector(|| "base-view-config-menu-items".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Self::panel_text_button(
+                "base-view-menu-default",
+                default_label,
+                cx,
+                |view, _window, cx| view.set_default_view(cx),
+            ))
+            .child(Self::panel_text_button(
+                "base-view-menu-duplicate",
+                t(msg::bases::VIEW_DUPLICATE),
+                cx,
+                |view, _window, cx| view.menu_duplicate_view(cx),
+            ));
+        let enabled = self.document.views().len() > 1;
+        let mut delete = div()
+            .id("base-view-menu-delete")
+            .debug_selector(|| "base-view-menu-delete".to_string())
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(if enabled {
+                theme.danger
+            } else {
+                theme.text_muted
+            })
+            .child(SharedString::from(t(msg::bases::VIEW_DELETE)));
+        if enabled {
+            delete = delete
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.hover_bg));
+            delete = delete.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
+                    view.menu_delete_view(cx);
+                    cx.stop_propagation();
+                }),
+            );
+        }
+        menu = menu.child(delete);
+        menu.into_any_element()
+    }
+
+    /// 配置视图行标签（名称 / 布局 / 行高）。
+    fn panel_label(label: String) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .w(px(64.0))
+            .flex_shrink_0()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(label))
             .into_any_element()
     }
 
@@ -3769,7 +4482,8 @@ impl BaseView {
             .items_center()
             .gap_2()
             .px_2()
-            .h(px(28.0))
+            // 会话内行高（低 24 / 中 32 / 高 40）。
+            .h(px(self.row_height.height()))
             .border_b(px(1.0))
             .border_color(theme.border)
             .cursor_pointer()
@@ -3859,7 +4573,7 @@ impl BaseView {
             );
         // 表头固定在滚动区外（吸顶）；数据行/分组/汇总在下面的滚动区里。
         root = root.child(self.render_header_row(table, cx));
-        if let Some(expr) = &self.header_menu {
+        if let Some(expr) = self.column_menu.expr() {
             root = root.child(self.render_header_menu(expr, cx));
         }
         let mut body = div()
@@ -3934,8 +4648,8 @@ impl BaseView {
     fn render_header_cell(&self, column: &Column, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
         let property = column.expr.clone();
-        let info_property = column.expr.clone();
-        let info_for_debug = info_property.clone();
+        let info_for_debug = column.expr.clone();
+        let menu_expr = column.expr.clone();
         let drag_expr = column.expr.clone();
         let drag_title = column.display_name.clone();
         let drop_expr = column.expr.clone();
@@ -3974,10 +4688,10 @@ impl BaseView {
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
                     .cursor_pointer()
+                    // ⓘ 只做视觉提示；列菜单改为**右键列头**（Obsidian 习惯）。
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.toggle_header_menu(&info_property, cx);
+                        cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
                             cx.stop_propagation();
                         }),
                     )
@@ -4009,6 +4723,13 @@ impl BaseView {
                         }),
                     ),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                    view.toggle_column_menu(&menu_expr, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_click(
                 cx.listener(move |view, _event: &gpui::ClickEvent, _window, cx| {
                     view.click_header(&property, cx);
@@ -4028,62 +4749,129 @@ impl BaseView {
             .into_any_element()
     }
 
-    /// 列头 ⓘ 菜单（表头下方一行）。
+    /// 列头菜单（表头下方一行；对齐 Obsidian 的隐藏列/汇总/排序/编辑属性）。
     fn render_header_menu(&self, expr: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
-        let has_sort = self
+        let sort_direction = self
             .document
             .sort_specs()
             .iter()
-            .any(|spec| spec.property == expr);
+            .find(|spec| spec.property == expr)
+            .map(|spec| spec.direction);
+        let summary = self.summary_expression(expr);
+        let items = column_menu_items(summary.is_some(), sort_direction);
         let mut menu = div()
-            .id("base-header-menu")
-            .debug_selector(|| "base-header-menu".to_string())
+            .id("base-column-menu")
+            .debug_selector(|| "base-column-menu".to_string())
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .px_2()
+            .flex_col()
+            .gap_px()
             .py_1()
             .bg(theme.surface_muted)
             .border_b(px(1.0))
             .border_color(theme.border);
-        for item in header_menu_items(has_sort) {
+        for item in items {
             let label = match item {
-                HeaderMenuItem::SortAsc => t(msg::bases::HEADER_SORT_ASC),
-                HeaderMenuItem::SortDesc => t(msg::bases::HEADER_SORT_DESC),
-                HeaderMenuItem::ClearSort => t(msg::bases::HEADER_CLEAR_SORT),
-                HeaderMenuItem::ResetWidth => t(msg::bases::HEADER_RESET_WIDTH),
-                HeaderMenuItem::HideColumn => t(msg::bases::HEADER_HIDE_COLUMN),
+                ColumnMenuItem::HideColumn => t(msg::bases::COLUMN_HIDE).to_owned(),
+                ColumnMenuItem::Summaries => match summary {
+                    Some(expression) => t_with(
+                        msg::bases::COLUMN_SUMMARIES_CURRENT,
+                        &[("name", expression)],
+                    ),
+                    None => t(msg::bases::COLUMN_SUMMARIES).to_owned(),
+                },
+                ColumnMenuItem::SortAsc => t(msg::bases::COLUMN_SORT_ASC).to_owned(),
+                ColumnMenuItem::SortDesc => t(msg::bases::COLUMN_SORT_DESC).to_owned(),
+                ColumnMenuItem::ClearSort => t(msg::bases::COLUMN_CLEAR_SORT).to_owned(),
+                ColumnMenuItem::EditProperties => t(msg::bases::COLUMN_EDIT_PROPERTIES).to_owned(),
             };
-            let selector = format!("base-header-menu-{}", item.id());
+            let checked = item.checked(sort_direction);
+            let danger = matches!(item, ColumnMenuItem::ClearSort);
+            let selector = format!("base-column-menu-{}", item.id());
             menu = menu.child(
                 div()
                     .id(selector.clone())
                     .debug_selector(move || selector)
-                    .h(px(22.0))
+                    .h(px(24.0))
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap_2()
                     .px_2()
-                    .rounded_sm()
-                    .text_size(px(11.0))
-                    .text_color(theme.text)
+                    .text_size(px(12.0))
+                    .text_color(if danger { theme.danger } else { theme.text })
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.hover_bg))
+                    .child(SharedString::from(if checked { "✓" } else { " " }))
                     .child(SharedString::from(label))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.apply_header_menu_item(item, cx);
+                            view.apply_column_menu_item(item, cx);
                             cx.stop_propagation();
                         }),
                     ),
             );
         }
+        if self.column_menu.is_summary_submenu_open() {
+            let mut submenu = div()
+                .id("base-summary-menu")
+                .debug_selector(|| "base-summary-menu".to_string())
+                .flex()
+                .flex_col()
+                .gap_px()
+                .py_1()
+                .border_t(px(1.0))
+                .border_color(theme.border)
+                .bg(theme.surface);
+            for choice in summary_choices(summary) {
+                let checked = choice.checked(summary);
+                let label = if choice == SummaryChoice::None {
+                    t(msg::bases::COLUMN_SUMMARY_NONE).to_owned()
+                } else {
+                    choice.display().to_owned()
+                };
+                let selector = format!("base-summary-choice-{}", choice.id());
+                let expr_for_choice = expr.to_owned();
+                submenu = submenu.child(
+                    div()
+                        .id(selector.clone())
+                        .debug_selector(move || selector)
+                        .h(px(24.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.hover_bg))
+                        .child(SharedString::from(if checked { "✓" } else { " " }))
+                        .child(SharedString::from(label))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                                view.set_summary(
+                                    &expr_for_choice,
+                                    if choice == SummaryChoice::None {
+                                        None
+                                    } else {
+                                        Some(choice)
+                                    },
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            menu = menu.child(submenu);
+        }
         menu.into_any_element()
     }
 
-    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。
+    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
         let Some(row) = self
@@ -4099,6 +4887,9 @@ impl BaseView {
             .flex()
             .flex_row()
             .flex_shrink_0()
+            .items_center()
+            // 会话内行高（低 24 / 中 32 / 高 40；表头不变）。
+            .h(px(self.row_height.height()))
             .border_b(px(1.0))
             .border_color(theme.border)
             .cursor_pointer()
@@ -4270,6 +5061,62 @@ fn title_extension(title: &str) -> Option<String> {
         .filter(|ext| !ext.is_empty())
 }
 
+/// 视图重命名校验失败的原因（映射到 i18n 文案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewRenameError {
+    /// trim 后为空。
+    Empty,
+    /// 超过 [`MAX_VIEW_NAME_CHARS`] 个字符。
+    TooLong,
+    /// 与其它视图名大小写不敏感重复。
+    Duplicate,
+}
+
+impl ViewRenameError {
+    /// 对应的固定文案 id。
+    const fn message_id(self) -> &'static str {
+        match self {
+            Self::Empty => msg::bases::VIEW_RENAME_EMPTY,
+            Self::TooLong => msg::bases::VIEW_RENAME_TOO_LONG,
+            Self::Duplicate => msg::bases::VIEW_RENAME_DUPLICATE,
+        }
+    }
+}
+
+/// 校验新视图名：trim 非空 / 字符数 ≤ [`MAX_VIEW_NAME_CHARS`] / 与**其它**视图名
+/// 大小写不敏感不重复（`exclude` 是被重命名的视图下标，自身不参与去重）。
+///
+/// 成功返回 trim 后的名称；无名视图（`None` / 空白名）不参与去重，与
+/// [`super::view_manage`] 的名称规则保持一致。
+fn validate_view_rename(
+    existing: &[Option<String>],
+    exclude: usize,
+    raw: &str,
+) -> Result<String, ViewRenameError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(ViewRenameError::Empty);
+    }
+    if name.chars().count() > MAX_VIEW_NAME_CHARS {
+        return Err(ViewRenameError::TooLong);
+    }
+    // Unicode 小写比较：中文不受影响，英文/其它大小写按用户直觉去重。
+    let folded = name.to_lowercase();
+    for (index, candidate) in existing.iter().enumerate() {
+        if index == exclude {
+            continue;
+        }
+        let Some(candidate) = candidate.as_deref() else {
+            continue;
+        };
+        let candidate = candidate.trim();
+        if !candidate.is_empty() && candidate.to_lowercase() == folded {
+            return Err(ViewRenameError::Duplicate);
+        }
+    }
+    Ok(name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -4277,17 +5124,19 @@ mod tests {
 
     use gpui::{px, Context, Entity, Modifiers, TestAppContext, VisualTestContext};
     use menghunote_bases_core::context::{FixedClock, FixedRng};
-    use menghunote_bases_query::{FilterNode, NotesView, SortDirection, SortSpec, ViewChange};
+    use menghunote_bases_query::{
+        FilterNode, GroupBy, NotesView, SortDirection, SortSpec, ViewChange,
+    };
     use menghunote_storage::{
         LinkKindView, LinkRefView, NoteRecordRaw, RawProperty, TagRef, TagSourceView,
     };
 
     use super::{
-        BaseEvent, BasePanel, BaseSnapshot, BaseView, FilterCombinator, FilterCondition,
-        FilterOperator, KanbanDrag, ViewDocChange, ViewType,
+        BaseEvent, BasePanel, BaseSnapshot, BaseView, ColumnMenuItem, FilterCombinator,
+        FilterCondition, FilterOperator, KanbanDrag, MouseButton, RowHeight, SummaryChoice,
+        ViewDocChange, ViewType, ViewTypeOption,
     };
     use crate::bases::model::{BaseDocument, BaseMode};
-    use crate::bases::table_ui::HeaderMenuItem;
 
     const CLOCK: &str = "2026-11-23T08:00:00+08:00";
     const TODAY: &str = "2026-11-23";
@@ -5910,17 +6759,696 @@ views:
     }
 
     #[gpui::test]
-    fn view_panel_renders_management_buttons(cx: &mut TestAppContext) {
+    fn right_click_header_opens_menu_and_info_icon_does_not(cx: &mut TestAppContext) {
+        let (_view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+
+        let info = cx
+            .debug_bounds("base-header-info-note.price")
+            .expect("ⓘ 图标存在");
+        cx.simulate_mouse_down(info.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-column-menu").is_none(),
+            "点 ⓘ 不再打开列菜单"
+        );
+
+        let header = cx.debug_bounds("base-header-note.price").expect("列头存在");
+        cx.simulate_mouse_down(header.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-column-menu").is_some(),
+            "右键列头打开列菜单"
+        );
+    }
+
+    #[gpui::test]
+    fn column_menu_summary_and_sort(cx: &mut TestAppContext) {
         let (view, cx) = mount(cx, TABLE);
         cx.run_until_parked();
+        update_view(cx, &view, |view, cx| {
+            view.toggle_column_menu("note.price", cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-column-menu").is_some());
+        assert!(cx.debug_bounds("base-column-menu-hide-column").is_some());
+        assert!(cx.debug_bounds("base-column-menu-summaries").is_some());
+        assert!(cx.debug_bounds("base-column-menu-sort-desc").is_some());
+
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.apply_column_menu_item(ColumnMenuItem::SortDesc, cx);
+        });
+        let events_ref = events.borrow();
+        match &events_ref[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+            } => {
+                assert_eq!(sort.len(), 1);
+                assert_eq!(sort[0].property, "note.price");
+                assert_eq!(sort[0].direction, SortDirection::Desc);
+            }
+            other => panic!("期望 Sort 写回，实际 {other:?}"),
+        }
+        drop(events_ref);
+
+        update_view(cx, &view, |view, cx| {
+            view.toggle_column_menu("note.price", cx);
+            view.apply_column_menu_item(ColumnMenuItem::Summaries, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-summary-menu").is_some());
+        assert!(cx.debug_bounds("base-summary-choice-average").is_some());
+
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.set_summary("note.price", Some(SummaryChoice::Average), cx);
+        });
+        let events_ref = events.borrow();
+        match &events_ref[0] {
+            BaseEvent::WriteBackDoc {
+                change: ViewDocChange::SetSummaries { summaries, .. },
+            } => assert_eq!(
+                summaries.get("note.price").map(String::as_str),
+                Some("Average")
+            ),
+            other => panic!("期望 SetSummaries，实际 {other:?}"),
+        }
+    }
+
+    /// 打开「配置视图」面板（视图下拉当前项右侧 `›`）。
+    fn open_view_config_panel(cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds("base-view-config-open")
+            .expect("当前视图右侧必须有「配置视图」入口");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// 视图下拉：搜索框按名称过滤（忽略大小写），Esc 关闭下拉。
+    #[gpui::test]
+    fn view_dropdown_search_filters_views(cx: &mut TestAppContext) {
+        let (_view, cx) = mount(
+            cx,
+            "views:\n  - type: table\n    name: Alpha\n    order:\n      - file.name\n  - type: table\n    name: Beta\n    order:\n      - file.name\n",
+        );
+        let selector = cx
+            .debug_bounds("base-view-selector")
+            .expect("视图选择器必须可见");
+        cx.simulate_click(selector.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-view-search").is_some(),
+            "下拉顶部必须有搜索框"
+        );
+        assert!(cx.debug_bounds("base-tab-0").is_some());
+        assert!(cx.debug_bounds("base-tab-1").is_some());
+
+        // 打开下拉即聚焦搜索框：直接键入按名称过滤（忽略大小写）。
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-tab-0").is_some(), "「Alpha」命中");
+        assert!(cx.debug_bounds("base-tab-1").is_none(), "「Beta」被过滤");
+
+        // 无匹配 → 空态提示；Esc 关闭下拉并清空搜索。
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("不存在");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-tab-0").is_none());
+        assert!(cx.debug_bounds("base-tab-1").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-panel-view").is_none(),
+            "Esc 关闭视图下拉"
+        );
+    }
+
+    /// 「＋ 添加视图」展开 4 种布局；选择看板 → 带 `groupBy: note.status` 的 `Add`。
+    #[gpui::test]
+    fn view_add_menu_expands_four_layouts(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
         update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("base-view-add").is_some());
-        assert!(cx.debug_bounds("base-view-type").is_some());
-        assert!(cx.debug_bounds("base-view-duplicate").is_some());
+        let add = cx
+            .debug_bounds("base-view-add")
+            .expect("「＋ 添加视图」必须可见");
+        cx.simulate_click(add.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view-add-table").is_some());
+        assert!(cx.debug_bounds("base-view-add-cards").is_some());
+        assert!(cx.debug_bounds("base-view-add-list").is_some());
+        assert!(cx.debug_bounds("base-view-add-kanban").is_some());
+
+        let kanban = cx
+            .debug_bounds("base-view-add-kanban")
+            .expect("看板布局项必须可见");
+        cx.simulate_click(kanban.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Add {
+                    name: Some("看板 2".to_owned()),
+                    view_type: ViewType::Kanban,
+                    group_by: Some(GroupBy {
+                        property: "note.status".to_owned(),
+                        direction: SortDirection::Asc,
+                    }),
+                },
+            }]
+        );
         assert!(
-            cx.debug_bounds("base-view-delete").is_none(),
-            "只有一个视图时隐藏删除"
+            cx.debug_bounds("base-view-add-kanban").is_none(),
+            "选择后布局菜单收起"
+        );
+    }
+
+    /// 4 种布局各自发 `WriteBackDoc::Add`（名称 = 类型标签 + 去重序号）。
+    #[gpui::test]
+    fn add_view_of_each_type_emits_add(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        for view_type in ViewTypeOption::ALL {
+            update_view(cx, &view, |view, cx| {
+                view.add_view_of_type(view_type.clone(), cx)
+            });
+        }
+        let events_ref = events.borrow();
+        let adds: Vec<(String, ViewType, bool)> = events_ref
+            .iter()
+            .filter_map(|event| match event {
+                BaseEvent::WriteBackDoc {
+                    change:
+                        ViewDocChange::Add {
+                            name,
+                            view_type,
+                            group_by,
+                        },
+                } => Some((
+                    name.clone().unwrap_or_default(),
+                    view_type.clone(),
+                    group_by.is_some(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            adds,
+            vec![
+                ("表格 2".to_owned(), ViewType::Table, false),
+                ("卡片 2".to_owned(), ViewType::Cards, false),
+                ("列表 2".to_owned(), ViewType::List, false),
+                ("看板 2".to_owned(), ViewType::Kanban, true),
+            ],
+            "4 种布局各发一次 Add；看板带 groupBy"
+        );
+    }
+
+    /// 配置视图面板：打开（自动进入名称输入）→ × 关闭整个视图面板。
+    #[gpui::test]
+    fn view_config_panel_opens_and_closes(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        assert!(
+            cx.debug_bounds("base-view-config").is_some(),
+            "配置视图面板必须打开"
+        );
+        assert!(
+            cx.debug_bounds("base-view-rename-input").is_some(),
+            "名称行内输入框必须可见"
+        );
+        assert!(cx.debug_bounds("base-view-layout").is_some());
+        assert!(cx.debug_bounds("base-view-row-height").is_some());
+
+        // `‹ 配置视图` 回到视图下拉（搜索框恢复可用）。
+        let back = cx
+            .debug_bounds("base-view-config-back")
+            .expect("‹ 返回按钮必须可见");
+        cx.simulate_click(back.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-view-config").is_none(),
+            "返回后收起配置视图"
+        );
+        assert!(
+            cx.debug_bounds("base-panel-view").is_some(),
+            "返回后回到视图下拉"
+        );
+        assert!(
+            cx.debug_bounds("base-view-search").is_some(),
+            "返回后搜索框恢复"
+        );
+
+        // 再进配置视图 → × 关闭整个视图面板。
+        open_view_config_panel(cx);
+        let close = cx
+            .debug_bounds("base-view-config-close")
+            .expect("× 必须可见");
+        cx.simulate_click(close.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view-config").is_none());
+        assert!(
+            cx.debug_bounds("base-panel-view").is_none(),
+            "× 关闭整个视图面板"
+        );
+    }
+
+    /// 布局下拉：4 项，选择卡片 → `SetType { view_type: Cards }`。
+    #[gpui::test]
+    fn view_config_layout_selection_emits_set_type(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+
+        let layout = cx
+            .debug_bounds("base-view-layout")
+            .expect("布局下拉必须可见");
+        cx.simulate_click(layout.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view-layout-table").is_some());
+        assert!(cx.debug_bounds("base-view-layout-cards").is_some());
+        assert!(cx.debug_bounds("base-view-layout-list").is_some());
+        assert!(cx.debug_bounds("base-view-layout-kanban").is_some());
+
+        let cards = cx
+            .debug_bounds("base-view-layout-cards")
+            .expect("卡片布局项必须可见");
+        cx.simulate_click(cards.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::WriteBackDoc {
+                change: ViewDocChange::SetType {
+                    index: 0,
+                    view_type: ViewType::Cards,
+                },
+            }]
+        );
+        assert!(
+            cx.debug_bounds("base-view-layout-cards").is_none(),
+            "选择后收起布局下拉"
+        );
+    }
+
+    /// 行高：低 24 / 中 32 / 高 40，只改会话内 UI 状态（不发写回事件）。
+    #[gpui::test]
+    fn view_config_row_height_changes_ui_without_event(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        assert_eq!(
+            cx.debug_bounds("base-row-0")
+                .expect("表格行必须可见")
+                .size
+                .height,
+            px(24.0),
+            "默认低行高 24"
+        );
+
+        let row_height = cx
+            .debug_bounds("base-view-row-height")
+            .expect("行高下拉必须可见");
+        cx.simulate_click(row_height.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view-row-height-low").is_some());
+        assert!(cx.debug_bounds("base-view-row-height-medium").is_some());
+        assert!(cx.debug_bounds("base-view-row-height-high").is_some());
+
+        let high = cx
+            .debug_bounds("base-view-row-height-high")
+            .expect("高行高项必须可见");
+        cx.simulate_click(high.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("base-row-0")
+                .expect("表格行必须可见")
+                .size
+                .height,
+            px(40.0),
+            "高行高 40"
+        );
+        assert!(events.borrow().is_empty(), "行高只改 UI，不发写回事件");
+        assert_eq!(view_snapshot(cx, &view).row_height, RowHeight::High);
+    }
+
+    /// 行高同样作用于列表行（看板卡片不受影响）。
+    #[gpui::test]
+    fn row_height_applies_to_list_rows(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, LIST);
+        update_view(cx, &view, |view, cx| {
+            view.set_row_height(RowHeight::High, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("base-list-row-0")
+                .expect("列表行必须可见")
+                .size
+                .height,
+            px(40.0),
+            "列表行高跟随会话内行高"
+        );
+    }
+
+    /// ⋮ 菜单：复制 / 删除各发一次 `WriteBackDoc`。
+    #[gpui::test]
+    fn view_config_menu_duplicate_and_delete_emit_events(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+
+        let menu = cx
+            .debug_bounds("base-view-config-menu")
+            .expect("⋮ 菜单按钮必须可见");
+        cx.simulate_click(menu.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view-menu-default").is_some());
+        assert!(cx.debug_bounds("base-view-menu-duplicate").is_some());
+        assert!(cx.debug_bounds("base-view-menu-delete").is_some());
+
+        let duplicate = cx
+            .debug_bounds("base-view-menu-duplicate")
+            .expect("复制视图项必须可见");
+        cx.simulate_click(duplicate.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Duplicate { index: 0 },
+            }]
+        );
+
+        // 菜单已收起，重新展开后删除。
+        let menu = cx
+            .debug_bounds("base-view-config-menu")
+            .expect("⋮ 菜单按钮必须可见");
+        cx.simulate_click(menu.center(), Modifiers::default());
+        cx.run_until_parked();
+        let delete = cx
+            .debug_bounds("base-view-menu-delete")
+            .expect("删除视图项必须可见");
+        cx.simulate_click(delete.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::Duplicate { index: 0 },
+                },
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::Remove { index: 0 },
+                },
+            ]
+        );
+    }
+
+    /// 仅剩 1 个视图时「删除视图」禁用（仍展示，但点击不发事件）。
+    #[gpui::test]
+    fn view_config_delete_disabled_for_last_view(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        let menu = cx
+            .debug_bounds("base-view-config-menu")
+            .expect("⋮ 菜单按钮必须可见");
+        cx.simulate_click(menu.center(), Modifiers::default());
+        cx.run_until_parked();
+        let delete = cx
+            .debug_bounds("base-view-menu-delete")
+            .expect("禁用态仍展示「删除视图」");
+        cx.simulate_click(delete.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "最后一个视图不得删除");
+    }
+
+    /// 默认视图：只改会话内状态（不发写回事件），菜单项显示 ✓。
+    #[gpui::test]
+    fn view_config_default_view_is_session_only(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        let menu = cx
+            .debug_bounds("base-view-config-menu")
+            .expect("⋮ 菜单按钮必须可见");
+        cx.simulate_click(menu.center(), Modifiers::default());
+        cx.run_until_parked();
+        let default = cx
+            .debug_bounds("base-view-menu-default")
+            .expect("默认视图项必须可见");
+        cx.simulate_click(default.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "默认视图不写回 `.base`");
+        assert_eq!(view_snapshot(cx, &view).default_view, Some(0));
+        assert!(
+            cx.debug_bounds("base-view-menu-default").is_none(),
+            "选择后菜单收起"
+        );
+    }
+
+    #[test]
+    fn view_rename_validation_rules() {
+        let names = vec![Some("Books".to_owned()), Some("按状态".to_owned()), None];
+        assert_eq!(
+            super::validate_view_rename(&names, 0, "  我的视图  "),
+            Ok("我的视图".to_owned()),
+            "提交前 trim"
+        );
+        assert_eq!(
+            super::validate_view_rename(&names, 0, " \t "),
+            Err(super::ViewRenameError::Empty),
+            "空白名拒绝"
+        );
+        assert_eq!(
+            super::validate_view_rename(&names, 1, " books "),
+            Err(super::ViewRenameError::Duplicate),
+            "与其它视图名大小写不敏感重名（trim 后比较）"
+        );
+        assert_eq!(
+            super::validate_view_rename(&names, 1, "按状态"),
+            Ok("按状态".to_owned()),
+            "排除自身：原名原样提交不算重名"
+        );
+        assert_eq!(
+            super::validate_view_rename(&names, 0, "Books"),
+            Ok("Books".to_owned()),
+            "排除自身：原名原样提交不算重名"
+        );
+        let max = "名".repeat(super::MAX_VIEW_NAME_CHARS);
+        assert_eq!(
+            super::validate_view_rename(&names, 1, &max),
+            Ok(max.clone()),
+            "80 个字符（Unicode 字符数）允许"
+        );
+        let too_long = "名".repeat(super::MAX_VIEW_NAME_CHARS + 1);
+        assert_eq!(
+            super::validate_view_rename(&names, 1, &too_long),
+            Err(super::ViewRenameError::TooLong)
+        );
+        assert_eq!(
+            super::validate_view_rename(&names, 0, "table"),
+            Ok("table".to_owned()),
+            "无名视图（None）不参与去重"
+        );
+    }
+
+    /// 配置视图「名称」→ 行内输入（全选当前名）→ Enter 发 `WriteBackDoc(Rename)`。
+    #[gpui::test]
+    fn view_rename_button_commits_new_name(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        assert!(
+            cx.debug_bounds("base-view-rename-input").is_some(),
+            "打开配置视图必须展开名称行内输入框"
+        );
+        // 初始值 = 当前视图名且全选：直接键入即整体替换。
+        cx.simulate_input("我的视图");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Rename {
+                    index: 0,
+                    name: "我的视图".to_owned(),
+                },
+            }]
+        );
+        assert!(
+            cx.debug_bounds("base-view-rename-input").is_none(),
+            "提交成功后必须关闭输入态"
+        );
+        assert!(
+            cx.debug_bounds("base-view-rename-error").is_none(),
+            "成功后不显示错误"
+        );
+        assert!(
+            cx.debug_bounds("base-view-config").is_some(),
+            "配置视图面板保持打开"
+        );
+    }
+
+    /// 空名 / 重名：不写回、显示错误提示、保持输入态。
+    #[gpui::test]
+    fn view_rename_rejects_empty_and_duplicate_names(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+
+        // (a) 空白名。
+        cx.simulate_input("   ");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "空名不得写回");
+        assert!(
+            cx.debug_bounds("base-view-rename-error").is_some(),
+            "空名必须显示错误提示"
+        );
+        assert!(
+            cx.debug_bounds("base-view-rename-input").is_some(),
+            "校验失败必须保持输入态"
+        );
+
+        // (b) 与另一个视图重名（大小写 / 首尾空白不敏感）。
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(" 按状态 ");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "重名不得写回");
+        assert!(
+            cx.debug_bounds("base-view-rename-error").is_some(),
+            "重名必须显示错误提示"
+        );
+        assert!(cx.debug_bounds("base-view-rename-input").is_some());
+    }
+
+    /// Esc 取消：关闭输入态、不写回、无错误提示。
+    #[gpui::test]
+    fn view_rename_escape_cancels_without_event(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        cx.simulate_input("草稿");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        assert!(events.borrow().is_empty(), "Esc 取消不得写回");
+        assert!(cx.debug_bounds("base-view-rename-input").is_none());
+        assert!(cx.debug_bounds("base-view-rename-error").is_none());
+        assert!(
+            cx.debug_bounds("base-view-config").is_some(),
+            "取消后配置视图面板仍展开"
+        );
+    }
+
+    /// 写回后重建（`replace_document`）清理输入态与订阅，不残留旧实体。
+    #[gpui::test]
+    fn replace_document_closes_view_rename_state(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        cx.simulate_input("未提交草稿");
+        cx.run_until_parked();
+
+        update_view(cx, &view, |view, cx| {
+            view.replace_document(document(TWO_VIEWS), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-view-rename-input").is_none(),
+            "重建后输入态必须关闭"
+        );
+        assert!(cx.debug_bounds("base-view-rename-error").is_none());
+        assert!(
+            cx.debug_bounds("base-view-config").is_none(),
+            "重建后配置视图收起（搜索与展开态清理）"
+        );
+        assert!(events.borrow().is_empty(), "重建不产生写回事件");
+    }
+
+    /// 初始值回退：无名视图用 `view_type` 展示名（与视图 tab 文案一致）。
+    #[gpui::test]
+    fn view_rename_initial_value_falls_back_to_view_type(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, "views:\n  - type: list\n");
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        // 不输入直接 Enter：初始值就是视图类型展示名。
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Rename {
+                    index: 0,
+                    name: "list".to_owned(),
+                },
+            }]
+        );
+    }
+
+    /// 失焦取消：点面板里其它动作 = 点输入框外部 → 关闭输入态，不发 `Rename`。
+    #[gpui::test]
+    fn view_rename_blur_cancels_without_rename_event(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        open_view_config_panel(cx);
+        cx.simulate_input("草稿");
+        cx.run_until_parked();
+
+        // 点 ⋮ 菜单（输入框外部）：先失焦取消，再展开菜单；点「复制视图」执行动作。
+        let menu = cx
+            .debug_bounds("base-view-config-menu")
+            .expect("⋮ 菜单按钮必须可见");
+        cx.simulate_click(menu.center(), Modifiers::default());
+        cx.run_until_parked();
+        let duplicate = cx
+            .debug_bounds("base-view-menu-duplicate")
+            .expect("「复制视图」项必须可见");
+        cx.simulate_click(duplicate.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-view-rename-input").is_none(),
+            "点输入框外部必须关闭输入态"
+        );
+        assert!(
+            !events.borrow().iter().any(|event| matches!(
+                event,
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::Rename { .. }
+                }
+            )),
+            "失焦取消不得写回重命名：{:?}",
+            events.borrow()
         );
     }
 
@@ -5962,40 +7490,6 @@ views:
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("base-row-0").is_some(), "再点一次展开");
-    }
-
-    #[gpui::test]
-    fn header_menu_sorts_and_resets_width(cx: &mut TestAppContext) {
-        let (view, cx) = mount(cx, TABLE);
-        cx.run_until_parked();
-        update_view(cx, &view, |view, cx| {
-            view.toggle_header_menu("note.price", cx);
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("base-header-menu").is_some());
-        assert!(
-            cx.debug_bounds("base-header-menu-sort-desc").is_some(),
-            "菜单包含降序项"
-        );
-
-        let (events, _subscription) = subscribe(cx, &view);
-        update_view(cx, &view, |view, cx| {
-            view.apply_header_menu_item(HeaderMenuItem::SortDesc, cx);
-        });
-        match &events.borrow()[0] {
-            BaseEvent::WriteBack {
-                change: ViewChange::Sort(sort),
-            } => {
-                assert_eq!(sort.len(), 1);
-                assert_eq!(sort[0].property, "note.price");
-                assert_eq!(sort[0].direction, SortDirection::Desc);
-            }
-            other => panic!("期望 Sort 写回，实际 {other:?}"),
-        }
-        assert!(
-            cx.debug_bounds("base-header-menu").is_none(),
-            "执行后菜单收起"
-        );
     }
 
     #[gpui::test]

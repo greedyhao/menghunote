@@ -17,8 +17,8 @@
 use std::path::Path;
 
 use gpui::{
-    div, AppContext as _, Entity, InteractiveElement as _, Modifiers, ParentElement as _, Render,
-    Styled as _, TestAppContext, VisualTestContext,
+    div, px, AppContext as _, Entity, InteractiveElement as _, Modifiers, ParentElement as _,
+    Render, Styled as _, TestAppContext, VisualTestContext,
 };
 use menghunote_app::bases::view::{BasePanel, BaseSnapshot, FilterOperator, KanbanDrag};
 use menghunote_app::bases::BaseMode;
@@ -618,6 +618,57 @@ fn duplicate_and_delete_view_update_tabs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn column_menu_summary_writes_source(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("column-summary");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.toggle_column_menu("file.name", cx);
+            view.apply_column_menu_item(
+                menghunote_app::bases::column_menu::ColumnMenuItem::Summaries,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("base-summary-menu").is_some(),
+        "汇总子菜单可见"
+    );
+
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.set_summary(
+                "file.name",
+                Some(menghunote_app::bases::column_menu::SummaryChoice::Sum),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        editor_text(cx, &shell).contains("file.name: Sum"),
+        "源码应写入汇总"
+    );
+
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.set_summary("file.name", None, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !editor_text(cx, &shell).contains("file.name: Sum"),
+        "清除后源码不再有该汇总"
+    );
+}
+
+#[gpui::test]
 fn map_view_shows_unsupported_empty_state(cx: &mut TestAppContext) {
     let (_dir, vault) = temp_vault("map");
     seed_note(&vault, "Map.base", "views:\n  - type: map\n");
@@ -980,4 +1031,194 @@ fn chinese_and_emoji_titles_render(cx: &mut TestAppContext) {
     // 普通笔记不建 BaseView（doc_kind 只认 `.base` 后缀）。
     assert!(cx.update(|_window, app| shell.read(app).active_base_view().is_none()));
     assert!(cx.update(|_window, app| shell.read(app).active_note_id().is_some()));
+}
+
+/// 视图重命名 UI（task-18）：面板「重命名」→ 行内输入 → `WriteBackDoc(Rename)` 写回
+/// `.base` 正文 → 重建后输入态关闭、视图 tab 与源码 `name:` 同步更新。
+#[gpui::test]
+fn view_rename_button_writes_back_name(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("view-rename");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+    assert_eq!(
+        base_snapshot(cx, &shell).view_tabs,
+        vec!["Books".to_owned()]
+    );
+
+    // 视图下拉 →「› 配置视图」→ 名称行内输入（初始全选，键入即整体替换）。
+    click_selector(cx, "base-view-selector");
+    assert!(
+        cx.debug_bounds("base-panel-view").is_some(),
+        "视图选择器必须展开视图面板"
+    );
+    assert!(
+        cx.debug_bounds("base-view-search").is_some(),
+        "视图下拉顶部必须有搜索框"
+    );
+    click_selector(cx, "base-view-config-open");
+    assert!(
+        cx.debug_bounds("base-view-config").is_some(),
+        "› 必须打开配置视图面板"
+    );
+    assert!(
+        cx.debug_bounds("base-view-rename-input").is_some(),
+        "配置视图必须进入名称行内输入"
+    );
+    cx.simulate_input("我的视图");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.view_tabs[0], "我的视图", "视图 tab 名必须更新");
+    let source = editor_text(cx, &shell);
+    assert!(
+        source.contains("我的视图"),
+        "源码 `name:` 必须写回：\n{source}"
+    );
+    let parsed = parse_base_config(&source).expect("写回后源码仍可解析");
+    assert_eq!(
+        parsed.config.views[0].name.as_deref(),
+        Some("我的视图"),
+        "写回后的视图名"
+    );
+    assert!(
+        cx.debug_bounds("base-view-rename-input").is_none(),
+        "写回重建后输入态必须关闭"
+    );
+    assert!(
+        cx.debug_bounds("base-view-config").is_none(),
+        "写回重载后配置视图收起"
+    );
+    assert!(
+        cx.debug_bounds("base-panel-view").is_some(),
+        "写回后视图下拉保持展开"
+    );
+}
+
+/// 视图下拉（task-20）：搜索过滤 →「＋ 添加视图」→ 看板 → `base-kanban` 可见。
+#[gpui::test]
+fn view_dropdown_search_and_add_kanban(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("view-dropdown-kanban");
+    seed_note(&vault, "Alpha", "---\nstatus: Done\n---\nAlpha 正文");
+    seed_note(&vault, "Beta", "---\nstatus: Todo\n---\nBeta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    click_selector(cx, "base-view-selector");
+    assert!(
+        cx.debug_bounds("base-view-search").is_some(),
+        "下拉顶部必须有搜索框"
+    );
+    // 搜索「视图」：唯一视图名 Books 不匹配 → 列表过滤为空（添加入口仍在）。
+    cx.simulate_input("视图");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("base-tab-0").is_none(),
+        "不匹配的视图必须被过滤"
+    );
+    // 清空搜索 → 列表恢复。
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("base-tab-0").is_some(),
+        "清空搜索后列表恢复"
+    );
+
+    // 「＋ 添加视图」→ 看板 → `base-kanban` 可见。
+    click_selector(cx, "base-view-add");
+    assert!(
+        cx.debug_bounds("base-view-add-kanban").is_some(),
+        "「＋ 添加视图」必须展开 4 种布局"
+    );
+    click_selector(cx, "base-view-add-kanban");
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.view_tabs.len(), 2, "新增看板视图");
+    assert_eq!(snapshot.active_view, 1, "新增后选中看板");
+    assert!(cx.debug_bounds("base-kanban").is_some(), "看板必须可见");
+    let source = editor_text(cx, &shell);
+    assert!(
+        source.contains("type: kanban"),
+        "源码必须写回 kanban：\n{source}"
+    );
+    assert!(
+        source.contains("groupBy:"),
+        "看板必须带默认 groupBy：\n{source}"
+    );
+}
+
+/// 配置视图（task-20）：改名 → 行高（低 24 / 高 40，不写回）→ 布局切卡片。
+#[gpui::test]
+fn view_config_rename_layout_and_row_height(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("view-config");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    // 改名：配置视图 → 名称行内输入（全选，键入即整体替换）。
+    click_selector(cx, "base-view-selector");
+    click_selector(cx, "base-view-config-open");
+    assert!(
+        cx.debug_bounds("base-view-config").is_some(),
+        "配置视图面板必须打开"
+    );
+    cx.simulate_input("我的视图");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        base_snapshot(cx, &shell).view_tabs,
+        vec!["我的视图".to_owned()],
+        "改名必须写回"
+    );
+    assert!(
+        cx.debug_bounds("base-view-config").is_none(),
+        "写回重载后配置视图收起"
+    );
+
+    // 行高：默认低 24 → 高 40（只改会话内 UI，不写 `.base`）。
+    click_selector(cx, "base-view-config-open");
+    assert_eq!(
+        cx.debug_bounds("base-row-0")
+            .expect("表格行必须可见")
+            .size
+            .height,
+        px(24.0),
+        "默认低行高 24"
+    );
+    click_selector(cx, "base-view-row-height");
+    click_selector(cx, "base-view-row-height-high");
+    assert_eq!(
+        cx.debug_bounds("base-row-0")
+            .expect("表格行必须可见")
+            .size
+            .height,
+        px(40.0),
+        "高行高 40"
+    );
+    assert!(
+        !editor_text(cx, &shell).contains("rowHeight"),
+        "行高不得写回 `.base`"
+    );
+
+    // 布局：表格 → 卡片（写回 `type: cards`，渲染卡片）。
+    click_selector(cx, "base-view-layout");
+    click_selector(cx, "base-view-layout-cards");
+    assert!(
+        cx.debug_bounds("base-cards").is_some(),
+        "切换布局后必须渲染卡片视图"
+    );
+    let source = editor_text(cx, &shell);
+    assert!(
+        source.contains("type: cards"),
+        "布局必须写回 cards：\n{source}"
+    );
 }

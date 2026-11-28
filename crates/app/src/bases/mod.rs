@@ -9,7 +9,9 @@
 //! 模型层**不重复求值语义**：filters / 公式 / 单元格 / 汇总全部由 `bases-query` 负责，
 //! 这里只做状态编排（何时解析、何时重建 table、把哪个视图与 `this` 传给引擎）。
 
+pub mod column_menu;
 pub mod model;
+pub mod summaries_ui;
 pub mod table_ui;
 pub mod view;
 pub mod view_manage;
