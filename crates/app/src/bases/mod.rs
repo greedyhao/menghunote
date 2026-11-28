@@ -10,6 +10,7 @@
 //! 这里只做状态编排（何时解析、何时重建 table、把哪个视图与 `this` 传给引擎）。
 
 pub mod model;
+pub mod table_ui;
 pub mod view;
 
 pub use model::{BaseDocument, BaseMode};

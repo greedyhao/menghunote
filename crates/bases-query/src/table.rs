@@ -139,10 +139,12 @@ pub struct TableRow {
 }
 
 /// 一个分组（`groupBy` 的一个取值）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableGroup {
     /// 分组键（`groupBy` 属性的展示文本）。
     pub key: String,
+    /// 分组原始值（kanban 拖拽写回用；`Error` / 列表等不可写回的值仍原样保留）。
+    pub raw_value: Option<Value>,
     /// 组内行下标（指向 [`TableResult::rows`]，升序）。
     pub row_indices: Vec<usize>,
 }
@@ -296,16 +298,27 @@ pub fn build_table(
             .iter()
             .map(|spec| env.eval(note, &formulas, &spec.property))
             .collect();
-        let group_key = view.group_by.as_ref().map(|group_by| {
-            // 列存在时复用该格 display（同一表达式同值），否则单独求值。
-            match columns
-                .iter()
-                .position(|column| column.expr == group_by.property)
-            {
-                Some(index) => cells[index].display.clone(),
-                None => cell_display(&env.eval(note, &formulas, &group_by.property)),
+        let (group_key, group_value) = match view.group_by.as_ref() {
+            Some(group_by) => {
+                // 列存在时复用该格（display + 原始值），否则单独求值一次。
+                // **不能**对同一表达式求值两次：`random()` 会推进 rng，两次结果不同。
+                match columns
+                    .iter()
+                    .position(|column| column.expr == group_by.property)
+                {
+                    Some(index) => (
+                        Some(cells[index].display.clone()),
+                        Some(cells[index].value.clone()),
+                    ),
+                    None => {
+                        let value = env.eval(note, &formulas, &group_by.property);
+                        let display = cell_display(&value);
+                        (Some(display), Some(value))
+                    }
+                }
             }
-        });
+            None => (None, None),
+        };
 
         entries.push(RowEntry {
             row: TableRow {
@@ -316,6 +329,7 @@ pub fn build_table(
             },
             sort_keys,
             group_key,
+            group_value,
         });
     }
 
@@ -360,6 +374,8 @@ struct RowEntry {
     sort_keys: Vec<Value>,
     /// `groupBy` 属性的展示文本（无 `groupBy` 时为 `None`）。
     group_key: Option<String>,
+    /// `groupBy` 属性的原始值（无 `groupBy` 时为 `None`）。
+    group_value: Option<Value>,
 }
 
 /// 一次 `build_table` 内的求值环境（只读上下文 + 可变随机源）。
@@ -505,12 +521,14 @@ fn build_groups(view: &BaseView, entries: &[RowEntry]) -> Vec<TableGroup> {
     // 行序 = 排序后的行序，保证组内下标与 `rows` 对齐且确定。
     let mut keys: Vec<String> = Vec::new();
     let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut raw_values: BTreeMap<String, Option<Value>> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let key = entry.group_key.clone().unwrap_or_default();
         if let Some(row_indices) = buckets.get_mut(&key) {
             row_indices.push(index);
         } else {
             keys.push(key.clone());
+            raw_values.insert(key.clone(), entry.group_value.clone());
             buckets.insert(key, vec![index]);
         }
     }
@@ -527,9 +545,11 @@ fn build_groups(view: &BaseView, entries: &[RowEntry]) -> Vec<TableGroup> {
         return keys
             .into_iter()
             .filter_map(|key| {
-                buckets
-                    .remove(&key)
-                    .map(|row_indices| TableGroup { key, row_indices })
+                buckets.remove(&key).map(|row_indices| TableGroup {
+                    key: key.clone(),
+                    raw_value: raw_values.remove(&key).flatten(),
+                    row_indices,
+                })
             })
             .collect();
     }
@@ -539,6 +559,7 @@ fn build_groups(view: &BaseView, entries: &[RowEntry]) -> Vec<TableGroup> {
         .filter_map(|key| {
             buckets.get(key).map(|row_indices| TableGroup {
                 key: key.clone(),
+                raw_value: raw_values.get(key).cloned().flatten(),
                 row_indices: row_indices.clone(),
             })
         })
@@ -918,6 +939,15 @@ mod tests {
         assert_eq!(ordered.groups[0].row_indices, vec![0, 2]);
         assert_eq!(ordered.groups[1].key, "Doing");
         assert_eq!(ordered.groups[1].row_indices, vec![1]);
+        assert_eq!(
+            ordered.groups[0].raw_value,
+            Some(Value::Str("Done".to_owned())),
+            "分组保留原始值供 kanban 拖拽写回"
+        );
+        assert_eq!(
+            ordered.groups[1].raw_value,
+            Some(Value::Str("Doing".to_owned()))
+        );
 
         let only = table(
             "views:\n  - type: table\n    order:\n      - file.name\n    groupBy:\n      property: note.status\n    groupOrder:\n      - Doing\n",

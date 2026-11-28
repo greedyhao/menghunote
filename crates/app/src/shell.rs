@@ -41,8 +41,8 @@ use menghunote_storage::session::{
 };
 use menghunote_storage::session::{DriverOptions, SessionDriver};
 use menghunote_storage::{
-    list_backlinks, list_tree_sorted, Backlink, StorageError, StructureWriter, SyncContext,
-    TreeEntry, TreeSort, Vault,
+    append_updates, list_backlinks, list_tree_sorted, load_body_doc, materialize_body, Backlink,
+    StorageError, StructureWriter, SyncContext, TreeEntry, TreeSort, UpdateRecord, Vault,
 };
 
 use crate::bases::{BaseDocument, BaseEvent, BaseMode, BaseView};
@@ -4372,6 +4372,12 @@ impl AppShell {
                 }
             }
             BaseEvent::WriteBack { change } => self.apply_base_writeback(change, cx),
+            BaseEvent::MoveCard {
+                note_id,
+                property,
+                value,
+                target,
+            } => self.move_base_card(note_id, property, value, target, cx),
             BaseEvent::NewNote => {
                 // 事件回调拿不到 `&mut Window`：置标记，下一帧 render 里真正创建。
                 self.pending_create_note = true;
@@ -4476,6 +4482,112 @@ impl AppShell {
         );
         base.update(cx, |view, cx| view.replace_document(new_document, cx));
         self.notice = Some("视图已保存".to_owned());
+        cx.notify();
+    }
+
+    /// kanban 卡片移动到另一列：把目标笔记的 frontmatter 属性改成目标分组值。
+    ///
+    /// 只改目标笔记的 body（frontmatter 值区间 / 关闭分隔符前插入 / 无 frontmatter 时补块），
+    /// 一次 `BodyDoc` 编辑 + 一条 update + 同步物化，然后重载行源与看板。不能写回
+    /// `file.*` / `formula.*`（视图层已禁止拖动），这里再兜底拒绝。
+    fn move_base_card(
+        &mut self,
+        note_id: String,
+        property: String,
+        value: String,
+        target: String,
+        cx: &mut Context<Self>,
+    ) {
+        if property.is_empty()
+            || property.contains(':')
+            || property.contains('\n')
+            || value.contains('\n')
+        {
+            self.notice = Some("卡片移动被拒绝：分组属性/值不合法".to_owned());
+            return;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.note_id == note_id)
+        {
+            self.notice = Some("目标笔记正在编辑中，无法移动".to_owned());
+            return;
+        }
+        let Some(entry) = self
+            .tree
+            .iter()
+            .find(|entry| entry.note_id.as_deref() == Some(note_id.as_str()))
+            .cloned()
+        else {
+            self.notice = Some("目标笔记不存在（可能已删除）".to_owned());
+            return;
+        };
+        let Some(body_doc_id) = entry.body_doc_id.clone() else {
+            self.notice = Some("目标笔记缺少正文文档".to_owned());
+            return;
+        };
+        let (doc, head) = match load_body_doc(&self.vault, &body_doc_id, self.peer_id, None) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("[menghunote] 读取卡片目标笔记失败：{error}");
+                self.notice = Some("读取目标笔记失败".to_owned());
+                return;
+            }
+        };
+        let source = doc.text();
+        let Some((start, len, replacement)) = plan_frontmatter_set(&source, &property, &value)
+        else {
+            self.notice = Some("目标笔记的 frontmatter 无法定位".to_owned());
+            return;
+        };
+        if let Err(error) = doc.replace_scalars(start, len, &replacement) {
+            eprintln!("[menghunote] 写回卡片分组失败：{error}");
+            self.notice = Some("写回卡片分组失败".to_owned());
+            return;
+        }
+        let base = match head.version_vector() {
+            Ok(base) => base,
+            Err(error) => {
+                eprintln!("[menghunote] 解码卡片目标笔记版本失败：{error}");
+                self.notice = Some("写回卡片分组失败".to_owned());
+                return;
+            }
+        };
+        let update = match doc.pending_update(&base) {
+            Ok(update) => update,
+            Err(error) => {
+                eprintln!("[menghunote] 导出卡片目标笔记增量失败：{error}");
+                self.notice = Some("写回卡片分组失败".to_owned());
+                return;
+            }
+        };
+        let head = match append_updates(
+            &self.vault,
+            &body_doc_id,
+            head.head_seq,
+            &[UpdateRecord::new("kanban", update)],
+        ) {
+            Ok(head) => head,
+            Err(error) => {
+                eprintln!("[menghunote] 写入卡片目标笔记失败：{error}");
+                self.notice = Some("目标笔记已变化，请重试".to_owned());
+                return;
+            }
+        };
+        if let Err(error) = materialize_body(
+            &self.vault,
+            &note_id,
+            &body_doc_id,
+            head.head_seq,
+            self.peer_id,
+        ) {
+            eprintln!("[menghunote] 物化卡片目标笔记失败：{error}");
+            self.notice = Some("写回已保存，但列表刷新失败".to_owned());
+            return;
+        }
+        self.notice = Some(format!("已移动到「{target}」"));
+        self.reload_base_view(cx);
         cx.notify();
     }
 
@@ -10444,6 +10556,34 @@ fn build_base_view(
 /// 走 storage 的只读 API：`list_notes` 拿结构顺序的笔记列表，逐篇 `note_by_id` 读
 /// raw 记录（frontmatter/tags/links/embeds/backlinks 已物化）。v1 每次打开 `.base`
 /// 重建一次；大库（万篇）下这是 O(n) 次查询，M6 性能 smoke 再决定是否加缓存/批量读。
+/// 生成「把 frontmatter 的 `key` 设为 `value_yaml`」的字符区间编辑。
+///
+/// - 属性已存在：只替换值区间（保留 key / 冒号后的空格 / 行内其它内容）；
+/// - 属性缺失：在关闭 `---` 前插入一行；
+/// - 没有 frontmatter：在正文最前面补 `---\nkey: value\n---\n`。
+///
+/// 返回 `(起始字符下标, 删除字符数, 替换文本)`，供 `BodyDoc::replace_scalars` 使用。
+fn plan_frontmatter_set(
+    source: &str,
+    key: &str,
+    value_yaml: &str,
+) -> Option<(usize, usize, String)> {
+    let Some(frontmatter) = menghunote_markdown::frontmatter::parse(source) else {
+        return Some((0, 0, format!("---\n{key}: {value_yaml}\n---\n")));
+    };
+    if let Some(property) = frontmatter
+        .properties
+        .iter()
+        .find(|property| property.key == key)
+    {
+        let start = source[..property.value_range.start].chars().count();
+        let len = source[property.value_range.clone()].chars().count();
+        return Some((start, len, value_yaml.to_owned()));
+    }
+    let at = source[..frontmatter.closing_start].chars().count();
+    Some((at, 0, format!("{key}: {value_yaml}\n")))
+}
+
 fn load_notes_view(vault: &Vault) -> Result<menghunote_bases_query::NotesView, StorageError> {
     let entries = menghunote_storage::list_notes(vault)?;
     let mut records = Vec::with_capacity(entries.len());
@@ -11350,7 +11490,7 @@ fn _assert_app(_: &App) {}
 
 #[cfg(test)]
 mod tests {
-    use super::visible_rows;
+    use super::{plan_frontmatter_set, visible_rows};
     use gpui::{px, Point, Size};
     use menghunote_storage::{NodeKind, TreeEntry};
     use std::collections::HashSet;
@@ -11702,6 +11842,45 @@ mod tests {
                 x: px(0.0),
                 y: px(0.0),
             }
+        );
+    }
+
+    #[test]
+    fn frontmatter_set_replaces_existing_value() {
+        let source = "---\nstatus: Doing\n---\n正文";
+        let (start, len, replacement) =
+            plan_frontmatter_set(source, "status", "Done").expect("计划");
+        let mut chars: Vec<char> = source.chars().collect();
+        chars.splice(start..start + len, replacement.chars());
+        assert_eq!(
+            chars.into_iter().collect::<String>(),
+            "---\nstatus: Done\n---\n正文"
+        );
+    }
+
+    #[test]
+    fn frontmatter_set_inserts_missing_property() {
+        let source = "---\ntitle: Alpha\n---\n正文";
+        let (start, len, replacement) =
+            plan_frontmatter_set(source, "status", "Done").expect("计划");
+        let mut chars: Vec<char> = source.chars().collect();
+        chars.splice(start..start + len, replacement.chars());
+        assert_eq!(
+            chars.into_iter().collect::<String>(),
+            "---\ntitle: Alpha\nstatus: Done\n---\n正文"
+        );
+    }
+
+    #[test]
+    fn frontmatter_set_creates_block_when_absent() {
+        let source = "正文";
+        let (start, len, replacement) =
+            plan_frontmatter_set(source, "status", "Done").expect("计划");
+        let mut chars: Vec<char> = source.chars().collect();
+        chars.splice(start..start + len, replacement.chars());
+        assert_eq!(
+            chars.into_iter().collect::<String>(),
+            "---\nstatus: Done\n---\n正文"
         );
     }
 

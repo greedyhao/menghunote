@@ -56,7 +56,8 @@
 //! `base-order-row-{index}` / `base-order-up-{index}` / `base-order-down-{index}` /
 //! `base-order-remove-{index}` / `base-order-add` / `base-order-input` /
 //! `base-search-input` / `base-search-clear` / `base-header-row` / `base-header-{expr}` /
-//! `base-header-info-{expr}` / `base-row-{i}` / `base-group-{key}` / `base-summary-row` /
+//! `base-header-info-{expr}` / `base-row-{i}` / `base-cards` / `base-card-{i}` /
+//! `base-list` / `base-list-row-{i}` / `base-group-{key}` / `base-summary-row` /
 //! `base-summary-{column}` / `base-source-toggle` / `base-error` / `base-warnings` /
 //! `base-warning-{i}` / `base-empty` / `base-filter-chip-{i}` /
 //! `base-filter-chip-remove-{i}` / `base-filter-add` / `base-filters-read-only` /
@@ -73,12 +74,17 @@ use gpui::{
     div, px, AnyElement, Context, Entity, EventEmitter, IntoElement, MouseButton, MouseDownEvent,
     Render, SharedString, Subscription, Window,
 };
+use menghunote_bases_core::eval::display_value;
+use menghunote_bases_core::Value;
 use menghunote_bases_query::{
-    ByteSpan, Column, FilterNode, SortDirection, SortSpec, TableResult, ViewChange,
+    ByteSpan, Column, FilterNode, SortDirection, SortSpec, TableResult, ViewChange, ViewType,
 };
 use menghunote_i18n::{msg, t, t_with};
 
 use super::model::{BaseDocument, BaseMode};
+use super::table_ui::{
+    header_menu_items, reorder_order, ColumnWidths, GroupCollapse, HeaderMenuItem,
+};
 use crate::sidebar_rename::{RenameEvent, RenameInput};
 
 /// 工具条展开的内联面板（同一时间只开一个；再点同一动作收起）。
@@ -115,10 +121,46 @@ pub enum BaseEvent {
         /// 目标字段变更。
         change: ViewChange,
     },
+    /// kanban 卡片拖到另一列：把目标笔记的 `groupBy` 属性改成 `value`（宿主写 frontmatter）。
+    MoveCard {
+        /// 目标笔记 ID。
+        note_id: String,
+        /// frontmatter 属性 key（`note.` 前缀已去掉）。
+        property: String,
+        /// 目标列对应的 YAML 标量文本（已按类型加引号/转义）。
+        value: String,
+        /// 目标列展示键（提示文案用）。
+        target: String,
+    },
     /// 「＋ 新建」：走宿主的笔记创建路径（视图不建库）。
     NewNote,
     /// 重新读取行源并重载（外部修改 / 写回冲突后）。
     Refresh,
+}
+
+/// kanban 拖拽载荷（卡片 → 另一列）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanDrag {
+    /// 被拖的笔记 ID。
+    pub note_id: String,
+    /// 卡片标题（拖拽 ghost 显示用）。
+    pub title: String,
+}
+
+impl Render for KanbanDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "base-kanban-drag-ghost".to_string())
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(crate::theme::current_theme().border)
+            .bg(crate::theme::current_theme().surface_muted)
+            .text_size(px(12.0))
+            .text_color(crate::theme::current_theme().text)
+            .child(SharedString::from(self.title.clone()))
+    }
 }
 
 /// 筛选操作符（Obsidian Bases 风格，12 种）。
@@ -590,7 +632,7 @@ fn filter_property_group(expr: &str) -> String {
 }
 
 /// 视图状态的只读快照（headless 断言 / 诊断用；不参与渲染）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BaseSnapshot {
     /// 当前模式。
     pub mode: BaseMode,
@@ -610,8 +652,8 @@ pub struct BaseSnapshot {
     pub groups: Vec<String>,
     /// 汇总（列表达式, 展示文本）。
     pub summaries: Vec<(String, String)>,
-    /// 当前视图是否为暂不实现的 kanban。
-    pub kanban_deferred: bool,
+    /// kanban 列（`groupBy` 键 + 卡片数；非 kanban 也带上，便于测试）。
+    pub kanban_columns: Vec<KanbanColumnSnapshot>,
     /// 不支持的视图类型原文（`map` / 未知 type）。
     pub unsupported: Option<String>,
     /// 筛选 chips（`and` 语句列表；只读形态为空）。
@@ -634,6 +676,53 @@ pub struct BaseSnapshot {
     pub filter_combinator: FilterCombinator,
     /// 值选择器当前可见候选（已按搜索词过滤；未展开为空）。
     pub filter_value_choices: Vec<String>,
+    /// 自定义列宽（列表达式, 宽度）。
+    pub column_widths: Vec<(String, f32)>,
+    /// 已折叠的分组 key。
+    pub collapsed_groups: Vec<String>,
+}
+
+/// kanban 列快照（诊断 / headless 断言用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanColumnSnapshot {
+    /// 列键（`groupBy` 属性的展示文本）。
+    pub key: String,
+    /// 卡片数。
+    pub card_count: usize,
+}
+
+/// 列宽拖拽状态：列表达式 + 按下时的鼠标 x。
+#[derive(Debug, Clone, PartialEq)]
+struct ColumnResize {
+    /// 正在拖拽的列表达式。
+    expr: String,
+    /// 按下时的鼠标 x（逻辑像素）。
+    start_x: f32,
+}
+
+/// 表头拖拽载荷（列换位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeaderDrag {
+    /// 被拖的列表达式。
+    expr: String,
+    /// 列展示名（拖拽 ghost 用）。
+    title: String,
+}
+
+impl Render for HeaderDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "base-header-drag-ghost".to_string())
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(crate::theme::current_theme().border)
+            .bg(crate::theme::current_theme().surface_muted)
+            .text_size(px(11.0))
+            .text_color(crate::theme::current_theme().text)
+            .child(SharedString::from(self.title.clone()))
+    }
 }
 
 /// `.base` 表格视图（GPUI 实体）。
@@ -680,6 +769,14 @@ pub struct BaseView {
     filter_value_input: Option<Entity<RenameInput>>,
     /// 值输入框事件订阅。
     _filter_value_events: Option<Subscription>,
+    /// 表格列宽（自定义宽度 / 拖拽状态）。
+    column_widths: ColumnWidths,
+    /// 列宽拖拽起点：`(列表达式, 按下时鼠标 x)`。
+    column_resize: Option<ColumnResize>,
+    /// 分组折叠集合（默认全部展开）。
+    group_collapse: GroupCollapse,
+    /// 当前展开的列头 ⓘ 菜单（列表达式）。
+    header_menu: Option<String>,
 }
 
 impl BaseView {
@@ -708,6 +805,10 @@ impl BaseView {
             filter_value_search: String::new(),
             filter_value_input: None,
             _filter_value_events: None,
+            column_widths: ColumnWidths::new(),
+            column_resize: None,
+            group_collapse: GroupCollapse::new(),
+            header_menu: None,
         }
     }
 
@@ -820,7 +921,18 @@ impl BaseView {
                         .collect()
                 })
                 .unwrap_or_default(),
-            kanban_deferred: self.document.is_kanban_deferred(),
+            kanban_columns: table
+                .map(|table| {
+                    table
+                        .groups
+                        .iter()
+                        .map(|group| KanbanColumnSnapshot {
+                            key: group.key.clone(),
+                            card_count: group.row_indices.len(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             unsupported: table.and_then(|table| table.unsupported.clone()),
             filter_chips: self.filter_chips(),
             sort: self
@@ -844,6 +956,26 @@ impl BaseView {
                 .filter_value_picker
                 .map(|index| self.filter_value_visible_choices(index))
                 .unwrap_or_default(),
+            column_widths: table
+                .map(|table| {
+                    table
+                        .columns
+                        .iter()
+                        .filter(|column| self.column_widths.is_custom(&column.expr))
+                        .map(|column| (column.expr.clone(), self.column_widths.width(&column.expr)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            collapsed_groups: table
+                .map(|table| {
+                    table
+                        .groups
+                        .iter()
+                        .filter(|group| self.group_collapse.is_collapsed(&group.key))
+                        .map(|group| group.key.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -854,6 +986,145 @@ impl BaseView {
             .view()
             .and_then(|view| view.group_by.as_ref())
             .map(|group| (group.property.clone(), group.direction))
+    }
+
+    /// 切换分组折叠（表头/组头点击）。
+    pub fn toggle_group_collapse(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.group_collapse.toggle(key);
+        cx.notify();
+    }
+
+    /// 开始拖拽列宽。
+    pub fn begin_column_resize(&mut self, expr: &str, x: f32, cx: &mut Context<Self>) {
+        self.column_widths.begin_resize(expr);
+        self.column_resize = Some(ColumnResize {
+            expr: expr.to_owned(),
+            start_x: x,
+        });
+        cx.notify();
+    }
+
+    /// 拖拽中：按「起始宽度 + 鼠标位移」更新列宽。
+    pub fn update_column_resize(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(resize) = &self.column_resize else {
+            return;
+        };
+        let delta = x - resize.start_x;
+        self.column_widths.resize_by(delta);
+        cx.notify();
+    }
+
+    /// 结束列宽拖拽（宽度保留）。
+    pub fn finish_column_resize(&mut self, cx: &mut Context<Self>) {
+        if self.column_resize.take().is_some() {
+            self.column_widths.finish_resize();
+            cx.notify();
+        }
+    }
+
+    /// 当前列宽（默认值或自定义值）。
+    #[must_use]
+    pub fn column_width(&self, expr: &str) -> f32 {
+        self.column_widths.width(expr)
+    }
+
+    /// 展开/收起列头 ⓘ 菜单。
+    pub fn toggle_header_menu(&mut self, expr: &str, cx: &mut Context<Self>) {
+        if self.header_menu.as_deref() == Some(expr) {
+            self.header_menu = None;
+        } else {
+            self.header_menu = Some(expr.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 当前 `order`（为空时回退到当前列表达式），供表头拖拽换列。
+    fn current_order(&self) -> Vec<String> {
+        let order = self
+            .document
+            .view()
+            .map(|view| view.order.clone())
+            .unwrap_or_default();
+        if !order.is_empty() {
+            return order;
+        }
+        self.document
+            .table()
+            .map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column.expr.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 表头拖拽换列：`from` 移到 `to` 的最终下标后写回 `order`。
+    pub fn drop_header(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let order = self.current_order();
+        let (Some(from_index), Some(to_index)) = (
+            order.iter().position(|expr| expr == from),
+            order.iter().position(|expr| expr == to),
+        ) else {
+            return;
+        };
+        if from_index == to_index {
+            return;
+        }
+        self.emit_order(reorder_order(&order, from_index, to_index), cx);
+        self.header_menu = None;
+    }
+
+    /// 执行列头 ⓘ 菜单项（操作 `header_menu` 当前指向的列）。
+    pub fn apply_header_menu_item(&mut self, item: HeaderMenuItem, cx: &mut Context<Self>) {
+        let Some(expr) = self.header_menu.clone() else {
+            return;
+        };
+        match item {
+            HeaderMenuItem::SortAsc | HeaderMenuItem::SortDesc => {
+                let mut sort = self.document.sort_specs().to_vec();
+                let direction = if item == HeaderMenuItem::SortAsc {
+                    SortDirection::Asc
+                } else {
+                    SortDirection::Desc
+                };
+                if let Some(spec) = sort.iter_mut().find(|spec| spec.property == expr) {
+                    spec.direction = direction;
+                } else {
+                    sort.push(SortSpec {
+                        property: expr.clone(),
+                        direction,
+                    });
+                }
+                self.emit_sort(sort, cx);
+            }
+            HeaderMenuItem::ClearSort => {
+                let sort: Vec<SortSpec> = self
+                    .document
+                    .sort_specs()
+                    .iter()
+                    .filter(|spec| spec.property != expr)
+                    .cloned()
+                    .collect();
+                self.emit_sort(sort, cx);
+            }
+            HeaderMenuItem::ResetWidth => {
+                self.column_widths.reset(&expr);
+                cx.notify();
+            }
+            HeaderMenuItem::HideColumn => {
+                if let Some(index) = self
+                    .current_order()
+                    .iter()
+                    .position(|candidate| candidate == &expr)
+                {
+                    self.remove_column(index, cx);
+                }
+            }
+        }
+        self.header_menu = None;
+        cx.notify();
     }
 
     /// 当前展开的面板（`None` = 全部收起）。
@@ -2840,20 +3111,225 @@ impl BaseView {
             .into_any_element()
     }
 
-    /// 表格主体：空态判定 → 表头 → 分组/行（按搜索过滤）→ 汇总行。
-    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.document.views().is_empty() {
-            return Self::empty_state(t(msg::bases::EMPTY_NO_VIEWS));
+    /// kanban 的分组属性对应的 frontmatter key（不可写回时 `None`）。
+    ///
+    /// 只接受 `note.<key>` 或裸 `<key>`；`file.*` / `formula.*` / `this.*`（以及带方法链、
+    /// 空格的表达式）不写回——拖动只改目标笔记的 frontmatter，不移动文件/公式。
+    fn kanban_group_key(&self) -> Option<String> {
+        let property = self.document.view()?.group_by.as_ref()?.property.as_str();
+        if property.starts_with("file.")
+            || property.starts_with("formula.")
+            || property.starts_with("this.")
+        {
+            return None;
         }
-        if self.document.is_kanban_deferred() {
-            return Self::empty_state(t(msg::bases::EMPTY_KANBAN));
+        let key = property.strip_prefix("note.").unwrap_or(property);
+        if key.is_empty()
+            || key.contains('.')
+            || key.contains('(')
+            || key.contains(')')
+            || key.chars().any(char::is_whitespace)
+        {
+            return None;
         }
+        Some(key.to_owned())
+    }
+
+    /// 分组原始值 → YAML 标量（只支持文本/数字/布尔；空值/列表/日期不写回）。
+    fn kanban_value_yaml(value: &Value) -> Option<String> {
+        match value {
+            Value::Str(text) => Some(menghunote_markdown::frontmatter::quote_text_if_needed(text)),
+            Value::Number(_) => display_value(value).ok(),
+            Value::Bool(flag) => Some(flag.to_string()),
+            _ => None,
+        }
+    }
+
+    /// kanban 主体：按 `groupBy` 的列 + 卡片（横向滚动；卡片可拖到别的列）。
+    fn render_kanban(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
         let Some(table) = self.document.table() else {
             return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
         };
-        if let Some(kind) = &table.unsupported {
-            return Self::empty_state(t_with(msg::bases::EMPTY_UNSUPPORTED, &[("name", kind)]));
+        if table.rows.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
         }
+        if self.kanban_group_key().is_none() || table.groups.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_KANBAN));
+        }
+        let visible = self.visible_row_indices();
+        if visible.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_SEARCH_MATCH));
+        }
+
+        let mut board = div()
+            .id("base-kanban")
+            .debug_selector(|| "base-kanban".to_string())
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .gap_2()
+            .p_2()
+            .overflow_x_scroll()
+            .bg(theme.window_bg);
+        for (column_index, group) in table.groups.iter().enumerate() {
+            let cards: Vec<usize> = group
+                .row_indices
+                .iter()
+                .copied()
+                .filter(|index| visible.contains(index))
+                .collect();
+            let mut column = div()
+                .id(format!("base-kanban-column-{column_index}"))
+                .debug_selector(move || format!("base-kanban-column-{column_index}"))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .w(px(260.0))
+                .min_h(px(0.0))
+                .h_full()
+                .rounded_sm()
+                .border(px(1.0))
+                .border_color(theme.border)
+                .bg(theme.surface)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .border_b(px(1.0))
+                        .border_color(theme.border)
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .child(SharedString::from(group.key.clone()))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(cards.len().to_string())),
+                        ),
+                );
+            let group_key_for_drop = group.key.clone();
+            if let Some(value) = group.raw_value.as_ref().and_then(Self::kanban_value_yaml) {
+                let drop_value = value.clone();
+                column = column
+                    .on_drop(cx.listener(move |view, drag: &KanbanDrag, _window, cx| {
+                        view.drop_kanban_card(
+                            drag,
+                            drop_value.clone(),
+                            group_key_for_drop.clone(),
+                            cx,
+                        );
+                    }))
+                    .drag_over::<KanbanDrag>(move |style, _drag, _window, _cx| {
+                        style.bg(theme.hover_bg)
+                    });
+            }
+            for index in cards {
+                column = column.child(self.render_kanban_card(index, cx));
+            }
+            board = board.child(column);
+        }
+        board.into_any_element()
+    }
+
+    /// kanban 卡片：标题 + 最多两列属性；点击打开笔记，可拖到别的列。
+    fn render_kanban_card(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let Some(row) = self
+            .document
+            .table()
+            .and_then(|table| table.rows.get(index))
+        else {
+            return div().into_any_element();
+        };
+        let note_id = row.note_id.clone();
+        let title = row.title.clone();
+        let mut card = div()
+            .id(format!("base-kanban-card-{index}"))
+            .debug_selector(move || format!("base-kanban-card-{index}"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mx_2()
+            .my_1()
+            .p_2()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.input_bg)
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.accent))
+            .on_click(
+                cx.listener(move |view, _event: &gpui::ClickEvent, _window, cx| {
+                    view.click_row(index, cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .child(SharedString::from(title.clone())),
+            );
+        for cell in row.cells.iter().skip(1).take(2) {
+            if cell.display.is_empty() {
+                continue;
+            }
+            card = card.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(cell.display.clone())),
+            );
+        }
+        if self.kanban_group_key().is_some() {
+            card = card.on_drag(
+                KanbanDrag {
+                    note_id: note_id.clone(),
+                    title: row.title.clone(),
+                },
+                |drag, _window, _cx, cx| cx.new(|_| drag.clone()),
+            );
+        }
+        card.into_any_element()
+    }
+
+    /// 卡片落到另一列：发 `MoveCard` 给宿主（写目标笔记 frontmatter）。
+    pub fn drop_kanban_card(
+        &mut self,
+        drag: &KanbanDrag,
+        value: String,
+        target: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(property) = self.kanban_group_key() else {
+            return;
+        };
+        if drag.note_id.is_empty() || value.is_empty() {
+            return;
+        }
+        cx.emit(BaseEvent::MoveCard {
+            note_id: drag.note_id.clone(),
+            property,
+            value,
+            target,
+        });
+        cx.notify();
+    }
+
+    /// cards 主体：卡片网格（标题 + 最多两个非空属性），点击打开目标笔记。
+    ///
+    /// 有 `groupBy` 时按组渲染（组头 + 组内卡片网格）；组内行仍受搜索过滤。
+    fn render_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let Some(table) = self.document.table() else {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        };
         if table.rows.is_empty() {
             return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
         }
@@ -2862,21 +3338,124 @@ impl BaseView {
             return Self::empty_state(t(msg::bases::EMPTY_NO_SEARCH_MATCH));
         }
 
-        let theme = crate::theme::current_theme();
         let mut container = div()
-            .id("base-table")
-            .debug_selector(|| "base-table".to_string())
+            .id("base-cards")
+            .debug_selector(|| "base-cards".to_string())
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .gap_2()
+            .p_2()
+            .overflow_y_scroll()
+            .bg(theme.window_bg);
+        if table.groups.is_empty() {
+            container = container.flex_row().flex_wrap();
+            for index in visible {
+                container = container.child(self.render_card(index, cx));
+            }
+        } else {
+            container = container.flex_col();
+            for group in &table.groups {
+                let rows: Vec<usize> = group
+                    .row_indices
+                    .iter()
+                    .copied()
+                    .filter(|index| visible.contains(index))
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                container = container.child(self.render_group_header(&group.key, cx));
+                let mut grid = div().flex().flex_row().flex_wrap().gap_2().w_full();
+                for index in rows {
+                    grid = grid.child(self.render_card(index, cx));
+                }
+                container = container.child(grid);
+            }
+        }
+        container.into_any_element()
+    }
+
+    /// 一张卡片（`base-card-{i}`；标题 + 最多两个非空单元格），点击打开笔记。
+    fn render_card(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let Some(row) = self
+            .document
+            .table()
+            .and_then(|table| table.rows.get(index))
+        else {
+            return div().into_any_element();
+        };
+        let title = row.title.clone();
+        let mut card = div()
+            .id(format!("base-card-{index}"))
+            .debug_selector(move || format!("base-card-{index}"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(230.0))
+            .p_2()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.accent))
+            .on_click(
+                cx.listener(move |view, _event: &gpui::ClickEvent, _window, cx| {
+                    view.click_row(index, cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.accent)
+                    .child(SharedString::from(title)),
+            );
+        for cell in row.cells.iter().skip(1).take(2) {
+            if cell.display.is_empty() {
+                continue;
+            }
+            card = card.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(cell.display.clone())),
+            );
+        }
+        card.into_any_element()
+    }
+
+    /// list 主体：紧凑行列表（标题 + 最多三个非空属性），点击打开目标笔记。
+    ///
+    /// 有 `groupBy` 时按组渲染（组头 + 组内行）；组内行仍受搜索过滤。
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let Some(table) = self.document.table() else {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        };
+        if table.rows.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        }
+        let visible = self.visible_row_indices();
+        if visible.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_SEARCH_MATCH));
+        }
+
+        let mut container = div()
+            .id("base-list")
+            .debug_selector(|| "base-list".to_string())
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .overflow_y_scroll()
-            .bg(theme.table_bg)
-            .child(self.render_header_row(table, cx));
+            .bg(theme.window_bg);
         if table.groups.is_empty() {
-            for index in &visible {
-                container = container.child(self.render_row(*index, cx));
+            for index in visible {
+                container = container.child(self.render_list_row(index, cx));
             }
         } else {
             for group in &table.groups {
@@ -2889,16 +3468,175 @@ impl BaseView {
                 if rows.is_empty() {
                     continue;
                 }
-                container = container.child(Self::render_group_header(&group.key));
+                container = container.child(self.render_group_header(&group.key, cx));
                 for index in rows {
-                    container = container.child(self.render_row(index, cx));
+                    container = container.child(self.render_list_row(index, cx));
+                }
+            }
+        }
+        container.into_any_element()
+    }
+
+    /// 列表一行（`base-list-row-{i}`；标题占满剩余宽度 + 最多三个属性），点击打开笔记。
+    fn render_list_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let Some(row) = self
+            .document
+            .table()
+            .and_then(|table| table.rows.get(index))
+        else {
+            return div().into_any_element();
+        };
+        let title = row.title.clone();
+        let mut element = div()
+            .id(format!("base-list-row-{index}"))
+            .debug_selector(move || format!("base-list-row-{index}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(28.0))
+            .border_b(px(1.0))
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .on_click(
+                cx.listener(move |view, _event: &gpui::ClickEvent, _window, cx| {
+                    view.click_row(index, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(12.0))
+                    .text_color(theme.accent)
+                    .child(SharedString::from(title)),
+            );
+        for cell in row.cells.iter().skip(1).take(3) {
+            if cell.display.is_empty() {
+                continue;
+            }
+            element = element.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(cell.display.clone())),
+            );
+        }
+        element.into_any_element()
+    }
+
+    /// 表格主体：空态判定 → 表头 → 分组/行（按搜索过滤）→ 汇总行。
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.document.views().is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_VIEWS));
+        }
+        let Some(table) = self.document.table() else {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        };
+        if let Some(kind) = &table.unsupported {
+            return Self::empty_state(t_with(msg::bases::EMPTY_UNSUPPORTED, &[("name", kind)]));
+        }
+        if self.document.is_kanban() {
+            return self.render_kanban(cx);
+        }
+        if self
+            .document
+            .view()
+            .is_some_and(|view| view.view_type == ViewType::Cards)
+        {
+            return self.render_cards(cx);
+        }
+        if self
+            .document
+            .view()
+            .is_some_and(|view| view.view_type == ViewType::List)
+        {
+            return self.render_list(cx);
+        }
+        if table.rows.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        }
+        let visible = self.visible_row_indices();
+        if visible.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_SEARCH_MATCH));
+        }
+
+        let theme = crate::theme::current_theme();
+        let mut root = div()
+            .id("base-table")
+            .debug_selector(|| "base-table".to_string())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(theme.table_bg)
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, _window, cx| {
+                    view.update_column_resize(event.position.x.as_f32(), cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _event: &gpui::MouseUpEvent, _window, cx| {
+                    view.finish_column_resize(cx);
+                }),
+            );
+        // 表头固定在滚动区外（吸顶）；数据行/分组/汇总在下面的滚动区里。
+        root = root.child(self.render_header_row(table, cx));
+        if let Some(expr) = &self.header_menu {
+            root = root.child(self.render_header_menu(expr, cx));
+        }
+        let mut body = div()
+            .id("base-table-body")
+            .debug_selector(|| "base-table-body".to_string())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, _window, cx| {
+                    view.update_column_resize(event.position.x.as_f32(), cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _event: &gpui::MouseUpEvent, _window, cx| {
+                    view.finish_column_resize(cx);
+                }),
+            );
+        if table.groups.is_empty() {
+            for index in &visible {
+                body = body.child(self.render_row(*index, cx));
+            }
+        } else {
+            for group in &table.groups {
+                let rows: Vec<usize> = group
+                    .row_indices
+                    .iter()
+                    .copied()
+                    .filter(|index| visible.contains(index))
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                body = body.child(self.render_group_header(&group.key, cx));
+                if self.group_collapse.is_collapsed(&group.key) {
+                    continue;
+                }
+                for index in rows {
+                    body = body.child(self.render_row(index, cx));
                 }
             }
         }
         if !table.summaries.is_empty() {
-            container = container.child(Self::render_summaries(table));
+            body = body.child(Self::render_summaries(table));
         }
-        container.into_any_element()
+        root.child(body).into_any_element()
     }
 
     /// 表头行（列展示名 + 排序箭头；点击 cycle sort）。
@@ -2919,11 +3657,19 @@ impl BaseView {
         row.into_any_element()
     }
 
-    /// 一个表头单元格（`ⓘ` 信息图标 + 列名 + 排序箭头；`base-header-{expr}`）。
+    /// 一个表头单元格（`ⓘ` 菜单 + 列名 + 排序箭头 + 右缘拖拽列宽；`base-header-{expr}`）。
     fn render_header_cell(&self, column: &Column, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
         let property = column.expr.clone();
         let info_property = column.expr.clone();
+        let info_for_debug = info_property.clone();
+        let drag_expr = column.expr.clone();
+        let drag_title = column.display_name.clone();
+        let drop_expr = column.expr.clone();
+        let resize_expr = column.expr.clone();
+        let resize_for_debug = resize_expr.clone();
+        let custom_width = self.column_widths.is_custom(&column.expr);
+        let width = self.column_widths.width(&column.expr);
         let arrow = self
             .document
             .sort_specs()
@@ -2936,8 +3682,8 @@ impl BaseView {
                 let expr = column.expr.clone();
                 move || format!("base-header-{expr}")
             })
-            .flex_1()
-            .min_w(px(80.0))
+            .when(custom_width, |this| this.w(px(width)).flex_none())
+            .when(!custom_width, |this| this.flex_1().min_w(px(80.0)))
             .flex()
             .flex_row()
             .items_center()
@@ -2951,9 +3697,17 @@ impl BaseView {
             .child(
                 div()
                     .id(format!("base-header-info-{}", column.expr))
-                    .debug_selector(move || format!("base-header-info-{info_property}"))
+                    .debug_selector(move || format!("base-header-info-{info_for_debug}"))
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.toggle_header_menu(&info_property, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(SharedString::from("ⓘ")),
             )
             .child(
@@ -2967,17 +3721,96 @@ impl BaseView {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(arrow)),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+            .child(
+                div()
+                    .id(format!("base-header-resize-{}", column.expr))
+                    .debug_selector(move || format!("base-header-resize-{resize_for_debug}"))
+                    .w(px(6.0))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
+                            view.begin_column_resize(&resize_expr, event.position.x.as_f32(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .on_click(
+                cx.listener(move |view, _event: &gpui::ClickEvent, _window, cx| {
                     view.click_header(&property, cx);
                     cx.stop_propagation();
                 }),
             )
+            .on_drag(
+                HeaderDrag {
+                    expr: drag_expr.clone(),
+                    title: drag_title.clone(),
+                },
+                |drag, _window, _cx, cx| cx.new(|_| drag.clone()),
+            )
+            .on_drop(cx.listener(move |view, drag: &HeaderDrag, _window, cx| {
+                view.drop_header(&drag.expr, &drop_expr, cx);
+            }))
             .into_any_element()
     }
 
-    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。
+    /// 列头 ⓘ 菜单（表头下方一行）。
+    fn render_header_menu(&self, expr: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let has_sort = self
+            .document
+            .sort_specs()
+            .iter()
+            .any(|spec| spec.property == expr);
+        let mut menu = div()
+            .id("base-header-menu")
+            .debug_selector(|| "base-header-menu".to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(theme.surface_muted)
+            .border_b(px(1.0))
+            .border_color(theme.border);
+        for item in header_menu_items(has_sort) {
+            let label = match item {
+                HeaderMenuItem::SortAsc => t(msg::bases::HEADER_SORT_ASC),
+                HeaderMenuItem::SortDesc => t(msg::bases::HEADER_SORT_DESC),
+                HeaderMenuItem::ClearSort => t(msg::bases::HEADER_CLEAR_SORT),
+                HeaderMenuItem::ResetWidth => t(msg::bases::HEADER_RESET_WIDTH),
+                HeaderMenuItem::HideColumn => t(msg::bases::HEADER_HIDE_COLUMN),
+            };
+            let selector = format!("base-header-menu-{}", item.id());
+            menu = menu.child(
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector)
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .rounded_sm()
+                    .text_size(px(11.0))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .child(SharedString::from(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.apply_header_menu_item(item, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        menu.into_any_element()
+    }
+
+    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
         let Some(row) = self
@@ -3011,10 +3844,17 @@ impl BaseView {
             } else {
                 theme.text
             };
+            let column = self
+                .document
+                .table()
+                .and_then(|table| table.columns.get(column_index));
+            let custom_width =
+                column.is_some_and(|column| self.column_widths.is_custom(&column.expr));
+            let width = column.map_or(160.0, |column| self.column_widths.width(&column.expr));
             element = element.child(
                 div()
-                    .flex_1()
-                    .min_w(px(80.0))
+                    .when(custom_width, |this| this.w(px(width)).flex_none())
+                    .when(!custom_width, |this| this.flex_1().min_w(px(80.0)))
                     .px_2()
                     .py_1()
                     .text_size(px(12.0))
@@ -3025,9 +3865,11 @@ impl BaseView {
         element.into_any_element()
     }
 
-    /// 分组标题行（`base-group-{key}`）。
-    fn render_group_header(key: &str) -> AnyElement {
+    /// 分组标题行（`base-group-{key}`）：点击折叠/展开组内行。
+    fn render_group_header(&self, key: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
+        let collapsed = self.group_collapse.is_collapsed(key);
+        let key_for_click = key.to_owned();
         div()
             .id(format!("base-group-{key}"))
             .debug_selector({
@@ -3035,6 +3877,10 @@ impl BaseView {
                 move || format!("base-group-{key}")
             })
             .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
             .px_2()
             .py_1()
             .text_size(px(11.0))
@@ -3042,7 +3888,17 @@ impl BaseView {
             .bg(theme.surface)
             .border_b(px(1.0))
             .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .child(SharedString::from(if collapsed { "▸" } else { "▾" }))
             .child(SharedString::from(key.to_owned()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                    view.toggle_group_collapse(&key_for_click, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .into_any_element()
     }
 
@@ -3155,9 +4011,10 @@ mod tests {
 
     use super::{
         BaseEvent, BasePanel, BaseSnapshot, BaseView, FilterCombinator, FilterCondition,
-        FilterOperator,
+        FilterOperator, KanbanDrag,
     };
     use crate::bases::model::{BaseDocument, BaseMode};
+    use crate::bases::table_ui::HeaderMenuItem;
 
     const CLOCK: &str = "2026-11-23T08:00:00+08:00";
     const TODAY: &str = "2026-11-23";
@@ -3186,6 +4043,27 @@ views:
     name: \"按状态\"
     order:
       - note.status
+";
+
+    /// 一个 cards 视图（标题 + 状态两列）。
+    const CARDS: &str = "\
+views:
+  - type: cards
+    name: \"卡片\"
+    order:
+      - file.name
+      - note.status
+";
+
+    /// 一个 list 视图（标题 + 状态 + 价格三列）。
+    const LIST: &str = "\
+views:
+  - type: list
+    name: \"列表\"
+    order:
+      - file.name
+      - note.status
+      - note.price
 ";
 
     /// 构造一条 M1 raw 记录（`properties` 为原始 frontmatter 文本）。
@@ -3480,7 +4358,10 @@ views:
         assert_eq!(snapshot.summaries.len(), 1);
         assert_eq!(snapshot.summaries[0].0, "note.price");
         assert_eq!(snapshot.summaries[0].1, "20.5", "Sum(12.5, 8)");
-        assert!(!snapshot.kanban_deferred);
+        assert!(
+            snapshot.kanban_columns.is_empty(),
+            "table 视图没有 kanban 列"
+        );
         assert!(snapshot.unsupported.is_none());
         assert!(snapshot.filter_chips.is_empty());
         assert!(snapshot.sort.is_empty());
@@ -3671,6 +4552,131 @@ views:
         );
         update_view(cx, &view, |view, cx| view.click_row(99, cx));
         assert_eq!(events.borrow().len(), 1, "越界不发事件");
+    }
+
+    // ==================== cards / list 只读布局（ADR 0027 §6.3-E） ====================
+
+    #[gpui::test]
+    fn cards_view_renders_cards_and_click_opens_note(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, CARDS);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-cards").is_some(),
+            "cards 视图必须渲染卡片容器"
+        );
+        assert!(
+            cx.debug_bounds("base-card-0").is_some(),
+            "第一张卡片必须可见"
+        );
+        assert!(
+            cx.debug_bounds("base-card-1").is_some(),
+            "第二张卡片必须可见"
+        );
+        assert!(
+            cx.debug_bounds("base-table").is_none(),
+            "cards 视图不渲染表格"
+        );
+        assert!(
+            cx.debug_bounds("base-header-row").is_none(),
+            "cards 视图没有表头"
+        );
+        assert!(cx.debug_bounds("base-row-0").is_none());
+        assert!(cx.debug_bounds("base-list").is_none());
+
+        let (events, _subscription) = subscribe(cx, &view);
+        let bounds = cx.debug_bounds("base-card-0").expect("卡片 0 必须可见");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::OpenNote {
+                note_id: "n1".to_owned()
+            }],
+            "点击卡片必须打开对应笔记"
+        );
+    }
+
+    #[gpui::test]
+    fn list_view_renders_rows_and_click_opens_note(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, LIST);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-list").is_some(),
+            "list 视图必须渲染行列表"
+        );
+        assert!(cx.debug_bounds("base-list-row-0").is_some());
+        assert!(cx.debug_bounds("base-list-row-1").is_some());
+        assert!(
+            cx.debug_bounds("base-table").is_none(),
+            "list 视图不渲染表格"
+        );
+        assert!(cx.debug_bounds("base-header-row").is_none());
+        assert!(cx.debug_bounds("base-row-0").is_none());
+        assert!(cx.debug_bounds("base-card-0").is_none());
+
+        let (events, _subscription) = subscribe(cx, &view);
+        let bounds = cx
+            .debug_bounds("base-list-row-0")
+            .expect("列表行 0 必须可见");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::OpenNote {
+                note_id: "n1".to_owned()
+            }],
+            "点击列表行必须打开对应笔记"
+        );
+    }
+
+    #[gpui::test]
+    fn table_view_does_not_render_cards_or_list(cx: &mut TestAppContext) {
+        let (_view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-table").is_some());
+        assert!(
+            cx.debug_bounds("base-cards").is_none(),
+            "table 视图不渲染 cards"
+        );
+        assert!(cx.debug_bounds("base-card-0").is_none());
+        assert!(
+            cx.debug_bounds("base-list").is_none(),
+            "table 视图不渲染 list"
+        );
+        assert!(cx.debug_bounds("base-list-row-0").is_none());
+    }
+
+    #[gpui::test]
+    fn cards_grouped_renders_group_headers(cx: &mut TestAppContext) {
+        let (view, cx) = mount(
+            cx,
+            "views:\n  - type: cards\n    groupBy:\n      property: note.status\n",
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-cards").is_some());
+        assert!(
+            cx.debug_bounds("base-group-Done").is_some(),
+            "cards 分组必须先渲染组头"
+        );
+        assert!(cx.debug_bounds("base-group-Todo").is_some());
+        assert!(cx.debug_bounds("base-card-0").is_some());
+        assert!(cx.debug_bounds("base-card-1").is_some());
+        assert!(cx.debug_bounds("base-table").is_none());
+
+        // 搜索过滤掉一组时，该组组头不渲染（组内行仍受搜索过滤）。
+        update_view(cx, &view, |view, cx| {
+            view.set_search("Alpha".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-group-Done").is_some(),
+            "Alpha 所在组仍渲染"
+        );
+        assert!(
+            cx.debug_bounds("base-group-Todo").is_none(),
+            "无命中的组不渲染"
+        );
+        assert!(cx.debug_bounds("base-card-1").is_none());
     }
 
     #[gpui::test]
@@ -4316,7 +5322,7 @@ views:
     }
 
     #[gpui::test]
-    fn kanban_view_shows_deferred_empty_state(cx: &mut TestAppContext) {
+    fn kanban_view_renders_columns(cx: &mut TestAppContext) {
         let source = "\
 views:
   - type: kanban
@@ -4325,16 +5331,84 @@ views:
 ";
         let (view, cx) = mount(cx, source);
         cx.run_until_parked();
-        assert!(cx.debug_bounds("base-empty").is_some());
+        assert!(
+            cx.debug_bounds("base-kanban").is_some(),
+            "kanban 列必须渲染"
+        );
+        assert!(cx.debug_bounds("base-empty").is_none());
         assert!(cx.debug_bounds("base-header-row").is_none());
         let snapshot = view_snapshot(cx, &view);
-        assert!(snapshot.kanban_deferred, "kanban 暂不实现");
+        assert_eq!(
+            snapshot
+                .kanban_columns
+                .iter()
+                .map(|column| (column.key.as_str(), column.card_count))
+                .collect::<Vec<_>>(),
+            vec![("Done", 1), ("Todo", 1)],
+            "kanban 按 groupBy 分列"
+        );
         assert_eq!(snapshot.view_tabs, vec!["kanban".to_owned()]);
         assert_eq!(
             snapshot.group_by,
             Some(("note.status".to_owned(), SortDirection::Asc)),
             "kanban 的 groupBy 仍可读（配置保留）"
         );
+    }
+
+    #[gpui::test]
+    fn kanban_drop_emits_move_card_for_note_property(cx: &mut TestAppContext) {
+        let (view, cx) = mount(
+            cx,
+            "views:\n  - type: kanban\n    groupBy:\n      property: note.status\n",
+        );
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.drop_kanban_card(
+                &KanbanDrag {
+                    note_id: "n1".to_owned(),
+                    title: "Alpha".to_owned(),
+                },
+                "Todo".to_owned(),
+                "Todo".to_owned(),
+                cx,
+            );
+        });
+        let events_ref = events.borrow();
+        match &events_ref[0] {
+            BaseEvent::MoveCard {
+                note_id,
+                property,
+                value,
+                target,
+            } => {
+                assert_eq!(note_id, "n1");
+                assert_eq!(property, "status");
+                assert_eq!(value, "Todo");
+                assert_eq!(target, "Todo");
+            }
+            other => panic!("期望 MoveCard，实际 {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn kanban_file_property_is_read_only(cx: &mut TestAppContext) {
+        let (view, cx) = mount(
+            cx,
+            "views:\n  - type: kanban\n    groupBy:\n      property: file.folder\n",
+        );
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.drop_kanban_card(
+                &KanbanDrag {
+                    note_id: "n1".to_owned(),
+                    title: "Alpha".to_owned(),
+                },
+                "books".to_owned(),
+                "books".to_owned(),
+                cx,
+            );
+        });
+        assert!(events.borrow().is_empty(), "file.* 分组不允许拖拽写回");
     }
 
     #[gpui::test]
@@ -4423,6 +5497,118 @@ views:
         // 中文搜索也不 panic。
         update_view(cx, &view, |view, cx| view.set_search("中文".to_owned(), cx));
         assert_eq!(view_snapshot(cx, &view).result_count, 1);
+    }
+
+    #[gpui::test]
+    fn sticky_header_and_group_collapse(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    order:
+      - file.name
+    groupBy:
+      property: note.status
+";
+        let (view, cx) = mount(cx, source);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-header-row").is_some(), "表头必须渲染");
+        assert!(
+            cx.debug_bounds("base-table-body").is_some(),
+            "数据区是独立滚动容器（表头吸顶）"
+        );
+        assert!(cx.debug_bounds("base-row-0").is_some());
+
+        update_view(cx, &view, |view, cx| {
+            view.toggle_group_collapse("Done", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view_snapshot(cx, &view).collapsed_groups,
+            vec!["Done".to_owned()]
+        );
+        assert!(
+            cx.debug_bounds("base-row-0").is_none(),
+            "折叠 Done 组后组内行隐藏"
+        );
+        assert!(cx.debug_bounds("base-row-1").is_some(), "其它组仍显示");
+
+        update_view(cx, &view, |view, cx| {
+            view.toggle_group_collapse("Done", cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-row-0").is_some(), "再点一次展开");
+    }
+
+    #[gpui::test]
+    fn header_menu_sorts_and_resets_width(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+        update_view(cx, &view, |view, cx| {
+            view.toggle_header_menu("note.price", cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-header-menu").is_some());
+        assert!(
+            cx.debug_bounds("base-header-menu-sort-desc").is_some(),
+            "菜单包含降序项"
+        );
+
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.apply_header_menu_item(HeaderMenuItem::SortDesc, cx);
+        });
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+            } => {
+                assert_eq!(sort.len(), 1);
+                assert_eq!(sort[0].property, "note.price");
+                assert_eq!(sort[0].direction, SortDirection::Desc);
+            }
+            other => panic!("期望 Sort 写回，实际 {other:?}"),
+        }
+        assert!(
+            cx.debug_bounds("base-header-menu").is_none(),
+            "执行后菜单收起"
+        );
+    }
+
+    #[gpui::test]
+    fn column_resize_updates_header_and_rows(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+        update_view(cx, &view, |view, cx| {
+            view.begin_column_resize("file.name", 100.0, cx);
+            view.update_column_resize(160.0, cx);
+            view.finish_column_resize(cx);
+        });
+        cx.run_until_parked();
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(
+            snapshot.column_widths,
+            vec![("file.name".to_owned(), 220.0)],
+            "默认 160 + 位移 60"
+        );
+        assert!(cx.debug_bounds("base-header-resize-file.name").is_some());
+    }
+
+    #[gpui::test]
+    fn header_drag_reorders_columns(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.drop_header("note.price", "file.name", cx);
+        });
+        let events_ref = events.borrow();
+        match &events_ref[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Order(order),
+            } => {
+                assert_eq!(order[0], "note.price");
+                assert_eq!(order[1], "file.name");
+            }
+            other => panic!("期望 Order 写回，实际 {other:?}"),
+        }
     }
 
     #[gpui::test]

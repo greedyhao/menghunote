@@ -20,7 +20,7 @@ use gpui::{
     div, AppContext as _, Entity, InteractiveElement as _, Modifiers, ParentElement as _, Render,
     Styled as _, TestAppContext, VisualTestContext,
 };
-use menghunote_app::bases::view::{BasePanel, BaseSnapshot, FilterOperator};
+use menghunote_app::bases::view::{BasePanel, BaseSnapshot, FilterOperator, KanbanDrag};
 use menghunote_app::bases::BaseMode;
 use menghunote_app::shell::AppShell;
 use menghunote_bases_query::parse_base_config;
@@ -62,18 +62,19 @@ fn temp_vault(prefix: &str) -> (TempDir, Vault) {
 }
 
 /// 正文 A 事务：把 `text` 写进已存在的 body doc（与 `headless_note_title` 同一条路径）。
-fn write_body(vault: &Vault, body_doc_id: &str, text: &str) {
+fn write_body(vault: &Vault, body_doc_id: &str, text: &str) -> u64 {
     let (doc, head) = load_body_doc(vault, body_doc_id, 1, None).expect("加载正文失败");
     doc.insert_scalars(0, text).expect("写入正文失败");
     let base = head.version_vector().expect("解码 VV 失败");
     let update = doc.pending_update(&base).expect("导出增量失败");
-    append_updates(
+    let head = append_updates(
         vault,
         body_doc_id,
         head.head_seq,
         &[UpdateRecord::new("headless-bases", update)],
     )
     .expect("A 事务写入正文失败");
+    head.head_seq
 }
 
 /// 建一篇笔记（标题 + 正文），返回 `(node_id, body_doc_id)`。
@@ -84,7 +85,9 @@ fn seed_note(vault: &Vault, title: &str, text: &str) -> (String, String) {
         .create_note(title, 1)
         .expect("结构 CRDT 新建笔记失败");
     writer.commit("headless-bases-seed").expect("结构提交失败");
-    write_body(vault, &seed.body_doc_id, text);
+    let seq = write_body(vault, &seed.body_doc_id, text);
+    menghunote_storage::materialize_body(vault, &seed.note_id, &seed.body_doc_id, seq, 1)
+        .expect("物化正文/属性失败");
     (seed.node_id, seed.body_doc_id)
 }
 
@@ -414,19 +417,71 @@ fn parse_error_shows_error_bar_and_source(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn kanban_view_is_deferred(cx: &mut TestAppContext) {
+fn kanban_view_groups_and_drag_changes_group(cx: &mut TestAppContext) {
     let (_dir, vault) = temp_vault("kanban");
+    seed_note(&vault, "Alpha", "---\nstatus: Doing\n---\nAlpha 正文");
+    seed_note(&vault, "Beta", "---\nstatus: Done\n---\nBeta 正文");
     seed_note(
         &vault,
         "Board.base",
-        "views:\n  - type: kanban\n    groupBy:\n      property: file.name\n",
+        "views:\n  - type: kanban\n    groupBy:\n      property: note.status\n",
     );
+    let vault_check = vault.clone();
+    let alpha_note_id = menghunote_storage::list_notes(&vault_check)
+        .expect("列出笔记")
+        .into_iter()
+        .find(|entry| entry.title == "Alpha")
+        .and_then(|entry| entry.note_id)
+        .expect("Alpha note_id");
     let (host, cx) = open_shell(cx, vault);
     let shell = shell_of(cx, &host);
     open_note(cx, &shell, "Board.base");
+
     let snapshot = base_snapshot(cx, &shell);
-    assert!(snapshot.kanban_deferred, "kanban 暂不实现 → 空态");
-    assert!(snapshot.rows.is_empty());
+    assert_eq!(
+        snapshot
+            .kanban_columns
+            .iter()
+            .map(|column| (column.key.as_str(), column.card_count))
+            .collect::<Vec<_>>(),
+        vec![("Doing", 1), ("Done", 1)],
+        "kanban 按 groupBy 分列"
+    );
+
+    // 把 Alpha（Doing）拖到 Done 列。
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.drop_kanban_card(
+                &KanbanDrag {
+                    note_id: alpha_note_id.clone(),
+                    title: "Alpha".to_owned(),
+                },
+                "Done".to_owned(),
+                "Done".to_owned(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(
+        snapshot
+            .kanban_columns
+            .iter()
+            .map(|column| (column.key.as_str(), column.card_count))
+            .collect::<Vec<_>>(),
+        vec![("Done", 2)],
+        "Alpha 移出 Doing 后该列消失，Done 列两张卡"
+    );
+    let alpha_raw = menghunote_storage::note_by_id(&vault_check, &alpha_note_id)
+        .expect("读取目标笔记")
+        .expect("存在");
+    assert!(
+        alpha_raw.body_md.contains("status: Done"),
+        "目标笔记 frontmatter 必须改成 Done：{}",
+        alpha_raw.body_md
+    );
 }
 
 #[gpui::test]
@@ -453,6 +508,68 @@ fn row_click_opens_target_note(cx: &mut TestAppContext) {
     assert_eq!(
         cx.update(|_window, app| shell.read(app).active_note_title()),
         Some("Alpha".to_owned())
+    );
+}
+
+#[gpui::test]
+fn cards_view_click_opens_target_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("cards");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(
+        &vault,
+        "Cards.base",
+        "views:\n  - type: cards\n    order:\n      - file.name\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Cards.base");
+
+    assert_eq!(base_snapshot(cx, &shell).rows.len(), 2);
+    assert!(
+        cx.debug_bounds("base-cards").is_some(),
+        "cards 视图必须渲染卡片容器"
+    );
+    assert!(
+        cx.debug_bounds("base-table").is_none(),
+        "cards 视图不渲染表格"
+    );
+    click_selector(cx, "base-card-0");
+    assert_eq!(
+        cx.update(|_window, app| shell.read(app).active_note_title()),
+        Some("Alpha".to_owned()),
+        "点击卡片必须打开对应笔记"
+    );
+}
+
+#[gpui::test]
+fn list_view_click_opens_target_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("list");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(
+        &vault,
+        "List.base",
+        "views:\n  - type: list\n    order:\n      - file.name\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "List.base");
+
+    assert_eq!(base_snapshot(cx, &shell).rows.len(), 2);
+    assert!(
+        cx.debug_bounds("base-list").is_some(),
+        "list 视图必须渲染行列表"
+    );
+    assert!(
+        cx.debug_bounds("base-table").is_none(),
+        "list 视图不渲染表格"
+    );
+    click_selector(cx, "base-list-row-0");
+    assert_eq!(
+        cx.update(|_window, app| shell.read(app).active_note_title()),
+        Some("Alpha".to_owned()),
+        "点击列表行必须打开对应笔记"
     );
 }
 

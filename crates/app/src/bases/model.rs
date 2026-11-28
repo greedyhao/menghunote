@@ -22,11 +22,10 @@
 //! 的 `table` / `filters` 模块求值；写回也只调用 `writeback` 的纯文本计划，不自己拼 YAML。
 //! 这里只做**状态编排**：何时解析、何时重建、把哪个视图与 `this` 传给引擎。
 //!
-//! # kanban 暂不实现
+//! # kanban
 //!
-//! 用户 2026-11-23 裁定（§6.3-A / §6.3-D）：kanban（看板）等 bases 其它功能都做完再开发。
-//! 当前视图是 `kanban` 时**不构建 table**（[`BaseDocument::is_kanban_deferred`] 为 `true`），
-//! UI 显示「看板视图暂未实现」空态；配置原样保留，排序 / 筛选写回照常可用。
+//! kanban 与 table 复用同一份查询结果（[`TableResult`] 的 `groups`/`rows`），
+//! UI 按 `groupBy` 渲染列、卡片可拖动改变分组（2026-11-24 用户裁定）。
 //!
 //! # 并发：正文快照校验由调用方比较
 //!
@@ -78,7 +77,7 @@ pub struct BaseDocument {
     parsed: Result<BaseConfig, ConfigError>,
     /// 配置警告（`and` / `or` / `not` 并存等）。
     warnings: Vec<ConfigWarning>,
-    /// 当前视图的 table 结果（空 views / kanban / 解析失败时为 `None`）。
+    /// 当前视图的 table 结果（空 views / 解析失败时为 `None`；kanban 也构建）。
     table: Option<TableResult>,
 }
 
@@ -89,8 +88,7 @@ impl BaseDocument {
     /// - 解析失败 → `parsed = Err`、`table = None`（源码视图 + 错误条由 UI 负责）；
     /// - `views` 为空 → `table = None`（空态）；
     /// - `view_index` 越界 → 夹到 0；
-    /// - 当前视图是 `kanban` → **不构建 table**（看板暂不实现，配置保留）；
-    /// - 其它 → `build_table`（`map` / 未知 type 由引擎返回 `unsupported` 空表）。
+    /// - 有视图 → `build_table`（kanban 也构建，`map` / 未知 type 返回 `unsupported` 空表）。
     #[must_use]
     pub fn load(
         source: String,
@@ -196,7 +194,7 @@ impl BaseDocument {
         &self.warnings
     }
 
-    /// 当前视图的 table 结果（空 views / kanban / 解析失败为 `None`）。
+    /// 当前视图的 table 结果（空 views / 解析失败为 `None`）。
     #[must_use]
     pub fn table(&self) -> Option<&TableResult> {
         self.table.as_ref()
@@ -223,9 +221,9 @@ impl BaseDocument {
         self.view_index
     }
 
-    /// 当前视图是否为暂不实现的 kanban（§6.3-A / §6.3-D）。
+    /// 当前视图是否为 kanban。
     #[must_use]
-    pub fn is_kanban_deferred(&self) -> bool {
+    pub fn is_kanban(&self) -> bool {
         self.view()
             .is_some_and(|view| view.view_type == ViewType::Kanban)
     }
@@ -431,14 +429,10 @@ impl BaseDocument {
         }
     }
 
-    /// 按当前视图构建 table；空 views / kanban / 解析失败 → `None`。
+    /// 按当前视图构建 table；空 views / 解析失败 → `None`。
     fn build_current_table(&self, clock: &dyn Clock, rng: &mut dyn Rng) -> Option<TableResult> {
         let config = self.parsed.as_ref().ok()?;
-        let view = config.views.get(self.view_index)?;
-        if view.view_type == ViewType::Kanban {
-            // §6.3-A / §6.3-D：kanban 暂不实现（保留配置、空态、不崩）。
-            return None;
-        }
+        let _view = config.views.get(self.view_index)?;
         build_table(
             &self.notes,
             config,
@@ -605,7 +599,7 @@ views:
         assert!(document.views().is_empty());
         assert!(document.sort_specs().is_empty());
         assert!(document.filter_statements().is_none(), "无视图不可写回");
-        assert!(!document.is_kanban_deferred());
+        assert!(!document.is_kanban());
     }
 
     #[test]
@@ -624,15 +618,18 @@ views:
     }
 
     #[test]
-    fn kanban_view_is_deferred() {
+    fn kanban_view_builds_table() {
         let document = load(fixture("views/kanban.base.yaml"), books());
         assert!(document.error().is_none());
-        assert!(document.is_kanban_deferred(), "kanban 暂不实现");
+        assert!(document.is_kanban(), "kanban 视图");
         assert_eq!(
             document.view().map(|view| &view.view_type),
             Some(&ViewType::Kanban)
         );
-        assert!(document.table().is_none(), "kanban 不构建 table");
+        let table = document
+            .table()
+            .expect("kanban 也构建 table（分组供列渲染）");
+        assert!(!table.rows.is_empty());
         assert_eq!(document.views().len(), 1, "配置原样保留");
     }
 
@@ -643,7 +640,7 @@ views:
         assert_eq!(table.unsupported.as_deref(), Some("map"));
         assert!(table.rows.is_empty());
         assert!(table.columns.is_empty());
-        assert!(!map.is_kanban_deferred());
+        assert!(!map.is_kanban());
 
         let unknown = load(fixture("views/unknown.base.yaml"), books());
         let table = unknown.table().expect("未知 type 降级为空表");
@@ -677,16 +674,19 @@ views:
     }
 
     #[test]
-    fn switch_view_to_kanban_clears_table() {
+    fn switch_view_to_kanban_keeps_table() {
         let mut document = load(TABLE_AND_KANBAN.to_owned(), books());
         let clock = clock();
         let mut rng = FixedRng;
         assert!(document.table().is_some());
         assert!(document.switch_view(1, &clock, &mut rng));
-        assert!(document.is_kanban_deferred());
-        assert!(document.table().is_none(), "切到 kanban 不构建 table");
+        assert!(document.is_kanban());
+        assert!(
+            document.table().is_some(),
+            "切到 kanban 仍构建分组结果（供列/卡片渲染）"
+        );
         assert!(document.switch_view(0, &clock, &mut rng));
-        assert!(!document.is_kanban_deferred());
+        assert!(!document.is_kanban());
         assert!(document.table().is_some(), "切回 table 重建");
     }
 

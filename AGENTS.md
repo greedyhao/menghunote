@@ -1242,11 +1242,12 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   `AppShell` 接线）——Obsidian 风格工具条（视图选择器 / 结果计数 / 排序 / 分组 / 筛选 / 属性 /
   搜索 / 新建）、表头 `ⓘ` + 列名 + 排序箭头、分组段 + 汇总行、源码模式与 EditorView 共享会话、
   写回 `sort`/`filters`/`order` + **正文快照（逐字节）乐观校验**（不用异步 durable 水位）；
-  侧栏「＋ 数据库」快捷创建 `.base`；
+  侧栏「＋ 数据库」快捷创建 `.base`；kanban 按 `groupBy` 分列 + 拖拽改目标笔记分组属性；
   筛选器结构化构建（属性选择器带搜索 / 12 种操作符 / 组合器 / 按属性的值选择器 /
-  列表可滚动，不手写条件）；app `bases` lib **71 passed** + `headless_bases` **20 passed**，
-  fmt/clippy 干净。**M3f（kanban）按用户裁定后置**（等 bases
-  其它功能做完再开发）；列宽等无官方字段的调整不持久化。
+  列表可滚动，不手写条件）；cards/list 真实只读布局；表头吸顶、分组折叠、列宽拖拽、
+  列头 `ⓘ` 菜单、表头拖拽换列；kanban 分组列 + 拖拽改分组（已实现）；
+  app `bases` lib **97 passed** + `headless_bases` **22 passed**，fmt/clippy 干净；
+  列宽只保存在本会话（不写 `.base`）。
   **M4 起未做**：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
   导入导出互操作、真实社区 `.base` 差分；用户文档/差异清单定稿、性能 smoke。
 

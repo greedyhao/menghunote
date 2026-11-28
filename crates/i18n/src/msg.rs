@@ -215,6 +215,12 @@ define_messages! {
         SORT_ASC = "bases.sort.asc";
         SORT_DESC = "bases.sort.desc";
         SORT_EMPTY = "bases.sort.empty";
+        // 列头 ⓘ 菜单项。
+        HEADER_SORT_ASC = "bases.header.sort_asc";
+        HEADER_SORT_DESC = "bases.header.sort_desc";
+        HEADER_CLEAR_SORT = "bases.header.clear_sort";
+        HEADER_RESET_WIDTH = "bases.header.reset_width";
+        HEADER_HIDE_COLUMN = "bases.header.hide_column";
         ADD_SORT = "bases.sort.add";
         VIEW_SELECTOR = "bases.view_selector";
         RESULT_COUNT = "bases.result_count";

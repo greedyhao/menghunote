@@ -1,8 +1,8 @@
 # ADR 0027 — Bases 适配：数据真源与表达式引擎（v1 基线）
 
 - 状态：**已决**；**M0 / M1 / M2 已实现**，**M3 引擎层（M3a–M3d）已完成**（2026-11-23），
-  M3e（app table 渲染 + 筛选器）已完成并真机确认（2026-11-24）/ M3f（kanban 呈现）与
-  M4–M6 待实现（实施记录见 §10）；
+  M3e（app table 渲染 + 筛选器）已完成并真机确认，M3f（kanban 分组 + 拖拽改分组）已实现
+  （2026-11-24）/ M4–M6 待实现（实施记录见 §10）；
   M3 动工前三项裁定见 §6.3（kanban 等价渲染 / 视图调整写回 / filters 并存宽松）；
   **只读呈现边界见 §6.3-E（2026-11-24 用户裁定）**
 - 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
@@ -463,7 +463,7 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M1 数据层 | frontmatter 缓存、tags 合并、links/embeds 物化、`file.*` 语义表、Object/File 表示 | M0 的类型与函数签字 |
 | M2 表达式引擎 | 词法 / postfix AST / thunk 求值 + 类型系统 + 注入 + rollup 上下文 + 依赖图与资源上限 | M0 + M1（可随机访问的 `NoteRecord` 视图） |
 | M3 table | summaries、groupOrder、order/sort/groupBy/limit、视图降级、**视图级写回（sort/filters，§6.3-B）**、**kanban table 等价渲染（§6.3-A，最后实现）** | M2 |
-| M4 cards/list + 视图/配置 UI | cards/list 真实布局、视图管理、groupBy/汇总/limit 配置 UI、表头吸顶/分组折叠/列宽；**不做单元格编辑**（§6.3-E） | M3 |
+| M4 cards/list + 视图/配置 UI | **进行中（2026-11-24）**：cards/list 布局、表头吸顶、分组折叠、列宽、列头菜单已完成；视图管理、groupBy/汇总/limit 配置 UI 待做；**不做单元格编辑**（§6.3-E） | M3 |
 | M5 互操作 + 验收 | `.base` 导入/导出、文档类型契约、字节 round-trip、真实社区 `.base` 差分 | M1–M4 |
 | M6 打磨 | 用户文档、已知差异清单、打包 | M1–M5 门禁全过 |
 
@@ -495,7 +495,7 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M2 表达式引擎 | **已完成** | `crates/bases-core`（零 IO 语义层）+ `crates/bases-query`（只读查询层） |
 | M3 引擎层（M3a–M3d） | **已完成** | `crates/bases-query::{config,filters,table,writeback}`（`.base` 配置 + span、filters、table 查询模型、视图写回计划） |
 | M3e | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** | `crates/app/src/bases/{model,view}.rs` + `AppShell` 接线（Obsidian 风格工具条 / 结构化筛选器 / 写回 / 源码切换 / 错误态）；71 lib + 20 headless 测试 |
-| M3f | 未开工（用户裁定后置） | kanban 等价呈现（§6.3-A，等 bases 其它功能做完再开发） |
+| M3f | **已完成（2026-11-24，用户裁定覆盖原「后置」）** | kanban 按 `groupBy` 分列显示卡片，拖动卡片改目标笔记 frontmatter 分组属性（`note.*`/裸属性；`file.*`/`formula.*` 只读） |
 | M4–M6 | 未开始 | 按 §8 |
 
 **M2 交付对照 §8**：词法（`/` 消歧）、postfix AST + `Arg::Thunk`、thunk 求值与作用域、17 变体
@@ -561,8 +561,8 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
   `writeback::plan_view_change` → 一次 `EditRequest`（一个撤销组）+
   正文快照乐观校验（当前 source 与写回计划快照逐字节相同才写）；校验失败提示「文档已变化」
   并重载，不覆盖他人修改；
-- **kanban 暂不实现**（用户 2026-11-23 裁定：等 bases 其它功能都做完再开发）：
-  显示「看板视图暂未实现」空态，保留配置、不崩，**M3f 后置**；
+- **kanban（2026-11-24 用户裁定覆盖原「后置」）**：按 `groupBy` 分列显示卡片，
+  可拖动卡片到另一列改目标笔记 frontmatter 分组属性（`note.*`/裸属性；`file.*`/`formula.*` 只读）；
 - **工具条参考 Obsidian Bases 表格界面**（2026-11-23 用户截图）：视图选择器 + 结果计数 +
   「排序 / 分组 / 筛选 / 属性 / 搜索 / 新建」动作行；表头 `ⓘ` + 列名 + 排序箭头；底部汇总行；
 - **侧栏「＋ 数据库」快捷创建**（2026-11-23 用户追加）：新建 `.base` 文档并直接以表格视图打开，
@@ -580,14 +580,18 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
 
 ### 6.3-E 只读呈现边界（2026-11-24，用户裁定）
 
-- `.base` 的 **table / cards / list / kanban 都是只读呈现**：**不做**单元格编辑、行内新增、
+- `.base` 的 **table / cards / list 是只读呈现**：**不做**单元格编辑、行内新增、
   行删除/复制；原 M4 计划里的「可编辑白名单 / 单元格并发 / frontmatter 文本 diff」移出范围。
+- **kanban 例外（2026-11-24 用户追加）**：按 `groupBy` 分列显示卡片，**可拖动卡片到另一列
+  改变分组**；写回目标笔记 frontmatter 的 `groupBy` 属性（`note.*` 或裸属性）。
+  `file.*` / `formula.*` / 表达式分组不支持拖动（不移动文件、不改公式），卡片仍可点击打开。
 - **行点击 = 打开对应笔记**（已有）；**「＋新建」= 走现有笔记创建路径**（已有），
   不在 base 内直接建行。
 - 与 Obsidian Bases 对齐的重点转为：**视图管理**（新建/重命名/复制/删除）、
-  **视图配置**（`groupBy` / 汇总 / `limit`）、**cards/list 真实布局**、
-  表头吸顶/分组折叠/列宽、导入导出。
-- M4 范围相应改为「cards/list 呈现 + 视图/配置 UI（只读单元格）」。
+  **视图配置**（`groupBy` / 汇总 / `limit`）、导入导出。
+- **已完成（2026-11-24）**：cards/list 真实只读布局、表头吸顶、分组折叠/展开、
+  列头 `ⓘ` 菜单（升/降序、清除排序、重置列宽、隐藏列）、列宽拖拽、表头拖拽换列。
+- M4 范围相应改为「cards/list 呈现 + 视图/配置 UI（只读单元格）」；kanban 拖拽单独在 M3f 交付。
 - 写回仍只覆盖 `sort` / `filters` / `order`；`groupBy` 等配置写回需要扩展 `ViewChange`
   时另行裁定（视图增删改涉及 `views` 数组结构，风险更高）。
 
@@ -617,4 +621,4 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
 EditorView 共享会话；写回 `sort`/`filters`/`order` + **正文快照**乐观校验）。筛选器为
 结构化构建器（组合器 + 属性/操作符/值选择器 + 有界滚动列表）。测试：app `bases` lib
 **71 passed**（model 20 + view 51）、`headless_bases` **20 passed**、i18n 16 passed；
-workspace 3077 passed；fmt/clippy 干净。M3f（kanban）按用户裁定后置，M3 尚未整体关闭。
+workspace 3077 passed；fmt/clippy 干净。**M3f（kanban）已实现（2026-11-24，分组 + 拖拽改分组）**。
