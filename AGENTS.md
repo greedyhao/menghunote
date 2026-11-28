@@ -539,6 +539,8 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > `relay/tests/device_profile.rs`（管理 6 + 自签 3）。
 > 评审修复：relay 强制 `profile.encode() == 原始字节`（验签/落库/去重同源）、
 > 客户端 `updated_at = max(now, current+1)`、名字拒绝零宽/BiDi/行分隔符。
+> 改名端点有 kill switch：`RELAY_ALLOW_DEVICE_PROFILE=0/false` 时 `POST /device-profiles`
+> 直接 403，不必回滚 schema/客户端。
 > **relay 同步日志按设备归属（schema v17）**：`log.device_id`（认证 actor）+ 索引
 > `log_device`，管理页「同步日志（最近 50 条）」显示设备名/短 id/kind/时间；`[req]`
 > 请求日志带 `device=<短 id>`；`/log` wire 响应不变。详见
@@ -551,12 +553,29 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > `keep_alive_reconnects_*`、`chunked_response_*`；评审加固：响应体 32 MiB 硬上限、
 > 拒绝非法/冲突 `Content-Length`、跳过 `1xx`（拒绝 `101`）、空闲 45s 丢弃。详见
 > `docs/adr/0030-relay-http-keepalive.md`。
+> **同步多页拉取（2026-11-26）**：`sync_once` 改走 `pull_all`，一轮只读一次
+> `/state`，连续消费最多 8 页（页未满/无进展提前停）；每页仍单独 durable 提交
+> cursor/inbox，控制链缓存跨页复用，避免每页重复 `/state`+`/control`。
+> 单页 `pull` 语义保留（测试/精确一页调用方）。回归：`pull_all_consumes_multiple_pages_*`。
+> **跨轮 token 缓存（ADR 0032，2026-11-26）**：app worker 复用短期设备 token；
+> 安装要求 origin/vault/device/API 一致且剩余 >60s，`/state.auth_rev` 不匹配或
+> 401/403 时清缓存重认证；token 不实现 `Debug`。回归：
+> `control_cache_is_reused_across_sync_rounds`（同时断言 token 命中）。
+> **跨轮控制链缓存（ADR 0031，2026-11-26）**：app worker 通过
+> `RelayContext::with_control_cache` 复用已验证控制链；只在 pin/instance/manager/API
+> 吻合时安装，安装后仍由 `/state` 的 `control_rev/auth_rev/epoch` 校验，不缓存 token、
+> 不跳过签名/成员校验。错误路径不 join 慢预取；ASSET 预取仅瞬态/鉴权错误回退串行。
+> 回归：`control_cache_is_reused_across_sync_rounds`、
+> `control_cache_hits_only_after_full_compatibility_and_builder_order_is_safe`。
 > **同步分片并发预取（ADR 0029，2026-11-26）**：`fetch_object_inner` /
 > `verify_update_event` 先并发取分片（≤4，读路径 only），再串行验签/解密/落库；
 > 只有具体 `HttpRelayClient` 提供只读 fork（共享已刷新 bearer token，不共享控制链/
 > pin），fake 自动回退串行；wire/schema 未变，trace 增 `prefetch` scope。
+> **页级预取已完成**：`pull_all` 在消费当前页时后台拉下一页；成功页先提交 cursor/高水位
+> 再 join，最后一页不预取；预取失败回退串行。fork 前 token 余量不足 5 分钟会提前续期。
+> 跨对象资产预取已完成：同一页最多 2 个 ASSET/64MiB 并发下载+验证，失败回退串行。
 > 回归：`multipart_asset_download_uses_parallel_prefetch_and_stays_byte_exact`
-> （9 MiB / 3 片）；页级预取与跨对象预取仍后置。详见
+> （9 MiB / 3 片）、`pull_all_consumes_multiple_pages_*`。详见
 > `docs/adr/0029-parallel-part-prefetch.md`。
 > **图片对象交互（2026-11-17）**：悬浮/选中显示 Obsidian 式两按钮「放大」「编辑源码」；
 > 放大按钮或已选中图片再次单击打开遮罩（点击/Esc 关闭）；图片 hitbox 悬停手形；

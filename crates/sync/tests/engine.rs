@@ -2517,6 +2517,37 @@ fn pull_and_integrate_reports_phase0_metrics() {
     assert!(again.elapsed_ms < 60_000);
 }
 
+/// 多页 pull：同一轮只读一次 `/state`，连续消费到页未满；控制链缓存也跨页复用。
+#[test]
+fn pull_all_consumes_multiple_pages_in_one_state_read() {
+    ensure_test_identity_wrap();
+    let (_a_dir, vault_a) = fresh_vault();
+    let (_b_dir, vault_b) = fresh_vault();
+    let device_a = Device::new(0x77);
+    let device_b = Device::new(0x78);
+    let mut relay = FakeRelay::new(&[&device_a, &device_b]);
+
+    let doc_a = seed_doc(&vault_a, "doc-1", device_a.identity.peer_id);
+    doc_a.insert_scalars(0, "alpha").expect("A 正文1");
+    commit_with_intent(&vault_a, &doc_a, &uuid_like(0x7701), [0x77; 32], EPOCH);
+    doc_a.insert_scalars(5, "-beta").expect("A 正文2");
+    commit_with_intent(&vault_a, &doc_a, &uuid_like(0x7702), [0x78; 32], EPOCH);
+    assert_eq!(publish_from(&mut relay, &vault_a, &device_a), 2);
+    seed_doc(&vault_b, "doc-1", device_b.identity.peer_id);
+    seed_cursor(&vault_b);
+
+    let config = EngineConfig {
+        page_limit: 1,
+        ..EngineConfig::default()
+    };
+    let mut sync = engine_with_config(&vault_b, &mut relay, &device_b, config);
+    let pull = sync.pull_all().expect("多页拉取");
+    assert_eq!(pull.pages, 3, "两页事件 + 一次确认空页");
+    assert_eq!(pull.events, 2);
+    assert_eq!(pull.stored, 2);
+    assert_eq!(pull.next_cursor, "c2");
+}
+
 /// Phase 0 批量开关：打开后**结果**必须与逐条路径一致，只是 `inbox_batch` 标为 true。
 ///
 /// 对照两条独立的 B vault（同一份 relay 日志、各自 cursor/log_id），断言事件数/字节/

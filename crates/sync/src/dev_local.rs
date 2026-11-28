@@ -152,6 +152,11 @@ pub struct SyncOnceOptions<'a> {
     pub transport: Option<TransportTimeouts>,
     /// `integrate` 之前最后一道门：返回 `Err` 即**不 append**（取消/授权已失效）。
     pub before_integrate: Option<&'a mut (dyn FnMut() -> Result<(), SyncError> + 'a)>,
+    /// 测试/诊断用：覆盖单页日志条数（`None` = `EngineConfig::default().page_limit`）。
+    ///
+    /// 生产 App 不设置；测试用 1 可以强制多页/页级预取路径真实执行。
+    #[doc(hidden)]
+    pub page_limit: Option<u32>,
 }
 
 /// dev-local 编排入口（纯函数集合，无状态）。
@@ -746,7 +751,11 @@ impl DevLocal {
             signing_key,
             peer_id: identity.loro_peer_id(),
         };
-        let mut engine = SyncEngine::new(vault, &mut client, engine_identity, root);
+        let mut config = EngineConfig::default();
+        if let Some(limit) = options.page_limit {
+            config.page_limit = limit.max(1);
+        }
+        let mut engine = SyncEngine::with_config(vault, &mut client, engine_identity, root, config);
         match options.before_integrate.as_mut() {
             Some(guard) => engine.sync_once_with_guard(&mut **guard),
             None => engine.sync_once(),

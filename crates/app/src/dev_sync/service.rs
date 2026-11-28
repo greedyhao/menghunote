@@ -62,7 +62,7 @@ use menghunote_sync::api_version::RelayApiVersion;
 use menghunote_sync::dev_local::{ApplyOutcome, DevLocal};
 use menghunote_sync::engine::{IntegrateReport, PullReport};
 use menghunote_sync::error::SyncError;
-use menghunote_sync::http_relay::Clock as _;
+use menghunote_sync::http_relay::{Clock as _, RelayControlCache, RelayTokenCache};
 use menghunote_sync::http_transport::StdTcpTransport;
 use menghunote_sync::identity::LocalIdentityV1;
 use menghunote_sync::invite_link::{approve_pending_device, create_invite_link, InviteLink};
@@ -425,6 +425,10 @@ pub struct DevLocalRunner {
     identity: Option<LocalIdentityV1>,
     /// 两阶段同步的独立控制通道（worker 启动时注入；`None` = 只能跑旧整轮路径）。
     control: Option<Receiver<SyncControl>>,
+    /// 跨轮控制链缓存：同一 worker/relay 的多轮同步复用已验证控制链。
+    control_cache: Arc<RelayControlCache>,
+    /// 跨轮 token 缓存：同一 worker/relay 的多轮同步复用短期 bearer token。
+    token_cache: Arc<RelayTokenCache>,
 }
 
 impl DevLocalRunner {
@@ -462,6 +466,8 @@ impl DevLocalRunner {
             transport,
             identity: None,
             control: None,
+            control_cache: Arc::new(RelayControlCache::default()),
+            token_cache: Arc::new(RelayTokenCache::default()),
         }
     }
 
@@ -496,7 +502,12 @@ impl DevLocalRunner {
     /// `remote_tls` 显式走 production TLS；**不会**按 URL 猜模式，也不会降级成本地明文。
     fn relay_context(&self) -> Result<RelayContext, String> {
         RelayContext::from_mode(self.mode, &self.relay, self.transport)
-            .map(|context| context.with_api_version(self.api_version))
+            .map(|context| {
+                context
+                    .with_api_version(self.api_version)
+                    .with_control_cache(Arc::clone(&self.control_cache))
+                    .with_token_cache(Arc::clone(&self.token_cache))
+            })
             .map_err(|error| format!("relay 配置无效（模式 {}）：{error}", self.mode.as_str()))
     }
 
@@ -998,6 +1009,7 @@ impl DevLocalRunner {
         let options = menghunote_sync::dev_local::SyncOnceOptions {
             transport: None,
             before_integrate: Some(&mut before_integrate),
+            page_limit: None,
         };
         let report =
             DevLocal::sync_once_with(&context, &vault, identity, options).map_err(|error| {
@@ -1091,6 +1103,7 @@ impl DevLocalRunner {
         let options = menghunote_sync::dev_local::SyncOnceOptions {
             transport: None,
             before_integrate: Some(&mut before_integrate),
+            page_limit: None,
         };
         let report =
             DevLocal::sync_once_with(&context, &vault, identity, options).map_err(|error| {
@@ -1206,6 +1219,7 @@ impl DevLocalRunner {
         let options = menghunote_sync::dev_local::SyncOnceOptions {
             transport: None,
             before_integrate: Some(&mut before_integrate),
+            page_limit: None,
         };
         let report =
             DevLocal::publish_initial_pair_with_identity_with(&context, &vault, identity, options)

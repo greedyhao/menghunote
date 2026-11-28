@@ -98,3 +98,19 @@ fn v14_database_is_migrated_to_v17_and_keeps_device_rows() {
     schema::apply(&mut conn).expect("重复 apply 幂等");
     assert_eq!(version(&conn), "17");
 }
+
+/// v17 标记不能单独成立：`log.device_id` 存在但 v16 形状缺失时必须 fail-closed。
+#[test]
+fn partial_v17_shape_is_rejected_as_ambiguous() {
+    let mut conn = Connection::open_in_memory().expect("open memory db");
+    schema::apply(&mut conn).expect("建 v17 库");
+    conn.execute("ALTER TABLE vaults DROP COLUMN control_format", [])
+        .expect("制造半迁移形状");
+    conn.execute("DELETE FROM relay_meta WHERE key = 'schema_version'", [])
+        .expect("删元数据触发形状推断");
+    let error = schema::apply(&mut conn).expect_err("半迁移必须 fail-closed");
+    assert!(
+        format!("{error}").contains("ambiguous"),
+        "必须报 ambiguous：{error}"
+    );
+}

@@ -11,6 +11,7 @@
 //! （`sync_once` 的 durable ACK/integrate 结果、`bootstrap` 返回），**不用 sleep**。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use menghunote_dev_relay::DevRelay;
 use menghunote_storage::{
@@ -20,10 +21,11 @@ use menghunote_storage::{
     SyncContext, UpdateRecord, Vault, STRUCTURE_DOC_ID,
 };
 use menghunote_sync::dev_local::{
-    CreatedVault, DevLocal, JoinedVault, INITIAL_RECOVERY_SLOT_META, INITIAL_SLOT_UPLOADED_META,
-    PUBLISHED_BASELINE_META,
+    CreatedVault, DevLocal, JoinedVault, SyncOnceOptions, INITIAL_RECOVERY_SLOT_META,
+    INITIAL_SLOT_UPLOADED_META, PUBLISHED_BASELINE_META,
 };
 use menghunote_sync::engine::{IntegrateConfig, RELAY_CURSOR_META};
+use menghunote_sync::http_relay::{RelayControlCache, RelayTokenCache};
 use menghunote_sync::http_transport::DEFAULT_TRANSPORT_TIMEOUTS;
 use menghunote_sync::random::OsRandom;
 use menghunote_sync::recovery::RecoverySeed;
@@ -1317,6 +1319,106 @@ fn two_phase_prepare_uploads_incremental_asset_and_peer_gets_bytes() {
 // ---------------------------------------------------------------------------
 // 6b) ADR 0028：设备名控制链记录（发布 → replay → 成员视图）
 // ---------------------------------------------------------------------------
+
+/// 页级预取必须走**真实 HTTP** 的满页路径（FakeRelay 永远回退串行，覆盖不到 fork）。
+/// 同一页多个 ASSET：跨对象预取必须并发下载，且字节/计数正确。
+#[test]
+fn multiple_assets_in_one_page_use_cross_object_prefetch() {
+    let fx = establish("asset-cross-object");
+    let note_id = note_id_for_body(&fx.a.vault, &fx.note.doc_id);
+    let first = insert_referenced_asset(&fx.a.vault, &note_id, b"first-asset");
+    let second = insert_referenced_asset(&fx.a.vault, &note_id, b"second-asset");
+    DevLocal::sync_once(fx.relay.base_url(), &fx.a.vault, &fx.a.identity).expect("A 上传两个资产");
+
+    let options = SyncOnceOptions {
+        page_limit: Some(10),
+        ..SyncOnceOptions::default()
+    };
+    let report =
+        DevLocal::sync_once_with(fx.relay.base_url(), &fx.b.vault, &fx.b.identity, options)
+            .expect("B 跨对象预取同步");
+    assert_eq!(report.pull.events, 2, "两条 ASSET 事件");
+    assert_eq!(report.pull.skipped, 2);
+    assert_eq!(
+        report.pull.asset_bytes,
+        (b"first-asset".len() + b"second-asset".len()) as u64
+    );
+    assert_eq!(
+        asset_bytes(&fx.b.vault, first)
+            .expect("查询第一个资产")
+            .expect("第一个资产存在")
+            .as_slice(),
+        b"first-asset"
+    );
+    assert_eq!(
+        asset_bytes(&fx.b.vault, second)
+            .expect("查询第二个资产")
+            .expect("第二个资产存在")
+            .as_slice(),
+        b"second-asset"
+    );
+}
+
+/// 跨轮控制链缓存：同一 RelayContext 连续两轮同步都能正常消费，第二轮复用已验证链。
+#[test]
+fn control_cache_is_reused_across_sync_rounds() {
+    let fx = establish("control-cache");
+    let peer = fx.a.identity.loro_peer_id();
+    let epoch = fx.a.identity.current_epoch;
+    append_body(&fx.a.vault, &fx.note.doc_id, peer, epoch, "第一轮更新\n");
+    DevLocal::sync_once(fx.relay.base_url(), &fx.a.vault, &fx.a.identity).expect("A 第一轮推送");
+
+    let cache = Arc::new(RelayControlCache::default());
+    let token_cache = Arc::new(RelayTokenCache::default());
+    let context = RelayContext::local_dev(fx.relay.base_url(), DEFAULT_TRANSPORT_TIMEOUTS)
+        .expect("local dev context")
+        .with_control_cache(Arc::clone(&cache))
+        .with_token_cache(Arc::clone(&token_cache));
+    let options = SyncOnceOptions {
+        page_limit: Some(10),
+        ..SyncOnceOptions::default()
+    };
+    let first =
+        DevLocal::sync_once_with(&context, &fx.b.vault, &fx.b.identity, options).expect("第一轮");
+    assert_eq!(first.pull.events, 1);
+
+    append_body(&fx.a.vault, &fx.note.doc_id, peer, epoch, "第二轮更新\n");
+    DevLocal::sync_once(fx.relay.base_url(), &fx.a.vault, &fx.a.identity).expect("A 第二轮推送");
+    let options = SyncOnceOptions {
+        page_limit: Some(10),
+        ..SyncOnceOptions::default()
+    };
+    let second =
+        DevLocal::sync_once_with(&context, &fx.b.vault, &fx.b.identity, options).expect("第二轮");
+    assert_eq!(second.pull.events, 1);
+    assert!(cache.hits() >= 1, "第二轮必须命中跨轮控制链缓存");
+    assert!(token_cache.hits() >= 1, "第二轮必须命中跨轮 token 缓存");
+}
+
+#[test]
+fn page_prefetch_pulls_multiple_pages_over_real_http() {
+    let fx = establish("page-prefetch");
+    let peer = fx.a.identity.loro_peer_id();
+    let epoch = fx.a.identity.current_epoch;
+    append_body(&fx.a.vault, &fx.note.doc_id, peer, epoch, "第二行\n");
+    DevLocal::sync_once(fx.relay.base_url(), &fx.a.vault, &fx.a.identity).expect("A 第一次推送");
+    append_body(&fx.a.vault, &fx.note.doc_id, peer, epoch, "第三行\n");
+    DevLocal::sync_once(fx.relay.base_url(), &fx.a.vault, &fx.a.identity).expect("A 第二次推送");
+
+    let options = SyncOnceOptions {
+        page_limit: Some(1),
+        ..SyncOnceOptions::default()
+    };
+    let report =
+        DevLocal::sync_once_with(fx.relay.base_url(), &fx.b.vault, &fx.b.identity, options)
+            .expect("B 多页拉取必须成功");
+    assert!(
+        report.pull.pages >= 2,
+        "page_limit=1 时必须消费多页：{report:?}"
+    );
+    assert_eq!(report.pull.events, 2, "两条 update 事件");
+    assert_eq!(report.pull.stored, 2);
+}
 
 #[test]
 fn renamed_device_name_is_visible_on_the_other_device() {

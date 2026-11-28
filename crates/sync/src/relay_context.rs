@@ -59,12 +59,14 @@ use crate::error::SyncError;
 use crate::http_relay::{
     ControlPin, HttpRelayClient, HttpRelayConfig, StdTcpTransport, VerifiedControlHead,
 };
+use crate::http_relay::{RelayControlCache, RelayTokenCache};
 use crate::http_transport::{HttpTransport, TransportTimeouts, DEFAULT_TRANSPORT_TIMEOUTS};
 use crate::identity::LocalIdentityV1;
 use crate::init_journal;
 use crate::relay_policy::{
     local_dev_transport, parse_relay_url, production_transport, RelayMode, RelayOrigin,
 };
+use std::sync::Arc;
 
 /// pin 策略（由模式决定；**不是**调用方可随时加的开关）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,10 @@ pub struct RelayContext {
     /// 普通路径恒为空；唯一使用点是本地 TLS 测试 harness（`with_test_extra_roots`）。
     /// ADR 0013 §5 的"按实例导入私有 CA"将来复用同一注入点（仍需显式导入 + DER 副本）。
     extra_trust_roots: Vec<Vec<u8>>,
+    /// 跨轮控制链缓存（可选；app worker 注入，测试/CLI 默认无）。
+    control_cache: Option<Arc<RelayControlCache>>,
+    /// 跨轮 token 缓存（可选；app worker 注入，测试/CLI 默认无）。
+    token_cache: Option<Arc<RelayTokenCache>>,
 }
 
 impl std::fmt::Debug for RelayContext {
@@ -146,6 +152,8 @@ impl RelayContext {
             pin_policy: PinPolicy::LocalDevLowerBound,
             manager_anchor: None,
             extra_trust_roots: Vec::new(),
+            control_cache: None,
+            token_cache: None,
         })
     }
 
@@ -163,6 +171,8 @@ impl RelayContext {
             pin_policy: PinPolicy::DurableRequired,
             manager_anchor: None,
             extra_trust_roots: Vec::new(),
+            control_cache: None,
+            token_cache: None,
         })
     }
 
@@ -196,6 +206,23 @@ impl RelayContext {
     #[must_use]
     pub const fn api_version(&self) -> RelayApiVersion {
         self.api_version
+    }
+
+    /// 注入跨轮控制链缓存（app worker 在多次 `sync_once` 之间复用）。
+    ///
+    /// 只跳过重复的 `/control` 下载/验签重放；安装后仍由 `/state` 的
+    /// `control_rev/auth_rev/epoch` 决定是否失效，pin/instance/manager/API 不吻合时忽略。
+    #[must_use]
+    pub fn with_control_cache(mut self, cache: Arc<RelayControlCache>) -> Self {
+        self.control_cache = Some(cache);
+        self
+    }
+
+    /// 注入跨轮 token 缓存（app worker 在多次 `sync_once` 之间复用 token）。
+    #[must_use]
+    pub fn with_token_cache(mut self, cache: Arc<RelayTokenCache>) -> Self {
+        self.token_cache = Some(cache);
+        self
     }
 
     /// 路径生成器（origin + 面；业务路径的唯一入口）。
@@ -315,10 +342,16 @@ impl RelayContext {
         };
         let signing_key = DeviceSigningKey::from_seed(identity.ed25519_seed.clone());
         let committer = self.committer(vault.clone(), identity.vault_id);
-        let client = HttpRelayClient::new(transport, config, signing_key)
+        let mut client = HttpRelayClient::new(transport, config, signing_key)
             .with_root(root_of(identity))
             .with_control_pin(pin)
             .with_control_committer(committer);
+        if let Some(cache) = &self.control_cache {
+            client = client.with_control_cache(Arc::clone(cache));
+        }
+        if let Some(cache) = &self.token_cache {
+            client = client.with_token_cache(Arc::clone(cache));
+        }
         Ok(PinnedClient {
             client,
             vault_id: identity.vault_id,

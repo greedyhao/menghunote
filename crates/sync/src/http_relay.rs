@@ -56,6 +56,8 @@ use menghunote_sync_proto::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // 传输层（含 TLS 门禁）已拆到 `http_transport`；这里重导出，保持既有 `http_relay::*` 路径可用。
@@ -349,6 +351,113 @@ struct ControlState {
     members: Vec<MemberView>,
 }
 
+/// 跨轮控制链快照（进程内，不落盘）。
+///
+/// 只在**已验签且已 durable pin** 之后生成；新客户端只会在 pin 的
+/// `(instance, rev, hash)` 与快照完全吻合时安装，随后仍由 [`HttpRelayClient::state`]
+/// 按 `/state` 的 `control_rev/auth_rev/epoch` 决定是否继续使用。
+#[derive(Debug, Clone)]
+struct ControlSnapshot {
+    vault_id: VaultId,
+    instance_id: [u8; 16],
+    api_version: RelayApiVersion,
+    manager_pub: [u8; 32],
+    control_format: u64,
+    control: ControlState,
+}
+
+/// 跨轮控制链缓存（供 app worker 在多次 `sync_once` 之间复用）。
+///
+/// **安全边界**：缓存只保存已通过完整控制链验签、且已提交 durable pin 的公开事实；
+/// 安装时必须与当前 pin/instance/manager/API 面一致；安装后 `state()` 仍会按 relay
+/// 的 `control_rev/auth_rev/epoch` 失效。不是"跳过校验"，而是"跳过重复下载/重放"。
+#[derive(Debug, Default)]
+pub struct RelayControlCache {
+    inner: Mutex<Option<ControlSnapshot>>,
+    hits: AtomicUsize,
+}
+
+impl RelayControlCache {
+    fn load(&self) -> Option<ControlSnapshot> {
+        self.inner.lock().ok().and_then(|snapshot| snapshot.clone())
+    }
+
+    fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 缓存命中次数（诊断/测试用；不参与授权判断）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    fn store(&self, snapshot: ControlSnapshot) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = Some(snapshot);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// 跨轮设备 token 缓存（进程内，不落盘）。
+///
+/// token 是**短期 bearer 凭证**，只在同一 origin/vault/device/API 面复用；安装时要求
+/// 剩余有效期 > 60s。使用后仍由 `/state.auth_rev`、relay 403/REVOKED 与控制链缓存
+/// 一起失效；不是"跳过认证"，而是"跳过重复 challenge→token 往返"。
+#[derive(Clone)]
+struct CachedToken {
+    origin: String,
+    vault_id: VaultId,
+    device_id: DeviceId,
+    api_version: RelayApiVersion,
+    token: String,
+    expires_at: u64,
+    auth_rev: u64,
+}
+
+/// 跨轮 token 缓存（供 app worker 在多次 `sync_once` 之间复用）。
+#[derive(Default)]
+pub struct RelayTokenCache {
+    inner: Mutex<Option<CachedToken>>,
+    hits: AtomicUsize,
+}
+
+impl RelayTokenCache {
+    fn load(&self) -> Option<CachedToken> {
+        self.inner.lock().ok().and_then(|token| token.clone())
+    }
+
+    fn store(&self, token: CachedToken) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = Some(token);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = None;
+        }
+    }
+
+    fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 缓存命中次数（诊断/测试用；不参与授权判断）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+}
+
 impl ControlState {
     /// 已验证控制链的只读成员投影（按 `device_id` 稳定升序）。
     ///
@@ -467,6 +576,14 @@ pub struct HttpRelayClient<T: HttpTransport, C: Clock = SystemClock> {
     control_committer: Option<ControlCommitter>,
     /// 解密 MANIFEST 对象用的当前 epoch 根（可选；`checkpoint_manifest` 需要）。
     root: Option<RootSecretV1>,
+    /// 跨轮控制链缓存（可选；只由 `RelayContext::with_control_cache` 注入）。
+    control_cache: Option<Arc<RelayControlCache>>,
+    /// 当前 `control` 是否来自跨轮快照、尚未用本轮 `/state` 校验。
+    control_from_cache: bool,
+    /// 跨轮 token 缓存（可选；只由 `RelayContext::with_token_cache` 注入）。
+    token_cache: Option<Arc<RelayTokenCache>>,
+    /// 当前 token 对应的 auth_rev（来自 token 响应或缓存）。
+    token_auth_rev: Option<u64>,
 }
 
 impl<T: HttpTransport + 'static> HttpRelayClient<T, SystemClock> {
@@ -505,6 +622,10 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
             allow_unpinned_control: false,
             control_committer: None,
             root: None,
+            control_cache: None,
+            control_from_cache: false,
+            token_cache: None,
+            token_auth_rev: None,
         }
     }
 
@@ -518,11 +639,107 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         self
     }
 
+    /// 注入跨轮控制链缓存（只由 app worker 注入；pin/instance/manager/API 不等时忽略）。
+    #[must_use]
+    pub fn with_control_cache(mut self, cache: Arc<RelayControlCache>) -> Self {
+        self.control_cache = Some(cache);
+        self.install_cached_control();
+        self
+    }
+
+    /// 注入跨轮 token 缓存（只由 app worker 注入；origin/vault/device/API 不等时忽略）。
+    #[must_use]
+    pub fn with_token_cache(mut self, cache: Arc<RelayTokenCache>) -> Self {
+        self.token_cache = Some(cache);
+        self.install_cached_token();
+        self
+    }
+
+    fn install_cached_token(&mut self) {
+        if self.token.is_some() {
+            return;
+        }
+        let Some(cache) = &self.token_cache else {
+            return;
+        };
+        let Some(cached) = cache.load() else {
+            return;
+        };
+        let now = self.clock.now_secs();
+        if cached.origin != self.origin()
+            || cached.vault_id != self.config.vault_id
+            || cached.device_id != self.config.device_id
+            || cached.api_version != self.config.api_version
+            || cached.expires_at <= now.saturating_add(60)
+        {
+            return;
+        }
+        trace::info(
+            "auth",
+            format!("跨轮 token 缓存命中（有效期到 {}）", cached.expires_at),
+        );
+        cache.record_hit();
+        self.token = Some(TokenState {
+            token: cached.token,
+            expires_at: cached.expires_at,
+        });
+        self.token_auth_rev = Some(cached.auth_rev);
+    }
+
+    /// 从跨轮缓存安装已验证控制链；只在 pin/instance/manager/API 面完全吻合时。
+    fn install_cached_control(&mut self) {
+        let (Some(cache), Some(pin), Some(manager_pub)) = (
+            self.control_cache.as_ref(),
+            self.control_pin.as_ref(),
+            self.config.manager_pub,
+        ) else {
+            return;
+        };
+        let Some(snapshot) = cache.load() else {
+            return;
+        };
+        if snapshot.vault_id != self.config.vault_id
+            || snapshot.api_version != self.config.api_version
+            || snapshot.manager_pub != manager_pub
+            || snapshot.instance_id != pin.instance_id
+            || snapshot.control.control_rev != pin.control_rev
+            || snapshot.control_format > SUPPORTED_CONTROL_FORMAT
+        {
+            return;
+        }
+        if let Some(hash) = pin.record_hash {
+            if hash != snapshot.control.head_hash {
+                return;
+            }
+        }
+        trace::info(
+            "control",
+            format!(
+                "跨轮控制链缓存命中：rev={} format={}",
+                snapshot.control.control_rev, snapshot.control_format
+            ),
+        );
+        cache.record_hit();
+        self.control_format = snapshot.control_format;
+        self.control = Some(snapshot.control);
+        self.control_from_cache = true;
+    }
+
+    /// 丢弃当前控制链缓存，同时清掉跨轮快照（吊销/控制前移后不再复用它）。
+    fn forget_control(&mut self) {
+        self.control = None;
+        self.control_from_cache = false;
+        if let Some(cache) = &self.control_cache {
+            cache.clear();
+        }
+    }
+
     /// 注入本地控制头 pin：此后每次拉取 `/control` 都必须从该 `(instance, rev, hash)`
     /// 单调前进到已认证 head；回退/同 rev 改内容/替换 genesis 一律 fail-stop。
     #[must_use]
     pub fn with_control_pin(mut self, pin: ControlPin) -> Self {
         self.control_pin = Some(pin);
+        self.install_cached_control();
         self
     }
 
@@ -533,6 +750,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     #[must_use]
     pub fn with_identity_control_pin(mut self, identity: &LocalIdentityV1) -> Self {
         self.control_pin = Some(ControlPin::from_identity(identity));
+        self.install_cached_control();
         self
     }
 
@@ -544,6 +762,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
             "sync.pinned_instance/control_rev 缺失：无法构造 ControlPin",
         ))?;
         self.control_pin = Some(pin);
+        self.install_cached_control();
         Ok(self)
     }
 
@@ -600,6 +819,9 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     /// 启动作为 [`Self::with_control_pin`] 的输入；本客户端不直接落盘（没有 Vault 句柄）。
     #[must_use]
     pub fn control_head_pin(&self) -> Option<ControlPin> {
+        if self.control_from_cache {
+            return None;
+        }
         self.control.as_ref().map(|control| ControlPin {
             instance_id: control.instance_id,
             control_rev: control.control_rev,
@@ -773,6 +995,9 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
 
     /// §28.1：当前 active 成员证书集合 digest（SHA256(proto 字节输入)）。
     pub fn active_member_cert_digest(&mut self) -> Result<[u8; 32], SyncError> {
+        if self.control_from_cache {
+            let _ = self.state()?;
+        }
         if self.control.is_none() {
             self.refresh_control()?;
         }
@@ -859,7 +1084,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         let fields = decode_ok(&response)?;
         let rev = cbor::uint_field(&fields, 0)?;
         // 控制链已推进：丢弃缓存，下一次 refresh 重新验证（含新 profile 记录）。
-        self.control = None;
+        self.forget_control();
         Ok(rev)
     }
 
@@ -907,7 +1132,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         )?;
         let fields = decode_ok(&response)?;
         let rev = cbor::uint_field(&fields, 0)?;
-        self.control = None;
+        self.forget_control();
         Ok(rev)
     }
 
@@ -996,12 +1221,19 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     /// 对应的成员/链缓存必须一起作废（ADR 0010）。
     pub fn clear_auth_cache(&mut self) {
         self.token = None;
-        self.control = None;
+        self.token_auth_rev = None;
+        if let Some(cache) = &self.token_cache {
+            cache.clear();
+        }
+        self.forget_control();
     }
 
     /// §30.3 键 4：已缓存的控制记录 `(rev, kind)`（旧记录为 `raw`）。
     #[must_use]
     pub fn control_kinds(&self) -> Vec<(u64, String)> {
+        if self.control_from_cache {
+            return Vec::new();
+        }
         self.control
             .as_ref()
             .map(|control| control.kinds.clone())
@@ -1037,6 +1269,18 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     }
 
     // ------------------------------------------------------------ 认证
+
+    /// fork 前刷新 token 时使用更长的安全余量：预取线程可能在 fork 之后运行很久，
+    /// 60s 余量不足以覆盖大资产/多分片下载，提前 5 分钟续期避免并发 401。
+    fn ensure_token_for_fork(&mut self) -> Result<(), SyncError> {
+        let now = self.clock.now_secs();
+        if let Some(token) = &self.token {
+            if token.expires_at > now.saturating_add(300) {
+                return Ok(());
+            }
+        }
+        self.authenticate(now)
+    }
 
     fn ensure_token(&mut self) -> Result<String, SyncError> {
         let now = self.clock.now_secs();
@@ -1122,14 +1366,29 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         let expires_at = cbor::uint_field(&fields, 1)?;
         let _server_time = cbor::uint_field(&fields, 2)?;
         let realm = cbor::uint_field(&fields, 3)?;
-        let _auth_rev = cbor::uint_field(&fields, 4)?;
+        let auth_rev = cbor::uint_field(&fields, 4)?;
         if realm != u64::from(AuthRealm::Device as u8) {
             return Err(SyncError::RelayWire("token realm 不符"));
         }
         if token.is_empty() {
             return Err(SyncError::RelayWire("token 为空"));
         }
-        self.token = Some(TokenState { token, expires_at });
+        self.token = Some(TokenState {
+            token: token.clone(),
+            expires_at,
+        });
+        self.token_auth_rev = Some(auth_rev);
+        if let Some(cache) = &self.token_cache {
+            cache.store(CachedToken {
+                origin: self.origin().to_owned(),
+                vault_id: self.config.vault_id,
+                device_id: self.config.device_id,
+                api_version: self.config.api_version,
+                token,
+                expires_at,
+                auth_rev,
+            });
+        }
         trace::info(
             "auth",
             format!("设备认证完成（token 有效期到 {expires_at}）"),
@@ -1147,18 +1406,20 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         body: Vec<u8>,
     ) -> Result<HttpResponse, SyncError> {
         let response = self.send_once(method, &path, content_type, body.clone())?;
-        if !is_revoked_response(&response) {
+        let unauthorized = response.status == 401;
+        if !is_revoked_response(&response) && !unauthorized {
             return Ok(response);
         }
         // ADR 0010：吊销推进的是**全 vault** 的 `auth_rev`，连调用者的旧 token 与
         // 控制成员缓存一起失效（relay 在鉴权阶段就拒绝，请求本身没有副作用）。
-        // 这里清缓存后只重新认证重试**一次**：被吊销设备即使重认证也会继续 REVOKED，
-        // 因此不会形成重认证环；活跃设备则能透明地跨过别人吊销带来的版本推进。
+        // 401 也可能是跨轮 token 因 relay 重启/过期而失效；两者都清缓存后只重新
+        // 认证重试**一次**：被吊销设备即使重认证也会继续 REVOKED，不会形成环。
         trace::warn(
             "relay",
             format!(
-                "{method} {} 收到 403 REVOKED：清 token/控制缓存后重试一次",
-                trace::redact_path(&path)
+                "{method} {} 收到 {}：清 token/控制缓存后重试一次",
+                trace::redact_path(&path),
+                if unauthorized { "401" } else { "403 REVOKED" }
             ),
         );
         self.clear_auth_cache();
@@ -1370,7 +1631,18 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
                 bootstrap: self.control_pin.and_then(|pin| pin.bootstrap),
             })?;
         }
+        if let Some(cache) = &self.control_cache {
+            cache.store(ControlSnapshot {
+                vault_id: self.config.vault_id,
+                instance_id: control.instance_id,
+                api_version: self.config.api_version,
+                manager_pub,
+                control_format: self.control_format,
+                control: control.clone(),
+            });
+        }
         self.control = Some(control);
+        self.control_from_cache = false;
         Ok(())
     }
 }
@@ -1476,7 +1748,7 @@ impl HttpRelayClient<StdTcpTransport, SystemClock> {
     /// 因此 fork 只能做分片 GET，不能刷新 token/控制链。token 先由主客户端刷新一次，
     /// fork 在 token 过期前完成本对象的分片请求；过期后的 401 由调用方整轮重试。
     pub(crate) fn forks_for_prefetch(&mut self, count: usize) -> Result<Vec<Self>, SyncError> {
-        self.ensure_token()?;
+        self.ensure_token_for_fork()?;
         let mut forks = Vec::with_capacity(count);
         for _ in 0..count {
             forks.push(Self {
@@ -1491,6 +1763,10 @@ impl HttpRelayClient<StdTcpTransport, SystemClock> {
                 allow_unpinned_control: false,
                 control_committer: None,
                 root: None,
+                control_cache: None,
+                control_from_cache: false,
+                token_cache: None,
+                token_auth_rev: None,
             });
         }
         Ok(forks)
@@ -1500,6 +1776,13 @@ impl HttpRelayClient<StdTcpTransport, SystemClock> {
 impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayClient<T, C> {
     fn state(&mut self) -> Result<RelayState, SyncError> {
         let state = self.read_state()?;
+        // token 缓存必须与本轮 auth_rev 对齐；不匹配时先清 token/control 再走重认证。
+        if self
+            .token_auth_rev
+            .is_some_and(|token_rev| token_rev != state.auth_rev)
+        {
+            self.clear_auth_cache();
+        }
         let Some(control) = &self.control else {
             return Ok(state);
         };
@@ -1517,11 +1800,13 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayCl
         // 全 vault 的鉴权版本，所以 token 与成员缓存必须一起作废、重新认证。
         let auth_moved = state.auth_rev != control.auth_rev;
         if rev_moved {
-            self.control = None;
+            self.forget_control();
         }
         if auth_moved {
             self.clear_auth_cache();
         }
+        // 本轮 `/state` 已经校验过当前 control（或已丢弃）；后续同轮消费不再重复读。
+        self.control_from_cache = false;
         Ok(state)
     }
 
@@ -1706,6 +1991,9 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayCl
     }
 
     fn device_cert(&mut self, device_id: &DeviceId) -> Result<Option<DeviceCertV1>, SyncError> {
+        if self.control_from_cache {
+            let _ = self.state()?;
+        }
         if self.control.is_none() {
             self.refresh_control()?;
         }
@@ -4424,6 +4712,65 @@ mod tests {
         assert!(client.device_cert(&device_b.id).unwrap().is_none());
 
         // 控制链哈希、管理签名与 §17.1 证书签名都已校验通过（否则上面的 device_cert 会失败）。
+    }
+
+    #[test]
+    fn control_cache_hits_only_after_full_compatibility_and_builder_order_is_safe() {
+        let manager_a = DeviceSigningKey::generate(&mut TestRng::new(91)).expect("管理密钥 A");
+        let manager_b = DeviceSigningKey::generate(&mut TestRng::new(92)).expect("管理密钥 B");
+        let device = test_device(0x2a);
+        let pin = ControlPin::new([0x22; 16], 1);
+        let cache = Arc::new(RelayControlCache::default());
+
+        // 第一轮：真实拉 /control 并写入快照。
+        let chain_a = ControlChainBuilder::new(manager_a.clone());
+        let mut responses = auth_responses(1200);
+        responses.push(cbor_response(state_fields(1, 0)));
+        responses.push(cbor_response(state_fields(1, 0)));
+        responses.push(cbor_response(
+            chain_a.fields(vec![member_fields(&device, true, &manager_a)]),
+        ));
+        let mut first = client_with(responses, FakeClock::new(900), Some(manager_a.public_key()))
+            .with_control_pin(pin)
+            .with_control_cache(Arc::clone(&cache));
+        first.state().expect("first state");
+        assert!(first.device_cert(&device.id).unwrap().is_some());
+        assert_eq!(cache.hits(), 0, "首次拉取不是命中");
+
+        // 第二轮：故意先 cache 后 pin；builder 顺序不能影响命中。
+        let second = client_with(
+            Vec::new(),
+            FakeClock::new(900),
+            Some(manager_a.public_key()),
+        )
+        .with_control_cache(Arc::clone(&cache))
+        .with_control_pin(pin);
+        assert_eq!(second.cached_control_rev(), Some(1));
+        assert!(second.transport.requests.is_empty(), "缓存命中不得发请求");
+        assert_eq!(cache.hits(), 1);
+
+        // 第三轮：manager 不匹配必须不命中，并真实拉 /control。
+        let chain_b = ControlChainBuilder::new(manager_b.clone());
+        let mut responses = auth_responses(1200);
+        responses.push(cbor_response(state_fields(1, 0)));
+        responses.push(cbor_response(state_fields(1, 0)));
+        responses.push(cbor_response(
+            chain_b.fields(vec![member_fields(&device, true, &manager_b)]),
+        ));
+        let mut third = client_with(responses, FakeClock::new(900), Some(manager_b.public_key()))
+            .with_control_cache(Arc::clone(&cache))
+            .with_control_pin(pin);
+        third.state().expect("third state");
+        assert!(third.device_cert(&device.id).unwrap().is_some());
+        assert_eq!(cache.hits(), 1, "不匹配的缓存不得计入命中");
+        assert!(
+            third
+                .transport
+                .requests
+                .iter()
+                .any(|request| request.path.contains("/control")),
+            "manager 不匹配必须重新 /control"
+        );
     }
 
     #[test]

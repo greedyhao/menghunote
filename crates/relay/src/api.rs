@@ -629,10 +629,16 @@ fn authenticate_face(
     scope: VaultScope,
     face: ApiFace,
 ) -> Result<AuthContext> {
-    match face {
+    let ctx = match face {
         ApiFace::V1 => authenticate(state, headers, scope),
         ApiFace::V2 => authenticate_v2(state, headers, scope),
+    }?;
+    // 所有设备面路由（包括直接调用 `authenticate_face` 的 handler）都记录设备
+    // 归属；管理 realm 的 `device_id` 为 None，请求日志显示 `-`。
+    if let Some(device) = ctx.device_id {
+        crate::request_log::set_device(device);
     }
+    Ok(ctx)
 }
 
 fn is_unauthorized(err: &Error) -> bool {
@@ -647,8 +653,7 @@ fn require_device_face(
     face: ApiFace,
 ) -> Result<AuthContext> {
     let ctx = authenticate_face(state, headers, scope, face)?;
-    let device = ctx.device_id()?;
-    crate::request_log::set_device(device);
+    ctx.device_id()?;
     Ok(ctx)
 }
 
@@ -2965,6 +2970,26 @@ async fn begin_rotation(
 /// 请求体 `{0: CDE(DeviceProfileV1), 1: signature, 2: request_id, 3: expected_control_rev}`。
 /// 管理签名走专用域（`MN/v1/device-profile\0 || instance || vault || CDE(profile)`）；
 /// 成功后同一事务追加控制链 `device.profile` 记录并更新 `devices.display_name`。
+/// 改名端点 kill switch：`RELAY_ALLOW_DEVICE_PROFILE=0/false` 时直接 403。
+///
+/// 默认开启；用于现场发现改名链路异常时停写，不必回滚 schema/客户端。
+fn device_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        device_profile_enabled_value(std::env::var("RELAY_ALLOW_DEVICE_PROFILE").ok().as_deref())
+    })
+}
+
+fn device_profile_enabled_value(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(value) => {
+            let value = value.trim();
+            !(value == "0" || value.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
 async fn put_device_profile(
     State(state): State<Arc<AppState>>,
     face: ApiFace,
@@ -2972,6 +2997,9 @@ async fn put_device_profile(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
+    if !device_profile_enabled() {
+        return Err(Error::api(ErrorCode::Forbidden));
+    }
     state.check_v2_data_rate(face)?;
     let vault_id = parse_id16(&vault_id)?;
     // 只要求"已鉴权的 active 设备"：无论管理签名还是设备自签，都**只能改自己**
@@ -2983,7 +3011,8 @@ async fn put_device_profile(
     let signature = wire::bytes_field(&fields, 1)?;
     let request_id = wire::id16_field(&fields, 2)?;
     let expected_control_rev = wire::uint_field(&fields, 3)?;
-    // 0=管理签名（可改任意 active 设备），1=设备自签（只能改自己）。缺省 0 兼容旧客户端。
+    // 0=管理签名（管理设备改自己时使用），1=设备自签（只能改自己）；两者都受上面
+    // actor==target 约束。缺省 0 兼容旧客户端。
     let signer = wire::opt_uint_field(&fields, 4)?.unwrap_or(0);
     if signer > 1 {
         return Err(Error::api(ErrorCode::InvalidRequest));
@@ -4058,6 +4087,17 @@ mod tests {
         assert_eq!(parse_id16(&uuid).expect("uuid"), id);
         assert_eq!(parse_id16(&b64url_encode(&id)).expect("b64"), id);
         assert!(parse_id16("zz").is_err());
+    }
+
+    #[test]
+    fn device_profile_kill_switch_parses_env_values() {
+        assert!(device_profile_enabled_value(None));
+        assert!(device_profile_enabled_value(Some("1")));
+        assert!(!device_profile_enabled_value(Some("0")));
+        assert!(!device_profile_enabled_value(Some("false")));
+        assert!(!device_profile_enabled_value(Some("FALSE")));
+        assert!(!device_profile_enabled_value(Some(" 0 ")));
+        assert!(!device_profile_enabled_value(Some(" false\n")));
     }
 
     #[test]

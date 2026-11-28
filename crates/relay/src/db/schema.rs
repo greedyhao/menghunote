@@ -327,9 +327,6 @@ fn infer_schema_version(conn: &Connection) -> Result<InferredVersion> {
                 "relay schema is ambiguous: v13 markers without the v12 shape",
             ));
         }
-        if column_exists(conn, "log", "device_id")? {
-            return Ok(InferredVersion::Known(17));
-        }
         let v15_markers = [
             column_exists(conn, "devices", "display_name")?,
             column_exists(conn, "devices", "profile_updated_at")?,
@@ -338,20 +335,32 @@ fn infer_schema_version(conn: &Connection) -> Result<InferredVersion> {
             column_exists(conn, "vaults", "control_format")?,
             column_exists(conn, "devices", "profile_signer")?,
         ];
-        if v16_markers.iter().any(|marker| *marker) {
-            if !v16_markers.iter().all(|marker| *marker) {
+        let v15_complete = v15_markers.iter().all(|marker| *marker);
+        let v16_complete = v16_markers.iter().all(|marker| *marker);
+        if v15_markers.iter().any(|marker| *marker) && !v15_complete {
+            return Err(Error::Invariant(
+                "relay schema is ambiguous: partial v15 markers",
+            ));
+        }
+        if v16_markers.iter().any(|marker| *marker) && (!v15_complete || !v16_complete) {
+            return Err(Error::Invariant(
+                "relay schema is ambiguous: v16 markers without the v15 shape",
+            ));
+        }
+        // v17 只能建立在完整 v15/v16 形状上；异常库若只有 `log.device_id` 必须
+        // fail-closed，不能直接猜成 17 绕过前置迁移。
+        if column_exists(conn, "log", "device_id")? {
+            if !v15_complete || !v16_complete {
                 return Err(Error::Invariant(
-                    "relay schema is ambiguous: partial v16 markers",
+                    "relay schema is ambiguous: v17 marker without the v15/v16 shape",
                 ));
             }
+            return Ok(InferredVersion::Known(17));
+        }
+        if v16_complete {
             return Ok(InferredVersion::Known(16));
         }
-        if v15_markers.iter().any(|marker| *marker) {
-            if !v15_markers.iter().all(|marker| *marker) {
-                return Err(Error::Invariant(
-                    "relay schema is ambiguous: partial v15 markers",
-                ));
-            }
+        if v15_complete {
             return Ok(InferredVersion::Known(15));
         }
         return Ok(InferredVersion::Known(if approval_jobs { 14 } else { 13 }));

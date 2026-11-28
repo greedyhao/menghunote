@@ -1,12 +1,13 @@
-//! 只读分片并发预取（ADR 0029）。
+//! 只读并发预取（ADR 0029）：分片级 + 页级。
 //!
-//! 只并行 **GET 分片**；验签/解密/落库/控制链全部保持串行，因此不改变任何持久化
+//! 分片路径只并行 **GET 分片**；验签/解密/落库/控制链全部保持串行，因此不改变任何持久化
 //! 或冲突语义。只有具体 [`HttpRelayClient`] 能提供并发 fork（共享已刷新的 bearer
 //! token）；测试 fake / 其它实现自动回退串行。并发度上限 4，避免打爆 relay 的
 //! 入口限流；**峰值内存仍是 O(part_count)**（所有分片都要留给后续串行验签/解密），
 //! 4 只是同时在途的请求数。大对象流式化时需同时改这里与 `fetch_object_inner`。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -14,10 +15,79 @@ use menghunote_sync_proto::ObjectType;
 
 use crate::http_relay::{HttpRelayClient, SystemClock};
 use crate::http_transport::StdTcpTransport;
-use crate::relay::RelayClient;
+use crate::relay::{RelayClient, RelayLogPage};
+use crate::upload::{fetch_verified_asset_data_with_cancel, AssetExpectation, VerifiedAssetFacts};
 use crate::{trace, ObjectId, SyncError};
+use menghunote_sync_proto::records::ObjectCommit;
+use menghunote_sync_proto::VaultId;
 
 const MAX_WORKERS: usize = 4;
+
+/// 跨对象 ASSET 预取结果（已验签/解密，等待落库）。
+pub(crate) type AssetPrefetchResult = Result<(VerifiedAssetFacts, Vec<u8>), SyncError>;
+/// 跨对象 ASSET 预取线程句柄。
+pub(crate) type AssetPrefetchHandle = std::thread::JoinHandle<AssetPrefetchResult>;
+
+/// 在独立线程里预取**一个完整 ASSET**（跨对象预取，ADR 0029 后续）。
+///
+/// 只返回已经通过所有分片 AEAD/上下文校验的 `(facts, plaintext)`；调用方仍需按
+/// 自己的 durable 记录路径写入。仅具体 `HttpRelayClient` 能 fork，其它实现回退串行。
+pub(crate) fn spawn_asset_prefetch<C: RelayClient + ?Sized>(
+    client: &mut C,
+    root: Arc<crate::keys::RootSecretV1>,
+    vault_id: VaultId,
+    max_total_len: u64,
+    commit: ObjectCommit,
+    cancel: Arc<AtomicBool>,
+) -> Option<AssetPrefetchHandle> {
+    let http = client
+        .as_prefetch_client()
+        .and_then(|any| any.downcast_mut::<HttpRelayClient<StdTcpTransport, SystemClock>>())?;
+    let mut forks = http.forks_for_prefetch(1).ok()?;
+    let mut fork = forks.pop()?;
+    Some(std::thread::spawn(move || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SyncError::Transport("跨对象预取已取消"));
+        }
+        let object_id = commit.object_id;
+        let expected = AssetExpectation {
+            object_id: &object_id,
+            object_type: commit.object_type,
+            generation: commit.generation,
+            message_id: Some(commit.message_id),
+            sender_seq: commit.sender_seq,
+            part_count: commit.part_count,
+            total_len: commit.total_len,
+            object_digest: &commit.object_digest,
+            key_epoch: commit.key_epoch,
+        };
+        fetch_verified_asset_data_with_cancel(
+            &mut fork,
+            root.as_ref(),
+            vault_id,
+            max_total_len,
+            &expected,
+            Some(cancel.as_ref()),
+        )
+    }))
+}
+
+/// 在独立线程里预取**下一页日志**（页级预取，ADR 0029 后续）。
+///
+/// 只有具体 `HttpRelayClient` 能提供只读 fork；fake / 其它实现返回 `None`，调用方
+/// 回退串行。失败的预取由调用方丢弃并重新用根 client 拉页（token 可能已刷新）。
+pub(crate) fn spawn_page_prefetch<C: RelayClient + ?Sized>(
+    client: &mut C,
+    cursor: String,
+    limit: u32,
+) -> Option<std::thread::JoinHandle<Result<RelayLogPage, SyncError>>> {
+    let http = client
+        .as_prefetch_client()
+        .and_then(|any| any.downcast_mut::<HttpRelayClient<StdTcpTransport, SystemClock>>())?;
+    let mut forks = http.forks_for_prefetch(1).ok()?;
+    let mut fork = forks.pop()?;
+    Some(std::thread::spawn(move || fork.log(Some(&cursor), limit)))
+}
 
 /// 取 `[0, part_count)` 全部分片（串行或并发，返回顺序与分片号一致）。
 pub(crate) fn fetch_parts<C: RelayClient + ?Sized>(
@@ -25,8 +95,9 @@ pub(crate) fn fetch_parts<C: RelayClient + ?Sized>(
     object_id: &ObjectId,
     part_count: u32,
     object_type: ObjectType,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<u8>>, SyncError> {
-    fetch_range(client, object_id, 0, part_count, object_type)
+    fetch_range(client, object_id, 0, part_count, object_type, cancel)
 }
 
 /// 取 `[start, end)` 分片（用于已单独读过第 0 片的自描述对象）。
@@ -36,6 +107,7 @@ pub(crate) fn fetch_range<C: RelayClient + ?Sized>(
     start: u32,
     end: u32,
     object_type: ObjectType,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<u8>>, SyncError> {
     if start >= end {
         return Ok(Vec::new());
@@ -45,16 +117,16 @@ pub(crate) fn fetch_range<C: RelayClient + ?Sized>(
         .min(MAX_WORKERS)
         .min(usize::try_from(end - start).unwrap_or(usize::MAX));
     if workers <= 1 {
-        return fetch_serial(client, object_id, start, end, object_type);
+        return fetch_serial(client, object_id, start, end, object_type, cancel);
     }
     let http = client
         .as_prefetch_client()
         .and_then(|any| any.downcast_mut::<HttpRelayClient<StdTcpTransport, SystemClock>>());
     let Some(http) = http else {
-        return fetch_serial(client, object_id, start, end, object_type);
+        return fetch_serial(client, object_id, start, end, object_type, cancel);
     };
     let forks = http.forks_for_prefetch(workers)?;
-    fetch_parallel(forks, object_id, start, end, object_type)
+    fetch_parallel(forks, object_id, start, end, object_type, cancel)
 }
 
 fn fetch_serial<C: RelayClient + ?Sized>(
@@ -63,9 +135,13 @@ fn fetch_serial<C: RelayClient + ?Sized>(
     start: u32,
     end: u32,
     object_type: ObjectType,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<u8>>, SyncError> {
     let mut out = Vec::with_capacity(usize::try_from(end - start).unwrap_or(0));
     for index in start..end {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return Err(SyncError::Transport("分片预取已取消"));
+        }
         let started = Instant::now();
         match client.part(object_id, index) {
             Ok(bytes) => {
@@ -97,6 +173,7 @@ fn fetch_parallel(
     start: u32,
     end: u32,
     object_type: ObjectType,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<u8>>, SyncError> {
     let total = usize::try_from(end - start).unwrap_or(0);
     let next = AtomicU32::new(start);
@@ -113,7 +190,9 @@ fn fetch_parallel(
             let aborted = &aborted;
             let object_hex = &object_hex;
             scope.spawn(move || loop {
-                if aborted.load(Ordering::Relaxed) {
+                if aborted.load(Ordering::Relaxed)
+                    || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                {
                     break;
                 }
                 let index = next.fetch_add(1, Ordering::Relaxed);

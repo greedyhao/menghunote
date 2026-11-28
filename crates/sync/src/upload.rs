@@ -14,6 +14,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use sha2::{Digest, Sha256};
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::device::DeviceSigningKey;
@@ -500,6 +501,7 @@ pub fn fetch_object<C: RelayClient>(
         descriptor,
         None,
         None,
+        None,
     )
 }
 
@@ -576,7 +578,7 @@ pub(crate) fn fetch_verified_asset<C: RelayClient>(
     max_total_len: u64,
     expected: &AssetExpectation<'_>,
 ) -> Result<VerifiedAssetFacts, SyncError> {
-    fetch_verified_asset_inner(client, root, vault_id, max_total_len, expected)
+    fetch_verified_asset_inner(client, root, vault_id, max_total_len, expected, None)
         .map(|(facts, _data)| facts)
 }
 
@@ -594,7 +596,19 @@ pub(crate) fn fetch_verified_asset_data<C: RelayClient>(
     max_total_len: u64,
     expected: &AssetExpectation<'_>,
 ) -> Result<(VerifiedAssetFacts, Vec<u8>), SyncError> {
-    fetch_verified_asset_inner(client, root, vault_id, max_total_len, expected)
+    fetch_verified_asset_inner(client, root, vault_id, max_total_len, expected, None)
+}
+
+/// 同 [`fetch_verified_asset_data`]，但支持合作式取消（只用于跨对象预取线程）。
+pub(crate) fn fetch_verified_asset_data_with_cancel<C: RelayClient>(
+    client: &mut C,
+    root: &RootSecretV1,
+    vault_id: VaultId,
+    max_total_len: u64,
+    expected: &AssetExpectation<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(VerifiedAssetFacts, Vec<u8>), SyncError> {
+    fetch_verified_asset_inner(client, root, vault_id, max_total_len, expected, cancel)
 }
 
 fn fetch_verified_asset_inner<C: RelayClient>(
@@ -603,6 +617,7 @@ fn fetch_verified_asset_inner<C: RelayClient>(
     vault_id: VaultId,
     max_total_len: u64,
     expected: &AssetExpectation<'_>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(VerifiedAssetFacts, Vec<u8>), SyncError> {
     if expected.object_type != ObjectType::Asset {
         return Err(SyncError::Object("共享 ASSET 验证器只接受 ASSET 声明"));
@@ -656,6 +671,7 @@ fn fetch_verified_asset_inner<C: RelayClient>(
         &[],
         None,
         Some(&context),
+        cancel,
     )
     .map_err(|err| match err {
         // 信封结构错误语义上是"对象无效"，与 UPDATE 路径保持一致（不把
@@ -740,6 +756,7 @@ pub fn fetch_object_with_key<C: RelayClient>(
         expected_digest,
         descriptor,
         Some(key),
+        None,
         None,
     )
 }
@@ -886,6 +903,7 @@ fn fetch_object_inner<C: RelayClient>(
     descriptor: &[u8],
     key_override: Option<&crate::keys::Secret32>,
     expected_context: Option<&ExpectedEnvelopeContext>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(EnvelopeHeader, Vec<u8>), SyncError> {
     // 分配之前先按对象类型与固定切片规则把声明收口。调用方的 `part_count` /
     // `total_plain_len` 可能直接来自 relay 声明（例如 ASSET 日志事件的
@@ -908,7 +926,8 @@ fn fetch_object_inner<C: RelayClient>(
     digests
         .try_reserve_exact(part_count as usize)
         .map_err(|_| SyncError::Object("读回对象分片数超出可分配容量"))?;
-    let mut raw_parts = crate::prefetch::fetch_parts(client, object_id, part_count, object_type)?;
+    let mut raw_parts =
+        crate::prefetch::fetch_parts(client, object_id, part_count, object_type, cancel)?;
     for (position, bytes) in raw_parts.drain(..).enumerate() {
         let index = u32::try_from(position).map_err(|_| SyncError::Object("分片下标溢出"))?;
         let envelope = Envelope::decode(&bytes)?;

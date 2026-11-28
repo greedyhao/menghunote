@@ -12,6 +12,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -96,6 +97,7 @@ type Handler = Arc<dyn Fn(&str, &str) -> Vec<u8> + Send + Sync>;
 struct TlsServer {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    accepts: Arc<AtomicUsize>,
 }
 
 impl TlsServer {
@@ -103,6 +105,24 @@ impl TlsServer {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
         handler: Handler,
+    ) -> Self {
+        Self::start_with_mode(chain, key, handler, false)
+    }
+
+    /// 同一连接上可处理多个 keep-alive 请求的真实 TLS 服务器。
+    fn start_keep_alive(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        handler: Handler,
+    ) -> Self {
+        Self::start_with_mode(chain, key, handler, true)
+    }
+
+    fn start_with_mode(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        handler: Handler,
+        keep_alive: bool,
     ) -> Self {
         let config =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -115,23 +135,38 @@ impl TlsServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定 TLS 测试端口");
         let addr = listener.local_addr().expect("TLS 测试端口");
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let accepts = Arc::new(AtomicUsize::new(0));
         let seen_for_thread = Arc::clone(&seen);
+        let accepts_for_thread = Arc::clone(&accepts);
         thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(tcp) = incoming else { continue };
+                accepts_for_thread.fetch_add(1, Ordering::SeqCst);
                 let config = Arc::clone(&config);
                 let handler = Arc::clone(&handler);
                 let seen = Arc::clone(&seen_for_thread);
                 thread::spawn(move || {
-                    let _ = serve_tls(tcp, config, handler, seen);
+                    let _ = if keep_alive {
+                        serve_tls_keep_alive(tcp, config, handler, seen)
+                    } else {
+                        serve_tls(tcp, config, handler, seen)
+                    };
                 });
             }
         });
-        Self { addr, seen }
+        Self {
+            addr,
+            seen,
+            accepts,
+        }
     }
 
     fn url(&self) -> String {
         format!("https://localhost:{}", self.addr.port())
+    }
+
+    fn accepts(&self) -> usize {
+        self.accepts.load(Ordering::SeqCst)
     }
 
     fn paths(&self) -> Vec<String> {
@@ -176,6 +211,43 @@ fn serve_tls(
         tls.conn.send_close_notify();
         tls.flush()?;
         return Ok(());
+    }
+}
+
+/// 同一 TLS 连接上循环处理请求；响应必须自带 `Connection: keep-alive`。
+fn serve_tls_keep_alive(
+    tcp: TcpStream,
+    config: Arc<ServerConfig>,
+    handler: Handler,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+) -> std::io::Result<()> {
+    let connection = ServerConnection::new(config).map_err(std::io::Error::other)?;
+    let mut tls = StreamOwned::new(connection, tcp);
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = tls.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        while let Some(end) = header_end(&buffer) {
+            let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
+            let needed = end + 4 + content_length(&head);
+            if buffer.len() < needed {
+                break;
+            }
+            let (method, path) = request_line(&head)?;
+            seen.lock()
+                .expect("seen")
+                .push((method.clone(), path.clone()));
+            tls.write_all(&handler(&method, &path))?;
+            tls.flush()?;
+            buffer.drain(..needed);
+            if head.to_ascii_lowercase().contains("connection: close") {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -268,6 +340,16 @@ fn ok_response(body: &[u8]) -> Vec<u8> {
     out
 }
 
+fn keep_alive_response(body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
 fn redirect_response(location: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -313,6 +395,28 @@ fn trusted_local_tls_server_accepts_request() {
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"pong");
     assert_eq!(server.paths(), vec!["/v1/ping".to_owned()]);
+}
+
+#[test]
+fn tls_get_requests_reuse_one_keep_alive_connection() {
+    let ca = TestCa::new();
+    let (chain, key) = ca.issue(&["localhost"], VALID_START, VALID_END);
+    let server = TlsServer::start_keep_alive(
+        vec![chain],
+        key,
+        Arc::new(|_method, path| keep_alive_response(path.as_bytes())),
+    );
+    let mut transport = https_with_ca(&server, &ca);
+    assert_eq!(
+        transport.send(&get("/v1/a")).expect("第一个请求").body,
+        b"/v1/a"
+    );
+    assert_eq!(
+        transport.send(&get("/v1/b")).expect("复用请求").body,
+        b"/v1/b"
+    );
+    assert_eq!(server.accepts(), 1, "两次 GET 必须复用同一条 TLS 连接");
+    assert_eq!(server.paths(), vec!["/v1/a".to_owned(), "/v1/b".to_owned()]);
 }
 
 #[test]

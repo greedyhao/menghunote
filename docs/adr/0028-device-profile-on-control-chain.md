@@ -171,9 +171,12 @@ signature, event: None }`。`request_id` 只作审计；签名输入自带 devic
 - 新索引 `log_device(vault_id, device_id, relay_seq)`；
 - 管理页 vault 详情新增「同步日志（最近 50 条）」：`relay_seq / 设备（名字 + 短 id）/
   kind / 时间`；设备名来自 `devices.display_name`，旧记录显示 `—（旧记录/控制事件）`；
-- `SCHEMA_VERSION = 17`，v16→v17 纯新增列 + 索引；`/log` wire 响应不变（不向客户端
-  暴露设备归属，避免扩大 relay 可见面）。请求日志 `[req] ... device=<短 id>` 也带
-  已鉴权设备（无设备路由显示 `-`），便于外部日志按设备 grep。
+- `SCHEMA_VERSION = 17`，v16→v17 纯新增列 + 索引；v15 回填条件放宽为
+  `profile_updated_at IS NOT NULL OR display_name IS NOT NULL`；`infer_schema_version`
+  要求 v15/v16 标记完整才允许判定 v17，半迁移 fail-closed；`/log` wire 响应不变
+  （不向客户端暴露设备归属，避免扩大 relay 可见面）。请求日志 `[req] ... device=<短 id>` 也带
+  已鉴权设备（无设备路由显示 `-`），便于外部日志按设备 grep。改名端点支持
+  `RELAY_ALLOW_DEVICE_PROFILE=0/false` kill switch（403），无需回滚 schema/客户端。
 - 回滚：v17 只加列/索引；旧 v16 代码可打开 v17 库（忽略新列），但管理页不会显示
   设备归属；如需回退旧 binary，仍建议恢复完整快照。
 

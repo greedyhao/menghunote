@@ -27,7 +27,7 @@ pub const SIGN_MANAGE_DOMAIN: &[u8] = b"MN/v1/manage\0";
 /// 设备名记录签名域（ADR 0028）。
 pub const SIGN_DEVICE_PROFILE_DOMAIN: &[u8] = b"MN/v1/device-profile\0";
 /// 设备自签展示名签名域（ADR 0028 修订：任何 active 设备可改**自己**的名字，
-/// 不需要管理审批；管理设备仍可用 `SIGN_DEVICE_PROFILE_DOMAIN` 改任意设备）。
+/// 不需要管理审批；管理设备也只能改自己，只是可选用管理签名域）。
 pub const SIGN_DEVICE_PROFILE_SELF_DOMAIN: &[u8] = b"MN/v1/device-profile-self\0";
 /// ObjectCommit 签名域。
 pub const SIGN_OBJECT_COMMIT_DOMAIN: &[u8] = b"MN/v1/object-commit\0";

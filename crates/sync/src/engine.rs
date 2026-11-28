@@ -24,7 +24,7 @@ use crate::device::{verify_signature, DeviceSigningKey};
 use crate::error::SyncError;
 use crate::keys::{derive_object_key, RootSecretV1};
 use crate::relay::{
-    PauseReason, RelayClient, RelayLogEvent, RelayLogKind, UpdateOutcome, UpdateStatus,
+    PauseReason, RelayClient, RelayLogEvent, RelayLogKind, RelayState, UpdateOutcome, UpdateStatus,
     UpdateSubmission,
 };
 use crate::storage_view;
@@ -91,6 +91,10 @@ pub const INTEGRATE_BATCH_TIME: std::time::Duration = std::time::Duration::from_
 /// 一次 integrate 最多跑多少批（防止病态库把持闸窗口拖到不可控）。
 pub const INTEGRATE_MAX_BATCHES: usize = 32;
 /// `pull` 批量写 inbox 的单批明文上限（只防一页大 update 在内存里堆太多；不改变语义）。
+const MAX_PULL_PAGES: usize = 8;
+/// 跨对象 ASSET 预取上限：同时最多 2 个对象、合计声明明文 64MiB。
+const MAX_PREFETCH_ASSETS: usize = 2;
+const MAX_PREFETCH_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const PULL_INBOX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const NONCE_LEN: usize = 24;
 const HEADER_LEN: u16 = 196;
@@ -228,7 +232,7 @@ enum AssetUploadOutcome {
 /// 所有字节/耗时字段都不含路径、密钥或明文内容，可以直接打日志。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullReport {
-    /// 本页事件数。
+    /// 本次 pull 的事件数（多页时合计）。
     pub events: usize,
     /// 成功验收并 durable 写入 inbox 的事件数。
     pub stored: usize,
@@ -248,10 +252,10 @@ pub struct PullReport {
     pub asset_bytes: u64,
     /// 本次 pull 的墙钟耗时（`Duration::as_millis` 截断成 `u64`；<1ms 记 0）。
     pub elapsed_ms: u64,
-    /// 本次 pull 请求/消费的日志页数。
+    /// 本次 pull 请求/消费的日志页数（空页也算 1）。
     ///
-    /// 当前实现每次调用只拉一页，成功返回的报告恒为 `1`（空页也算 1）；字段保留给
-    /// Phase 1 的多页/快照路径复用。
+    /// 单页 [`SyncEngine::pull`] 恒为 `1`；[`SyncEngine::pull_all`] 可在一轮内消费多页，
+    /// 但仍受 [`MAX_PULL_PAGES`] 上限约束。
     pub pages: usize,
     /// 本页 verified 行是否用**一个事务**批量写入 inbox
     /// （[`EngineConfig::inbox_batch`]；默认真，`false` = 基准对照的逐条路径）。
@@ -733,6 +737,18 @@ pub struct SyncEngine<'a, C: RelayClient> {
     config: EngineConfig,
     /// 轮换阶段 A–C 冻结：禁止 push/encrypt，但 pull/integrate 仍可继续。
     rotation_frozen: bool,
+    /// 多页 pull 期间复用同一份 `/state`（为空 = 每次 pull 自行读取）。
+    ///
+    /// 只在 [`Self::pull_all`] 的作用域内设置；单页 `pull` 不读该字段。
+    pull_state_override: Option<RelayState>,
+    /// 多页 pull 期间允许页级预取（只由 [`Self::pull_all`] 开启）。
+    prefetch_pages: bool,
+    /// 上一页处理期间后台预取的下一页结果；下一次 `pull_inner` 优先消费。
+    prefetched_page: Option<Result<crate::relay::RelayLogPage, SyncError>>,
+    /// 当前页多个 ASSET 的跨对象预取结果（已验签/解密，等待落库）。
+    prefetched_assets: Vec<(ObjectId, crate::prefetch::AssetPrefetchHandle)>,
+    /// 跨对象预取合作式取消标记（页面失败时置位，分片循环尽快退出）。
+    prefetch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<'a, C: RelayClient> core::fmt::Debug for SyncEngine<'a, C> {
@@ -777,6 +793,18 @@ fn durable_rotation_barrier(vault: &Vault) -> bool {
     }
 }
 
+/// 只有瞬态/鉴权类错误才值得回退串行；密码学/完整性错误直接失败，避免双倍下载。
+fn asset_prefetch_retry_serial(error: &SyncError) -> bool {
+    match error {
+        SyncError::Transport(_) | SyncError::TlsHandshake(_) => true,
+        SyncError::HttpStatus(401 | 403) => true,
+        SyncError::RelayApi {
+            retryable, code, ..
+        } => *retryable || matches!(code.as_str(), "UNAUTHORIZED" | "REVOKED"),
+        _ => false,
+    }
+}
+
 impl<'a, C: RelayClient> SyncEngine<'a, C> {
     /// 默认配置构造。
     pub fn new(
@@ -805,6 +833,11 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             config,
             // 冻结屏障必须从持久事实重建：进程重启后不能因为 RAM 归零就解冻。
             rotation_frozen: durable_rotation_barrier(vault),
+            pull_state_override: None,
+            prefetch_pages: false,
+            prefetched_page: None,
+            prefetched_assets: Vec::new(),
+            prefetch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1385,11 +1418,148 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         }
     }
 
-    /// 阶段 3：拉取一页日志并验收。
+    /// 阶段 3（多页）：在一次 `/state` 下连续拉取多页日志（最多 [`MAX_PULL_PAGES`] 页）。
+    ///
+    /// 背景：`sync_once` 每轮只拉一页会让每个页面各自 `/state` + 首次 `/control`；
+    /// 大差异同步时页面数很多，控制链/状态请求被放大。这里在同一 engine/client 上
+    /// 复用已认证的控制状态，只读一次 `/state`，连续消费到页未满/无进展或上限。
+    /// 每页仍单独 durable 提交 cursor 与 inbox；失败时已完成的页不会回滚。
+    ///
+    /// **单轮一致视图**：本轮复用同一份 `/state`；页间若 epoch 变化，逐页校验会
+    /// fail-stop。仅 `control_rev` 前进（如改名等非 epoch 控制事件）要等下一轮
+    /// `sync_once` 才感知——这是为避免每页重复 `/state` 的有意权衡。
+    pub fn pull_all(&mut self) -> Result<PullReport, SyncError> {
+        let state = self.client.state()?;
+        self.pull_state_override = Some(state);
+        let result = self.pull_pages_inner();
+        self.prefetch_pages = false;
+        self.pull_state_override = None;
+        self.prefetched_page = None;
+        result
+    }
+
+    fn pull_pages_inner(&mut self) -> Result<PullReport, SyncError> {
+        let mut total = PullReport::default();
+        let mut pages = 0usize;
+        let mut previous_cursor: Option<String> = None;
+        loop {
+            // 最后一页不再预取下一页：否则会多发一次注定被丢弃的请求。
+            self.prefetch_pages = pages + 1 < MAX_PULL_PAGES;
+            let page = self.pull_inner()?;
+            total.events = total.events.saturating_add(page.events);
+            total.stored = total.stored.saturating_add(page.stored);
+            total.skipped = total.skipped.saturating_add(page.skipped);
+            total.update_bytes = total.update_bytes.saturating_add(page.update_bytes);
+            total.asset_bytes = total.asset_bytes.saturating_add(page.asset_bytes);
+            total.elapsed_ms = total.elapsed_ms.saturating_add(page.elapsed_ms);
+            total.inbox_batch |= page.inbox_batch;
+            total.next_cursor = page.next_cursor.clone();
+            pages += 1;
+            if page.events < self.config.page_limit as usize
+                || pages >= MAX_PULL_PAGES
+                || previous_cursor.as_deref() == Some(page.next_cursor.as_str())
+            {
+                break;
+            }
+            previous_cursor = Some(page.next_cursor);
+        }
+        total.pages = pages;
+        Ok(total)
+    }
+
+    /// 启动当前页内多个 ASSET 的并发预取（最多 2 个 / 64MiB 声明明文）。
+    ///
+    /// 只做**只读**下载 + 密码学验证；不写 durable 记录。事件循环真正消费 ASSET 时
+    /// 再 `join` 并复用结果；失败/超界自动回退到原有串行下载。
+    fn prefetch_page_assets(&mut self, events: &[RelayLogEvent], received_seq: u64) {
+        let mut spawned = 0usize;
+        let mut budget = 0u64;
+        for event in events {
+            if spawned >= MAX_PREFETCH_ASSETS {
+                break;
+            }
+            if event.kind != RelayLogKind::Asset || event.relay_seq <= received_seq {
+                continue;
+            }
+            let Some(object_id) = event.object_id else {
+                continue;
+            };
+            if self
+                .prefetched_assets
+                .iter()
+                .any(|(existing, _)| *existing == object_id)
+            {
+                continue;
+            }
+            let Ok(commit) = ObjectCommit::decode(&event.event) else {
+                continue;
+            };
+            if event.epoch != self.root.key_epoch
+                || commit.vault_id != self.vault_id
+                || commit.object_id != object_id
+                || commit.key_epoch != event.epoch
+                || commit.object_type != ObjectType::Asset
+                || commit.generation != 0
+                || commit.sender_seq != 0
+                || commit.total_len == 0
+                || commit.total_len > MAX_ASSET_RAW_BYTES as u64
+            {
+                continue;
+            }
+            if budget.saturating_add(commit.total_len) > MAX_PREFETCH_ASSET_BYTES {
+                continue;
+            }
+            let total_len = commit.total_len;
+            if let Some(handle) = crate::prefetch::spawn_asset_prefetch(
+                self.client,
+                std::sync::Arc::new(self.root.clone()),
+                self.vault_id,
+                MAX_ASSET_RAW_BYTES as u64,
+                commit,
+                std::sync::Arc::clone(&self.prefetch_cancel),
+            ) {
+                budget = budget.saturating_add(total_len);
+                spawned += 1;
+                self.prefetched_assets.push((object_id, handle));
+            }
+        }
+    }
+
+    fn take_prefetched_asset(
+        &mut self,
+        object_id: &ObjectId,
+    ) -> Option<crate::prefetch::AssetPrefetchResult> {
+        let index = self
+            .prefetched_assets
+            .iter()
+            .position(|(existing, _)| existing == object_id)?;
+        let (_, handle) = self.prefetched_assets.swap_remove(index);
+        Some(
+            handle
+                .join()
+                .unwrap_or_else(|_| Err(SyncError::Transport("ASSET 预取线程 panic"))),
+        )
+    }
+
+    /// 正常结束时 join 未消费的预取线程。
+    fn clear_prefetched_assets(&mut self) {
+        for (_, handle) in self.prefetched_assets.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    /// 错误路径：先置取消标记，再直接 drop 句柄，不阻塞错误返回。
+    fn abandon_prefetched_assets(&mut self) {
+        self.prefetch_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.prefetched_assets.clear();
+    }
+
+    /// 阶段 3：拉取**一页**日志并验收（单页语义，测试/调用方需要精确一页时用）。
     ///
     /// 除游标/计数外还会填写 [`PullReport`] 的只读指标（事件/明文字节/资产字节/耗时/
     /// 页数/是否批量），并在成功返回前打一行脱敏 `eprintln!`（事件、字节、耗时，不含
-    /// 路径/密钥/明文）。
+    /// 路径/密钥/明文）。完整同步路径请用 [`Self::pull_all`]。
     pub fn pull(&mut self) -> Result<PullReport, SyncError> {
         let result = self.pull_inner();
         if let Err(error) = &result {
@@ -1400,7 +1570,10 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
 
     fn pull_inner(&mut self) -> Result<PullReport, SyncError> {
         let started = Instant::now();
-        let state = self.client.state()?;
+        let state = match self.pull_state_override.clone() {
+            Some(state) => state,
+            None => self.client.state()?,
+        };
         if state.vault_id != self.vault_id {
             return Err(SyncError::RelayWire("state.vault_id 与本地不一致"));
         }
@@ -1438,7 +1611,17 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let Some(cursor) = self.read_cursor()? else {
             return Err(SyncError::Unsupported("缺少 relay 游标，必须先 bootstrap"));
         };
-        let page = self.client.log(Some(&cursor), self.config.page_limit)?;
+        let page = match self.prefetched_page.take() {
+            Some(Ok(page)) => {
+                trace::info("pull", "使用后台预取的下一页");
+                page
+            }
+            Some(Err(error)) => {
+                trace::info("pull", format!("页级预取失败，回退串行：{error}"));
+                self.client.log(Some(&cursor), self.config.page_limit)?
+            }
+            None => self.client.log(Some(&cursor), self.config.page_limit)?,
+        };
         trace::info(
             "pull",
             format!(
@@ -1451,6 +1634,23 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         if page.epoch != state.epoch {
             return Err(SyncError::Paused(PauseReason::EpochMismatch));
         }
+        // 跨对象预取：本页若有多条 ASSET，先把它们并发下载/验签；事件循环消费时
+        // 再取结果。最多 2 个/64MiB，失败回退串行。
+        self.prefetch_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.prefetch_page_assets(&page.events, local.received_seq);
+
+        // 页级预取：当前页满时，后台按 `next_cursor` 拉下一页；处理当前页的事件期间
+        // 网络请求与本地验签/落库重叠。非 HTTP/fake 客户端自动回退串行。
+        let prefetch =
+            if self.prefetch_pages && page.events.len() == self.config.page_limit as usize {
+                crate::prefetch::spawn_page_prefetch(
+                    self.client,
+                    page.next_cursor.clone(),
+                    self.config.page_limit,
+                )
+            } else {
+                None
+            };
         let mut report = PullReport {
             events: page.events.len(),
             pages: 1,
@@ -1559,6 +1759,12 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             }
             Ok(())
         })();
+        // 成功页 join 未消费线程；错误页直接 detach，避免慢资产阻塞错误返回。
+        if consume_result.is_ok() {
+            self.clear_prefetched_assets();
+        } else {
+            self.abandon_prefetched_assets();
+        }
         // 先 flush 已验收行（`stored` 口径仍是"成功验收并 durable"；重放行幂等）。
         if !buffered.is_empty() {
             match store_inbox_verified_batch(self.vault, &buffered) {
@@ -1581,13 +1787,37 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                 }
             }
         }
-        consume_result?;
-        // 只有全部事件验收成功才推进游标（失败已在上面返回）。
-        self.write_cursor(&page.next_cursor)?;
-        report.next_cursor = page.next_cursor.clone();
-        if page.query_head > local.confirmed_highwater.unwrap_or(0) {
-            set_confirmed_highwater(self.vault, page.query_head)?;
+        // 只有全部事件验收成功才推进游标（失败不推进）；**先** durable 提交游标/高水位，
+        // 再 join 预取线程——下一页网络抖动不能拖慢当前页的持久化。
+        let cursor_result = if consume_result.is_ok() {
+            self.write_cursor(&page.next_cursor).and_then(|()| {
+                report.next_cursor = page.next_cursor.clone();
+                if page.query_head > local.confirmed_highwater.unwrap_or(0) {
+                    set_confirmed_highwater(self.vault, page.query_head)?;
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        let prefetched = match prefetch {
+            Some(handle) if consume_result.is_ok() => Some(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(SyncError::Transport("页级预取线程 panic"))),
+            ),
+            Some(handle) => {
+                // 当前页失败：不等待下一页网络请求，直接 detach。
+                drop(handle);
+                None
+            }
+            None => None,
+        };
+        if cursor_result.is_ok() {
+            self.prefetched_page = prefetched;
         }
+        consume_result?;
+        cursor_result?;
         report.elapsed_ms = elapsed_millis(started);
         trace::info(
             "pull",
@@ -2204,7 +2434,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let push = self.push()?;
         // 正文优先：正文 push 之后才上传资产；单资产失败不阻塞后续 pull/integrate。
         let assets = self.upload_pending_assets()?;
-        let pull = self.pull()?;
+        let pull = self.pull_all()?;
         guard()?;
         let integrate = self.integrate(self.config.integrate_limit)?;
         let ack = self.ack()?;
@@ -2328,6 +2558,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             &object_id,
             commit.part_count,
             ObjectType::Update,
+            None,
         )?;
         let mut envelopes = Vec::with_capacity(commit.part_count as usize);
         for (position, bytes) in raw_parts.iter().enumerate() {
@@ -2540,7 +2771,17 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         }
         // 评审 0003 P0-B 残余：HMAC 只能证明本机记录过 relay 的声明；写记录之前必须
         // 真正取回并验证资产。失败直接 `?`，不写记录、不写 inbox、不推游标。
-        let (verified, data) = self.download_verified_asset(&object_id, &commit)?;
+        let (verified, data) = match self.take_prefetched_asset(&object_id) {
+            Some(Ok(value)) => value,
+            Some(Err(error)) => {
+                if !asset_prefetch_retry_serial(&error) {
+                    return Err(error);
+                }
+                trace::info("asset", format!("跨对象预取失败，回退串行：{error}"));
+                self.download_verified_asset(&object_id, &commit)?
+            }
+            None => self.download_verified_asset(&object_id, &commit)?,
+        };
         let asset_bytes = verified.byte_len;
         // 资产字节落本地（内容寻址、幂等）：只有这一步成功，别的设备同步后
         // `asset_bytes` 才真的取得到；记录只表示"本机消费了这条 ASSET"。
@@ -2988,6 +3229,26 @@ mod tests {
         assert!(!vv_includes(&local, &other_peer));
         // 空 required 永远满足
         assert!(vv_includes(&local, &VersionVector::new()));
+    }
+
+    #[test]
+    fn asset_prefetch_falls_back_only_for_transient_errors() {
+        assert!(asset_prefetch_retry_serial(&SyncError::Transport("reset")));
+        assert!(asset_prefetch_retry_serial(&SyncError::TlsHandshake(
+            "alert".to_owned()
+        )));
+        assert!(asset_prefetch_retry_serial(&SyncError::HttpStatus(401)));
+        assert!(asset_prefetch_retry_serial(&SyncError::HttpStatus(403)));
+        assert!(asset_prefetch_retry_serial(&SyncError::RelayApi {
+            code: "UNAUTHORIZED".to_owned(),
+            retryable: false,
+            current_epoch: None,
+            current_control_rev: None,
+            bootstrap_hint: None,
+        }));
+        assert!(!asset_prefetch_retry_serial(&SyncError::Object("digest")));
+        assert!(!asset_prefetch_retry_serial(&SyncError::RelayWire("bad")));
+        assert!(!asset_prefetch_retry_serial(&SyncError::HttpStatus(500)));
     }
 
     #[test]
