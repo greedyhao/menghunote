@@ -1,0 +1,18 @@
+[package]
+name = "menghunote-bases-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# ADR 0027 M2 只读查询层：raw→typed 转换、NoteLookup 实现、上下文装配、
+# rollup、DependencyInvalidator 实现、错误态映射。
+# 硬约束：不含求值语义（求值只在 bases-core），不依赖 UI/gpui。
+# 依赖方向：query → core + storage（storage 不反向依赖 query，不成环，含 dev-dependency）。
+[dependencies]
+menghunote-bases-core = { path = "../bases-core" }
+menghunote-storage = { path = "../storage" }
+thiserror = "2"
+chrono = "0.4"
+
+[dev-dependencies]
+proptest = "1.12"

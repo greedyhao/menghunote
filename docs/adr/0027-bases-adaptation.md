@@ -140,14 +140,27 @@ enum Arg { Eager(Box<Expr>), Thunk(Box<Expr>) }
 2. `filter` / `map` / `reduce` 的参数走 `Arg::Thunk`。`[线上已核实]`
    `list.filter(value: Boolean): list` 明载 `value` / `index` 隐式绑定；求值器提供**作用域环境**，
    thunk 每次在子环境求值，而非先算出值再传入。
-   `[UNVERIFIED]`：`reduce` 的 `acc` 初值/绑定顺序、嵌套 thunk 遮蔽规则、`if()` 是否短路。
+   `reduce` 的 `acc` 绑定、`if()` 短路、嵌套 thunk 遮蔽、**`/` 词法消歧与 `mean()` 采纳**
+   已于 2026-11-23 由用户逐项裁定解冻（见 §3.5 与 §6.2），按裁定语义实现。
 3. 自定义 summary 的 `values` 是**绑定名**，绑定为「结果集中该列全部值组成的 List」；
    `values.filter(...)` / `values.mean()` 走同一套方法链，`filter` 参数仍按元素延迟求值。
 4. 词法：`/` 既作除号又作正则定界符，按**前一个 token 是否处于表达式起始可接受位置**消歧；
-   正则体内部不做表达式解析。
+   正则体内部不做表达式解析。该启发式于 2026-11-23 解冻（§6.2），M2 须以 fuzz/proptest 收敛。
 5. **函数表以应用内探针为准**：`values.mean()` 出现在 syntax 示例，但 Functions 页 List type
-   未列 `mean()`，官方文档自相矛盾。M0 逐条探针（名称 / 参数 / 返回类型 / 边界行为），
-   未核实标 `UNVERIFIED` → 该格错误态，不猜。
+   未列 `mean()`，官方文档自相矛盾。M0 逐条探针（名称 / 参数 / 返回类型 / 边界行为）。
+   该矛盾项于 2026-11-23 由用户裁定「采纳 syntax 示例」解冻（§6.2）。
+
+### 3.5 M2 引擎解冻语义（2026-11-23 用户裁定，见 §6.2）
+
+以下五项原为 `[UNVERIFIED]`，经用户逐项拍板解冻；语义以本表为准，属**本应用定义**，不是官方核实结论：
+
+| 项 | 解冻后语义（本应用定义） | 已知差异 / 边界 |
+|---|---|---|
+| `values.mean()` | 实现 `mean(): number`，取 List 算术平均；非数值元素与空列表由 M2 定义明确错误态 | 官方 Functions 页 List 组无此项，依 syntax 示例采纳；与 Obsidian 可能行为不同 |
+| `reduce` 的 `acc` | 依 Functions 页：`reduce(expression: Any, acc: Any)`，`acc` 为累加器、`value` 当前元素、`index` 索引，初值=第二参数；例 `[1,2,3].reduce(acc + value, 0) → 6` | 空列表行为、非数值累加未载，按本应用错误态处理 |
+| `if()` 短路 | **惰性求值**：只求值选中分支，未选分支不求值 | 官方未载，属本应用选择 |
+| `/` 词法消歧 | 按 §3.4-4 启发式：前一个 token 处于表达式起始可接受位置 → 正则，否则除号 | M2 须 fuzz/proptest 收敛 |
+| 嵌套 thunk 遮蔽 | **内层遮蔽外层**（词法作用域惯例）：子环境同名绑定覆盖外层 | 官方未载，属本应用选择 |
 
 ### 3.5 filters
 
@@ -288,8 +301,10 @@ postfix 链 + thunk 在动工前对齐真实规范，避免 M0 探针即返工�
 2. **`file.basename` 未在官方 File properties 表列出**（该表为 `backlinks / ctime / embeds / ext /
    file / folder / links / mtime / name / path / properties / size / tags`）。
    把它与 `file.properties` / `file.file` 并列为官方属性属实误 → `[UNVERIFIED]`，M0 应用内探针。
+   **2026-11-23 M2 解冻批次不含此项**，`file.basename` 仍保持 FROZEN 错误态（见 §6.2）。
 
-另确认：`values.mean().round(3)` 在 syntax 示例、Functions 页 List type 无 `mean()`（文档自相矛盾）；
+另确认：`values.mean().round(3)` 在 syntax 示例、Functions 页 List type 无 `mean()`（文档自相矛盾，
+2026-11-23 由用户裁定采纳示例解冻，见 §3.5 / §6.2）；
 `types.json` 官方 help 未载路径、社区实测确认为 `{"types":{"pages":"number",...}}` 全库映射
 （按 Text 存的数字不能在 Base 里求和/平均）—— 风险成立，路径待核。
 **参考链接修正**：Formulas 的真实地址是 `https://obsidian.md/help/formulas`（草案写成
@@ -336,6 +351,23 @@ U-02 / U-05 冻结项不受影响，仍按 §5.3 与 `spec/SPEC_LOCK.md` §6 保
 
 `types.json`（§6-10）按本文默认 v1 不读取、列已知差异；kanban 渲染（§6-7）、
 配置只读 UX（§6-8）、并存宽严（§6-9）留待各自阶段前拍板，不在本次裁定内。
+
+### 6.2 UNVERIFIED 解冻裁定（2026-11-23 07:58，M2 动工前）
+
+用户以产品负责人身份逐项裁定以下五项**解冻**，覆盖 00:16「矛盾即冻结」裁定中涉及这五项的部分；
+**U-02 `file.basename` 不在本次解冻清单，仍保持 FROZEN**（§5.2）。本裁定属规范取舍，语义按 §3.5 执行，
+已同步 `spec/SPEC_LOCK.md` §6 冻结表状态、§2.1/§2.6 签字行与探针证据索引。
+
+| 项 | 解冻依据（用户裁定） | 落库语义（§3.5） |
+|---|---|---|
+| U-01 `values.mean()` | 采纳 syntax 页示例，尽管 Functions 页 List 组无此项 | `mean(): number`，算术平均；空/非数值错误态 |
+| U-05 `reduce` acc | Functions 页有完整签名与可跑示例 | 依官方签名，acc 累加器/value 当前元素/初值第二参数 |
+| U-06 `if()` 短路 | 用户拍板惰性 | 只求值选中分支 |
+| U-09 `/` 词法消歧 | 解冻 ADR §3.4 已有启发式 | 按前 token 位置消歧 + fuzz 收敛 |
+| U-11 嵌套 thunk 遮蔽 | 用户拍板内层遮蔽 | 词法作用域惯例 |
+
+**仍冻结**：U-02（file.basename）、U-03（渲染值比较）、U-04（对象字面量）、U-07/08（filters 形态/并存）、
+U-10（types.json）、U-12（About 页）。U-05 解冻不等于 U-11 之外其它边界自动解冻。
 
 ## 7. 验收门与测试轨道
 

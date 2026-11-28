@@ -60,7 +60,7 @@
 | Global | `duration()` | `duration(value: string)` | duration | 标量运算时 duration 必须在左：`duration('5h') * 2` | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | Global | `file()` | `file(path: string \| file \| url)` | file | 按路径/文件/URL 返回文件对象 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | Global | `html()` | `html(html: string)` | html | 返回渲染 HTML 的值；相等/比较/排序语义 U-03 错误态 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
-| Global | `if()` | `if(condition: any, trueResult: any, falseResult?: any)` | any | 省略 falseResult 默认 `null`；**是否短路 U-06 冻结** | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
+| Global | `if()` | `if(condition: any, trueResult: any, falseResult?: any)` | any | 省略 falseResult 默认 `null`；**惰性求值**（2026-11-23 U-06 解冻） | F | — | P0_SIGNED | 寇豆码 / 2026-11-23 |
 | Global | `image()` | `image(path: string \| file \| url)` | image | 返回渲染图片的值；相等/比较/排序语义 U-03 错误态 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | Global | `icon()` | `icon(name: string)` | icon | 名称须为受支持 Lucide 图标；相等/比较/排序语义 U-03 错误态 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | Global | `link()` | `link(path: string \| file, display?: value)` | Link \| URL | URL 路径返回 URL 对象，否则 Link | F / S | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
@@ -135,12 +135,12 @@
 | List | `isEmpty()` | `list.isEmpty()` | boolean | 无元素 → true | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | List | `join()` | `list.join(separator: string)` | string | 以分隔符连接 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | List | `map()` | `list.map(value: Any)` | list | **明载 `value` / `index` 隐式绑定，参数走 Thunk**；例 `[1,2,3,4].map(value + 1)` → `[2,3,4,5]` | F / X | case-04 | P0_SIGNED | 寇豆码 / 2026-11-22 |
-| List | `reduce()` | `list.reduce(expression: Any, acc: Any)` | Any | `value`/`index`/`acc` 绑定；例 `[1,2,3].reduce(acc + value, 0)` → `6`；**acc 初值/绑定顺序 U-05 冻结** | F / X | case-04（U-05 错误态） | P0_SIGNED | 寇豆码 / 2026-11-22 |
+| List | `reduce()` | `list.reduce(expression: Any, acc: Any)` | Any | `value`/`index`/`acc` 绑定；例 `[1,2,3].reduce(acc + value, 0)` → `6`；**acc 累加器/value 元素/初值第二参数**（2026-11-23 U-05 解冻） | F / X | case-04（旧错误态证据） | P0_SIGNED | 寇豆码 / 2026-11-23 |
 | List | `reverse()` | `list.reverse()` | list | 原文：in place | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | List | `slice()` | `list.slice(start: number, end?: number)` | list | 浅拷贝片段，start 含 end 不含 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | List | `sort()` | `list.sort()` | list | 小→大 | F | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | List | `unique()` | `list.unique()` | list | 去重 | F / X | — | P0_SIGNED | 寇豆码 / 2026-11-22 |
-| List | `mean()` | **官方 Functions 页未列**（仅 syntax 示例 `values.mean().round(3)`） | — | 官方文档自相矛盾，无签名 → 按 Unknown 错误态，**不得作为实现依据** | S（示例）/ F（缺失） | case-05 `EVAL_UNVERIFIED` | **UNVERIFIED** | 寇豆码 / 2026-11-22 |
+| List | `mean()` | `list.mean()`（2026-11-23 用户裁定采纳 syntax 示例） | number | 算术平均；空列表/非数值元素错误态（本应用定义） | S（示例）/ F（缺失） | case-05（旧 UNVERIFIED 证据） | **SIGNED 2026-11-23**（ADR §6.2） | 寇豆码 / 2026-11-23 |
 
 ### 2.7 Link（Link type）
 
@@ -256,17 +256,17 @@
 
 | 编号 | 项 | 矛盾/未载明点 | 冻结方式 | 责任人 | 解冻条件 | 状态 |
 |---|---|---|---|---|---|---|
-| U-01 | `values.mean()` | syntax 页示例有 `values.mean().round(3)`，Functions 页 List 分组无 `mean()`，官方文档自相矛盾 | 无签名 → 按 Unknown 错误态；探针 case-05 强制 `EVAL_UNVERIFIED`；**禁止写成签字结论** | 寇豆码 | 官方 Functions 页补列 `mean()` 签名与边界，或应用内探针确认 | FROZEN |
+| U-01 | `values.mean()` | syntax 页示例有 `values.mean().round(3)`，Functions 页 List 分组无 `mean()`，官方文档自相矛盾 | 2026-11-23 用户裁定采纳示例 → `mean(): number` 算术平均；空/非数值错误态 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-02 | `file.basename` | Functions 页 File Fields 表列 `file.basename: string`；syntax 页 File properties 表**无此项**（ADR §5.2 依 syntax 页标 UNVERIFIED） | 两页矛盾 → 按 Unknown 错误态，不签字转正；已知差异留痕 | 寇豆码 | 两页统一，或 team-lead 批准采纳 Functions 页并同步 ADR §3.3/§5.2 | FROZEN |
 | U-03 | Html / Image / Icon 相等·比较·排序语义 | 三渲染值仅载构造函数 `html()/image()/icon()`，未载 `==` / 比较 / 排序规则 | 三变体按 Unknown 错误态参与比较/排序；构造与渲染本身可签字 | 寇豆码 | 官方补载比较规则，或应用内探针确认（需 team-lead 批准） | FROZEN |
 | U-04 | 对象字面量形态 | Formulas 页给 `{"name": "value"}` 示例，ADR §3.4 标 `[UNVERIFIED]`；未载键引号/尾逗号/嵌套/重复键规则 | 探针不按对象字面量求值出结论；`Object(Vec<(String, Expr)>)` 仅保留 AST 形状 | 寇豆码 | ADR §3.4 解冻或 team-lead 批准依官方文档签字 | FROZEN |
-| U-05 | `reduce` 的 `acc` 规则 | Functions 页现有签名 `reduce(expression: Any, acc: Any)` 且明载 `value/index/acc` 绑定与示例；但 ADR §3.4 仍标 acc 初值/绑定顺序 UNVERIFIED，未载空列表行为与嵌套遮蔽 | 按 ADR 保持冻结，探针 case-04 仅 `EVAL_MOCK` 并标注 U-05 错误态；**不把 mock 当结论** | 寇豆码 | team-lead 批准依 Functions 页细节解冻并同步 ADR §3.4 | FROZEN |
-| U-06 | `if()` 短路 | `if(condition, trueResult, falseResult?)` 明载返回值，未载是否惰性求值分支 | 签名签字；短路行为不签字，按 Unknown 错误态处理依赖短路的表达式 | 寇豆码 | 应用内探针或官方补载 | FROZEN |
+| U-05 | `reduce` 的 `acc` 规则 | Functions 页现有签名 `reduce(expression: Any, acc: Any)` 且明载 `value/index/acc` 绑定与示例；未载空列表行为 | 2026-11-23 用户裁定依 Functions 页解冻：acc 累加器/value 元素/初值第二参数；空列表错误态 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
+| U-06 | `if()` 短路 | `if(condition, trueResult, falseResult?)` 明载返回值，未载是否惰性求值分支 | 2026-11-23 用户裁定惰性：只求值选中分支 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-07 | 顶层裸列表 filters | 官方只载「单 string」与「递归 object」两形态 | `sign: UNVERIFIED`；错误态或明确警告，不静默按 and | 寇豆码 | 官方补载或 team-lead 拍板 | FROZEN |
 | U-08 | `and`/`or`/`not` 并存 + `not` 非常规形态 | 官方 "may contain one of" 未载三者并存容忍度；`not` 仅给常规列表形态 | 并存按 ADR §3.5 宽松默认（取其一 + 警告 + 源码位置提示），标 `PENDING_§6-9`；`not` 非常规形态错误态 | 寇豆码 | ADR §6-9 由 team-lead 拍板宽松/严格后更新 | FROZEN（并存项 PENDING_§6-9） |
-| U-09 | `/` 词法消歧与正则体边界 | `/` 既作除号又作正则定界符，官方未载完整消歧规则 | 探针 case-08 仅证明「可解析 + `/g` 形态」，不签字消歧细节；按 ADR §3.4 规则实现待 M2 | 寇豆码 | M2 lexer 实现后以 fuzz/proptest 收敛 | FROZEN |
+| U-09 | `/` 词法消歧与正则体边界 | `/` 既作除号又作正则定界符，官方未载完整消歧规则 | 2026-11-23 用户裁定解冻 ADR §3.4 启发式（前 token 位置）；M2 须 fuzz/proptest 收敛 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-10 | `types.json` 官方路径 | `/help/properties` 与 `/help/plugins/properties` 均未载明文件路径 | 已知差异（ADR §3.10 属性类型注册表差异）；路径保持 UNVERIFIED，不阻塞 | 寇豆码 | 官方补载路径或 team-lead 决定随导入读取 | FROZEN |
-| U-11 | 嵌套 thunk 遮蔽（`value`/`index`/`acc`/`values`） | 官方载各绑定名，未载嵌套时的遮蔽/作用域优先级 | 探针 case-04 仅 AST_OK + EVAL_MOCK，标注遮蔽规则不签字 | 寇豆码 | M2 作用域环境设计并测例确认 | FROZEN |
+| U-11 | 嵌套 thunk 遮蔽（`value`/`index`/`acc`/`values`） | 官方载各绑定名，未载嵌套时的遮蔽/作用域优先级 | 2026-11-23 用户裁定内层遮蔽外层（词法作用域惯例） | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-12 | 应用内 About 页版本号 | 本环境无法运行 Obsidian 应用 | 由官方 changelog 锁定版本，About 页路径留 UNVERIFIED 事实 | 寇豆码 | 可在应用内核实或 team-lead 接受官方 changelog 替代 | FROZEN |
 
 ## 7. 已知差异引用（指针，不复制）
@@ -306,6 +306,11 @@
 
 **硬门禁**：case-01..05 的 AST 必须全部 `AST_OK`；case-05 必须 `EVAL_UNVERIFIED`。
 任一不满足 → M0 失败，回炉重做，不得进 M2。
+
+> **历史留证说明（2026-11-23）**：上表 EVAL verdict 与 `OUTPUT.txt` 是 **M0 冻结期**证据，
+> 证明「UNVERIFIED 项确实走错误态」。U-01/U-05/U-06/U-09/U-11 已于 2026-11-23 由用户裁定解冻
+> （ADR §6.2），现行语义以 ADR §3.5 与 §6 冻结表的新状态为准；**不要把旧 verdict 当成现行引擎语义**。
+> 解冻后的可执行证据由 M2 引擎测试提供。
 
 ## 9. 签字记录
 

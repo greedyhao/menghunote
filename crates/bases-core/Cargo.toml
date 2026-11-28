@@ -1,0 +1,23 @@
+[package]
+name = "menghunote-bases-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# ADR 0027 M2 表达式引擎的纯语义层：词法 / AST / parser / Value / 类型规则 /
+# 求值 / 函数表 / 作用域 / 上下文类型 / 纯图算法 / 资源上限。
+# 硬约束：零 IO、零 UI、零 storage、零 gpui；不碰文件系统 / SQL / 系统时间 / 系统随机源。
+[dependencies]
+thiserror = "2"
+chrono = "0.4"
+# regex 1.13（已在 Cargo.lock，纯 Rust / RE2 线性时间，无 C 源、无灾难性回溯）。
+# 选它而非自写正则子集：自写子集与 JS 正则语义偏差大，会把 U-09 消歧与
+# replace/split 的捕获组行为变成猜；fancy-regex 需要回溯预算且依赖方向更重。
+# 代价：不支持 backref / lookaround —— 编译失败即错误态，列已知差异。
+regex = "1.13"
+
+[dev-dependencies]
+# proptest 1.12（已在 Cargo.lock），仅测试用，不进产品构建；
+# 用于 U-09 `/` 词法消歧与 lexer/parser 不崩溃的 fuzz 收敛。
+# 选它而非 cargo-fuzz：后者需 nightly + C 工具链，本机构建环境不满足。
+proptest = "1.12"
