@@ -52,6 +52,15 @@ use std::fmt;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+/// ADR 0027 §3.2：文档类型契约的唯一判定入口（纯函数，零 IO）。
+pub mod doc_kind;
+
+/// ADR 0027 M1：YAML frontmatter 原文 + UTF-8 字节 span 的纯解析器。
+///
+/// 从 `menghunote-editor` 下沉到这里，让 storage 与 editor 共用同一份 span 口径；
+/// editor 侧通过 `pub use` 兼容导出，既有调用点零修改。
+pub mod frontmatter;
+
 /// ADR 0019 S3b7：GFM 表格**单元格行内 Markdown**（纯解析；display 文本 + 样式段 +
 /// 链接可见区间）。
 ///
@@ -59,6 +68,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 /// （标记隐藏后与源码不再线性对应），与整篇的 [`ParsedMarkdown`] 是两套不同的坐标。
 pub mod table_inline;
 
+pub use doc_kind::{doc_kind, DocKind};
 pub use table_inline::{
     parse_table_cell_inline, TableCellInline, TableCellLink, TableCellSpan, TableCellStyle,
 };

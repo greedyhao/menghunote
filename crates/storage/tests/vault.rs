@@ -8,10 +8,11 @@ use std::time::Duration;
 use menghunote_storage::{StorageError, Value, Vault, SCHEMA_VERSION};
 use tempfile::TempDir;
 
-/// ADR 0001 §7 附录 DDL 以及 v2 同步桥、v3 基线 journal 里应当出现的全部表。
-const CORE_TABLES: [&str; 21] = [
+/// ADR 0001 §7 附录 DDL 以及 v2 同步桥、v3 基线 journal、v5 Bases M1 物化里应当出现的全部表。
+const CORE_TABLES: [&str; 25] = [
     "asset_refs",
     "assets",
+    "bases_dependency_edge",
     "baseline_apply",
     "baseline_apply_assets",
     "baseline_apply_docs",
@@ -22,7 +23,10 @@ const CORE_TABLES: [&str; 21] = [
     "loro_docs",
     "loro_updates",
     "meta",
+    "note_frontmatter",
+    "note_frontmatter_prop",
     "note_tags",
+    "note_tags_derived",
     "notes",
     "projection_outbox",
     "sync_inbox",

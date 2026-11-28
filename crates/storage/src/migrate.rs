@@ -13,7 +13,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::StorageError;
 
 /// 本程序支持的最高 schema 版本。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// 单步迁移：把库从 `version - 1` 升到 `version`。
 struct Migration {
@@ -46,6 +46,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "笔记本机编辑历史",
         run: migrate_v4,
+    },
+    Migration {
+        version: 5,
+        name: "Bases M1 数据层物化",
+        run: migrate_v5,
     },
 ];
 
@@ -114,4 +119,12 @@ fn migrate_v3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// migration v4：versions 表补来源/设备/正文哈希列（ADR 0024 本机历史）。
 fn migrate_v4(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(include_str!("schema/v4.sql"))
+}
+
+/// migration v5：Bases M1 数据层物化（ADR 0027 §6.1 用户裁定）。
+///
+/// 只建表/列/索引/触发器，不回填任何数据：旧库的 `notes.bases_seq = 0`
+/// 本身就是"需要重建派生表"的信号，由启动扫描统一处理，避免迁移脚本里做重活。
+fn migrate_v5(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(include_str!("schema/v5.sql"))
 }

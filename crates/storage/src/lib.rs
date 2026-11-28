@@ -28,7 +28,7 @@
 //! let doc = BodyDoc::create("body-1", 1)?;
 //! doc.insert_scalars(0, "A中😀e\u{301}")?;
 //! assert_eq!(doc.scalar_len(), 5);
-//! assert_eq!(vault.user_version()?, 4);
+//! assert_eq!(vault.user_version()?, 5);
 //! # Ok(())
 //! # }
 //! ```
@@ -37,6 +37,9 @@ mod actor;
 pub mod asset_gc;
 mod asset_store;
 mod baseline_apply;
+mod bases_dependency_edge;
+mod bases_read;
+pub mod bases_value;
 mod body_doc;
 mod connection;
 mod error;
@@ -58,6 +61,7 @@ mod structure;
 mod structure_store;
 mod sync_bridge;
 mod sync_meta;
+mod tags;
 mod tree_view;
 
 pub use actor::{AffectedGuard, Row, Statement, Vault};
@@ -75,6 +79,17 @@ pub use baseline_apply::{
     BaselineApplyDebugCounters, BaselineApplyDebugTimings, BaselineApplyFinish, BaselineApplyState,
     BaselineApplyStatus, BaselineAsset, BaselineExpectation, BASELINE_MERGE_BATCH,
     META_BASELINE_EXPECTED, META_BASELINE_VERIFY_FAILED, META_SYNC_RELAY_CURSOR,
+};
+pub use bases_dependency_edge::{DependencyInvalidator, InvalidatedRow};
+pub use bases_read::{
+    edges_from, edges_to, file_backlinks, file_embeds, file_has_tag, file_links, file_properties,
+    file_tags, note_by_id, note_by_path, resolve_link_target, BacklinksBudget,
+    BACKLINKS_BUDGET_PENDING,
+};
+pub use bases_value::{
+    ByteRange, DependencyEdgeView, FileRefView, LinkKindView, LinkRefView, NoteRecordRaw,
+    RawProperty, TagRef, TagSourceView, UnverifiedTag, UNVERIFIED_U02_FILE_BASENAME,
+    UNVERIFIED_U03_RENDER_COMPARISON,
 };
 pub use body_doc::{
     BodyDoc, PendingUpdate, APP_DOC_SCHEMA, BODY_CONTAINER, CODEC_VERSION, MIN_READER,

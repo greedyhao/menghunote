@@ -44,7 +44,7 @@
 //! "header ↔ 解封出的 identity"层面校验一致性；把整个 `dev-identity.bin` 从另一个库
 //! 目录复制过来**无法**自动识别（ADR 0009 明确要求两个实例各自独立、不得复制身份）。
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -501,6 +501,9 @@ fn publish_replace(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
 /// fsync 父目录，使新发布的目录项持久化。
 #[cfg(unix)]
 fn fsync_dir(dir: &Path) -> Result<()> {
+    // `File` 只在本函数（unix 分支）用到，放在顶层会在 Windows 触发 unused import。
+    use std::fs::File;
+
     let handle =
         File::open(dir).with_context(|| format!("打开目录失败（fsync 用）：{}", dir.display()))?;
     handle

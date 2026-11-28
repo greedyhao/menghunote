@@ -5,21 +5,44 @@
 
 use std::collections::HashMap;
 
+use menghunote_markdown::{parse as parse_markdown, ConstructKind, ParsedMarkdown, Span, WikiLink};
+
 use crate::error::StorageError;
 use crate::Vault;
 use rusqlite::types::Value;
 
-/// 一条已解析（或未解析）的 wiki 链接。
+/// links 表里的两种 kind（v5 触发器只允许这两个值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LinkKind {
+    /// `[[目标]]`  wiki 链接。
+    Wiki,
+    /// `![[目标]]` 嵌入。
+    Embed,
+}
+
+impl LinkKind {
+    /// 写库用的稳定字符串。
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wiki => "wiki",
+            Self::Embed => "embed",
+        }
+    }
+}
+
+/// 一条已解析的链接或嵌入（wiki 与 embed 共用 links 表，靠 kind 区分）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedWikiLink {
-    /// 完整源码区间。
+pub(crate) struct ResolvedLink {
+    /// 完整源码区间起点（含 `[[` / `![[`）。
     pub span_start: u64,
-    /// 完整源码区间终点。
+    /// 完整源码区间终点（不含）。
     pub span_end: u64,
-    /// 目标原文（方括号内、`#heading` 之前；可能为空）。
+    /// 目标原文（`#heading` / `|alias` 之前）。
     pub target: String,
     /// 解析到的笔记（未解析 = None）。
     pub to_note_id: Option<String>,
+    /// 链接种类。
+    pub kind: LinkKind,
 }
 
 /// 反向链接查询结果（展示用公开投影）。
@@ -42,39 +65,173 @@ struct Node {
     title: String,
 }
 
-/// 解析正文里的全部 wiki 链接（按 source 顺序；空 target 指向当前笔记）。
-pub(crate) fn resolve_wiki_links(
+/// 解析正文里的 wiki 链接 **和** embed（`![[目标]]`），按源码顺序返回。
+///
+/// markdown crate 明确不支持 `![[...]]`（当普通文本，只有整行 `.excalidraw` 例外），
+/// 因此这里在 `ParsedMarkdown` 的原子块信息之上做一次保守的 embed 扫描；
+/// 两者共用同一套路径解析，保证 wiki/embed 的目标解析口径一致。
+pub(crate) fn resolve_links(
     vault: &Vault,
     current_note_id: &str,
     source: &str,
-) -> Result<Vec<ResolvedWikiLink>, StorageError> {
-    let parsed = menghunote_markdown::parse(source);
-    if parsed.wiki_links.is_empty() {
+) -> Result<Vec<ResolvedLink>, StorageError> {
+    let parsed = parse_markdown(source);
+    let embeds = scan_embeds(source, &parsed);
+    if parsed.wiki_links.is_empty() && embeds.is_empty() {
         return Ok(Vec::new());
     }
+
     let tree = load_tree(vault)?;
     let notes = note_paths(&tree);
-    let mut out = Vec::with_capacity(parsed.wiki_links.len());
+    let mut out = Vec::with_capacity(parsed.wiki_links.len() + embeds.len());
     for link in &parsed.wiki_links {
-        let target = source
-            .get(link.target.start..link.target.end)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let normalized = normalize_target(&target);
-        let to_note_id = if normalized.is_empty() {
-            Some(current_note_id.to_owned())
-        } else {
-            resolve_target(&notes, &normalized)
-        };
-        out.push(ResolvedWikiLink {
-            span_start: link.span.start as u64,
-            span_end: link.span.end as u64,
-            target,
-            to_note_id,
-        });
+        out.push(resolve_one(
+            source,
+            link,
+            LinkKind::Wiki,
+            current_note_id,
+            &notes,
+        ));
     }
+    for embed in &embeds {
+        out.push(resolve_one(
+            source,
+            embed,
+            LinkKind::Embed,
+            current_note_id,
+            &notes,
+        ));
+    }
+    out.sort_by_key(|link| (link.span_start, link.span_end, link.kind.as_str()));
     Ok(out)
+}
+
+/// 把一条 WikiLink 元数据（wiki 或 embed 共用）解析成写库记录。
+fn resolve_one(
+    source: &str,
+    link: &WikiLink,
+    kind: LinkKind,
+    current_note_id: &str,
+    notes: &[(String, String, String)],
+) -> ResolvedLink {
+    let target = source
+        .get(link.target.start..link.target.end)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let normalized = normalize_target(&target);
+    let to_note_id = if normalized.is_empty() {
+        Some(current_note_id.to_owned())
+    } else {
+        resolve_target(notes, &normalized)
+    };
+    ResolvedLink {
+        span_start: link.span.start as u64,
+        span_end: link.span.end as u64,
+        target,
+        to_note_id,
+        kind,
+    }
+}
+
+/// 保守扫描 `![[目标#标题|别名]]`；span 含前导 `!`。
+///
+/// 排除规则与 markdown 的 wiki 扫描一致：单行、非代码块/表格/HTML、非行内代码、
+/// 非转义、不嵌套。这里返回 [`WikiLink`] 只是复用其「target/heading/alias span」
+/// 形状，不代表 markdown crate 认它是 wiki 链接。
+fn scan_embeds(source: &str, parsed: &ParsedMarkdown) -> Vec<WikiLink> {
+    let bytes = source.as_bytes();
+    let mut excluded: Vec<Span> = parsed.opaque_spans().collect();
+    excluded.extend(
+        parsed
+            .constructs
+            .iter()
+            .filter(|construct| construct.kind == ConstructKind::InlineCode)
+            .map(|construct| construct.span),
+    );
+
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index + 3 <= bytes.len() {
+        if &bytes[index..index + 3] != b"![[" {
+            index += 1;
+            continue;
+        }
+        let mut slashes = 0usize;
+        let mut cursor = index;
+        while cursor > 0 && bytes[cursor - 1] == b'\\' {
+            slashes += 1;
+            cursor -= 1;
+        }
+        if slashes % 2 == 1 {
+            index += 1;
+            continue;
+        }
+
+        let mut close = None;
+        let mut inner = index + 3;
+        while inner + 1 < bytes.len() {
+            if bytes[inner] == b']' && bytes[inner + 1] == b']' {
+                close = Some(inner);
+                break;
+            }
+            if bytes[inner] == b'\n'
+                || (bytes[inner] == b'[' && bytes.get(inner + 1) == Some(&b'['))
+            {
+                break;
+            }
+            inner += 1;
+        }
+        let Some(close) = close else {
+            index += 1;
+            continue;
+        };
+        let span = Span::new(index, close + 2);
+        if excluded
+            .iter()
+            .any(|atomic| atomic.start <= span.start && span.end <= atomic.end)
+            || !source.is_char_boundary(index)
+            || !source.is_char_boundary(span.end)
+        {
+            index = close + 2;
+            continue;
+        }
+
+        let inner_end = close;
+        let alias_at = (index + 3..inner_end).find(|&at| bytes[at] == b'|');
+        let target_end = alias_at.unwrap_or(inner_end);
+        let heading_at = (index + 3..target_end).find(|&at| bytes[at] == b'#');
+        let target_raw_end = heading_at.unwrap_or(target_end);
+        let target = trim_source_span(source, Span::new(index + 3, target_raw_end));
+        if target.is_empty() {
+            index = close + 2;
+            continue;
+        }
+
+        out.push(WikiLink {
+            span,
+            target,
+            heading: heading_at.map(|at| trim_source_span(source, Span::new(at + 1, target_end))),
+            alias: alias_at.map(|at| trim_source_span(source, Span::new(at + 1, inner_end))),
+            display: target,
+        });
+        index = close + 2;
+    }
+    out
+}
+
+/// 去掉源码区间两端的 ASCII 空白（只动字节，不产生新文本）。
+fn trim_source_span(source: &str, span: Span) -> Span {
+    let bytes = source.as_bytes();
+    let mut start = span.start.min(bytes.len());
+    let mut end = span.end.min(bytes.len()).max(start);
+    while start < end && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    Span::new(start, end)
 }
 
 /// 查某篇笔记的反向链接（来源标题取结构树当前值）。
