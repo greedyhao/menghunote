@@ -27,8 +27,8 @@
 //!
 //! 本视图**只发事件、不写库**：表头排序 / 排序面板 / 筛选增删 / 列顺序 / 视图切换 /
 //! 打开笔记 / 模式切换 / 新建笔记全部通过 [`BaseEvent`] 交给宿主（`AppShell`）。
-//! 写回的 `body_seq` 乐观校验、最小文本区间替换（`writeback::plan_view_change`）与一次
-//! 撤销组都在宿主完成；视图只提供 `expected_body_seq` 与目标变更，**不自己拼 YAML、
+//! 写回的正文快照校验、最小文本区间替换（`writeback::plan_view_change`）与一次
+//! 撤销组都在宿主完成；视图只提供目标变更，**不自己拼 YAML、
 //! 不直接改正文**。
 //!
 //! 搜索是**客户端临时过滤**（`set_search` 只改视图状态，不发写回事件）；分组（`groupBy`）
@@ -114,8 +114,6 @@ pub enum BaseEvent {
     WriteBack {
         /// 目标字段变更。
         change: ViewChange,
-        /// 发起写回时的正文版本号（宿主做乐观校验；漂移则重载而不是覆盖）。
-        expected_body_seq: u64,
     },
     /// 「＋ 新建」：走宿主的笔记创建路径（视图不建库）。
     NewNote,
@@ -1053,20 +1051,18 @@ impl BaseView {
         self.emit_order(order, cx);
     }
 
-    /// 发 `WriteBack(Sort)`（带当前 `body_seq`）。
+    /// 发 `WriteBack(Sort)`。
     fn emit_sort(&mut self, sort: Vec<SortSpec>, cx: &mut Context<Self>) {
         cx.emit(BaseEvent::WriteBack {
             change: ViewChange::Sort(sort),
-            expected_body_seq: self.document.body_seq(),
         });
         cx.notify();
     }
 
-    /// 发 `WriteBack(Order)`（带当前 `body_seq`）。
+    /// 发 `WriteBack(Order)`。
     fn emit_order(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
         cx.emit(BaseEvent::WriteBack {
             change: ViewChange::Order(order),
-            expected_body_seq: self.document.body_seq(),
         });
         cx.notify();
     }
@@ -1130,7 +1126,6 @@ impl BaseView {
         let node = self.document.filter_node_from_statements(statements);
         cx.emit(BaseEvent::WriteBack {
             change: ViewChange::Filters(node),
-            expected_body_seq: self.document.body_seq(),
         });
         cx.notify();
     }
@@ -1149,7 +1144,6 @@ impl BaseView {
         let node = self.document.filter_node_from_statements(statements);
         cx.emit(BaseEvent::WriteBack {
             change: ViewChange::Filters(node),
-            expected_body_seq: self.document.body_seq(),
         });
         cx.notify();
     }
@@ -1441,12 +1435,11 @@ impl BaseView {
         })
     }
 
-    /// 发 `WriteBack(Filters)`（带当前 `body_seq`；空列表 = `Filters(None)`）。
+    /// 发 `WriteBack(Filters)`（空列表 = `Filters(None)`）。
     fn emit_filters(&mut self, cx: &mut Context<Self>) {
         let node = self.filter_node();
         cx.emit(BaseEvent::WriteBack {
             change: ViewChange::Filters(node),
-            expected_body_seq: self.document.body_seq(),
         });
         cx.notify();
     }
@@ -3572,9 +3565,7 @@ views:
         match &events.borrow()[0] {
             BaseEvent::WriteBack {
                 change: ViewChange::Sort(sort),
-                expected_body_seq,
             } => {
-                assert_eq!(*expected_body_seq, 7, "写回带当前 body_seq");
                 assert_eq!(
                     sort,
                     &vec![SortSpec {
@@ -3727,9 +3718,7 @@ views:
         match &events.borrow()[0] {
             BaseEvent::WriteBack {
                 change: ViewChange::Sort(sort),
-                expected_body_seq,
             } => {
-                assert_eq!(*expected_body_seq, 7);
                 assert_eq!(
                     sort,
                     &vec![SortSpec {
@@ -3808,7 +3797,6 @@ views:
             events.borrow()[1],
             BaseEvent::WriteBack {
                 change: ViewChange::Sort(Vec::new()),
-                expected_body_seq: 7,
             }
         );
 
@@ -3876,9 +3864,7 @@ views:
         match &events.borrow()[0] {
             BaseEvent::WriteBack {
                 change: ViewChange::Order(order),
-                expected_body_seq,
             } => {
-                assert_eq!(*expected_body_seq, 7);
                 assert_eq!(
                     order,
                     &vec![
@@ -4109,9 +4095,7 @@ views:
         match &events.borrow()[0] {
             BaseEvent::WriteBack {
                 change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
-                expected_body_seq,
             } => {
-                assert_eq!(*expected_body_seq, 7);
                 assert_eq!(items.len(), 1);
                 match &items[0] {
                     FilterNode::Stmt { source, .. } => {
@@ -4178,7 +4162,6 @@ views:
             events.borrow()[3],
             BaseEvent::WriteBack {
                 change: ViewChange::Filters(None),
-                expected_body_seq: 7,
             }
         );
         // 越界 / 空语句不发事件。
@@ -4740,9 +4723,7 @@ views:
         match &events.borrow()[0] {
             BaseEvent::WriteBack {
                 change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
-                expected_body_seq,
             } => {
-                assert_eq!(*expected_body_seq, 7);
                 assert_eq!(items.len(), 1);
                 match &items[0] {
                     FilterNode::Stmt { source, .. } => assert_eq!(source, "file.name == \"\""),
@@ -4897,7 +4878,6 @@ views:
             events.borrow()[1],
             BaseEvent::WriteBack {
                 change: ViewChange::Filters(None),
-                expected_body_seq: 7,
             }
         );
         // 越界不发事件。

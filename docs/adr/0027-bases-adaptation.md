@@ -1,9 +1,10 @@
 # ADR 0027 — Bases 适配：数据真源与表达式引擎（v1 基线）
 
 - 状态：**已决**；**M0 / M1 / M2 已实现**，**M3 引擎层（M3a–M3d）已完成**（2026-11-23），
-  M3e（app table 渲染）已完成（headless，真机待验）/ M3f（kanban 呈现）与 M4–M6 待实现
-  （实施记录见 §10）；
-  M3 动工前三项裁定见 §6.3（kanban 等价渲染 / 视图调整写回 / filters 并存宽松）
+  M3e（app table 渲染 + 筛选器）已完成并真机确认（2026-11-24）/ M3f（kanban 呈现）与
+  M4–M6 待实现（实施记录见 §10）；
+  M3 动工前三项裁定见 §6.3（kanban 等价渲染 / 视图调整写回 / filters 并存宽松）；
+  **只读呈现边界见 §6.3-E（2026-11-24 用户裁定）**
 - 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
 - 关联：[ADR 0001](0001-storage-format.md)（SQLite 单库真源 / Markdown 单向导出）、
   [ADR 0002](0002-editor-core.md)（正文与会话）、[ADR 0005](0005-search-index.md)（全文索引）、
@@ -49,7 +50,8 @@
     表头排序（`sort`）与筛选增删（`filters`）跟 Obsidian 体验一致；完整配置可视化编辑
     （`formulas` / `properties` / `views` 结构等）仍不做，长尾继续源码模式手改。
     写回采用**目标字段最小文本区间替换**（只改 `views[i].sort` / `views[i].filters` 对应区间，
-    其余字节逐字节保留），并发与 round-trip 复用 §3.7 目标 2 的 `body_seq` 乐观校验。
+    其余字节逐字节保留），并发与 round-trip 复用 §3.7 目标 2 的乐观校验；M3 实现取
+    「当前正文与写回计划快照逐字节相同」，**不用**异步 durable 水位（见 §6.3-B 边界 3）。
     → **选 C1-lite**（原 C2 的「配置只读」裁决作废，见 §6.3-B）。
 - **D. 单元格写回**
   - D1 属性面板整段重写 frontmatter → 丢用户注释/引号，只作已知差异。
@@ -205,7 +207,7 @@ rollup 把依赖图从「公式 → 公式」扩成「公式 → 文件引用」
 必须写回 `.base`，因此需要**目标字段最小文本区间替换**：只改 `views[i].sort` / `views[i].filters`
 对应区间，其余字节（注释/引号/锚点/重复键/未知字段/空行）逐字节保留；**完整配置可视化编辑
 仍不做**，`formulas` / `properties` / `views` 结构等长尾继续源码模式手改。
-写回并发与 round-trip 复用目标 2 的 `body_seq` 乐观校验与「重新解析值类型不变」门禁；
+写回并发与 round-trip 复用目标 2 的**正文快照（逐字节）**乐观校验与「重新解析值类型不变」门禁；
 写回失败只报告、不整段重写。列宽等**无官方 `.base` 字段**的调整不持久化（进 §3.10 差异清单）。
 
 **目标 2 定稿**：只写目标笔记 frontmatter，采用**文本区间替换**；验收对**被编辑的那篇笔记**
@@ -422,8 +424,10 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
    写回位置由 M3 核对官方 schema 后定（不在本次裁定内）。
 2. 写回走**文档正文编辑**（A2 库内文档 + 现有 EditRequest/undo 路径），不是独立文件写入器；
    一次视图调整 = 一个撤销组。
-3. 并发：复用 §3.7 目标 2 的 `body_seq` 乐观校验，失败重算区间后重试，超限给冲突提示；
+3. 并发：比较**写回计划所基于的正文快照**与当前正文（逐字节）；不同则重载而不是覆盖，
    round-trip 门禁 = 写回后重新解析，视图字段值类型不变、其余 YAML 逐字节一致。
+   **不用 `durable_head_seq`**：它是异步 flush 水位，写回成功后立即读取仍是旧值，会把下一次
+   修改误判成「文档已变化」而丢弃（2026-11-24 修复）。内容相同正是「字节区间仍有效」的充要条件。
 4. **完整配置可视化编辑仍不做**：`formulas` / `properties` / `views` 结构等长尾继续源码模式手改。
 
 **C 项的实现口径**：`and` / `or` / `not` 并存时按固定顺序 `and` → `or` → `not` 取第一个存在的键，
@@ -459,7 +463,7 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M1 数据层 | frontmatter 缓存、tags 合并、links/embeds 物化、`file.*` 语义表、Object/File 表示 | M0 的类型与函数签字 |
 | M2 表达式引擎 | 词法 / postfix AST / thunk 求值 + 类型系统 + 注入 + rollup 上下文 + 依赖图与资源上限 | M0 + M1（可随机访问的 `NoteRecord` 视图） |
 | M3 table | summaries、groupOrder、order/sort/groupBy/limit、视图降级、**视图级写回（sort/filters，§6.3-B）**、**kanban table 等价渲染（§6.3-A，最后实现）** | M2 |
-| M4 cards/list + 单元格编辑 | 并发校验、块式 mapping 收窄、可编辑白名单、目标笔记文本 diff | M3 |
+| M4 cards/list + 视图/配置 UI | cards/list 真实布局、视图管理、groupBy/汇总/limit 配置 UI、表头吸顶/分组折叠/列宽；**不做单元格编辑**（§6.3-E） | M3 |
 | M5 互操作 + 验收 | `.base` 导入/导出、文档类型契约、字节 round-trip、真实社区 `.base` 差分 | M1–M4 |
 | M6 打磨 | 用户文档、已知差异清单、打包 | M1–M5 门禁全过 |
 
@@ -490,7 +494,7 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M1 数据层 | **已完成** | `crates/storage` Bases 物化（schema v5：frontmatter 原文+span、tags、links/embeds、依赖边、`bases_seq` 守卫、`.base` 门控） |
 | M2 表达式引擎 | **已完成** | `crates/bases-core`（零 IO 语义层）+ `crates/bases-query`（只读查询层） |
 | M3 引擎层（M3a–M3d） | **已完成** | `crates/bases-query::{config,filters,table,writeback}`（`.base` 配置 + span、filters、table 查询模型、视图写回计划） |
-| M3e | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** | `crates/app/src/bases/{model,view}.rs` + `AppShell` 接线（Obsidian 风格工具条 / 结构化筛选器 / 写回 / 源码切换 / 错误态）；66 lib + 16 headless 测试 |
+| M3e | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** | `crates/app/src/bases/{model,view}.rs` + `AppShell` 接线（Obsidian 风格工具条 / 结构化筛选器 / 写回 / 源码切换 / 错误态）；71 lib + 20 headless 测试 |
 | M3f | 未开工（用户裁定后置） | kanban 等价呈现（§6.3-A，等 bases 其它功能做完再开发） |
 | M4–M6 | 未开始 | 按 §8 |
 
@@ -535,7 +539,7 @@ cargo test  -p menghunote-bases-core -p menghunote-bases-query   # 137 passed / 
 1. **kanban**：M3 视图渲染增加「`type: kanban` → 按 `groupBy` 分组的 table 等价渲染」分支，
    **排在 M3 最后实现**；不做看板列/卡片拖拽，差异清单注明「kanban 以表格呈现」。
 2. **视图调整写回**：M3 增加「表头排序 / 筛选增删 → 写回 `.base` 视图字段」，
-   采用目标字段最小文本区间替换 + `body_seq` 乐观校验 + 写回后 re-parse 门禁；
+   采用目标字段最小文本区间替换 + 正文快照（逐字节）乐观校验 + 写回后 re-parse 门禁；
    完整配置可视化编辑仍不做。该项**覆盖原 C2「配置只读」裁决**，§3.1-5 / §3.7 目标 1 /
    §3.9 / §3.10 / §4 / §7 轨道③⑥ 已同步改写。
 3. **filters 并存**：M3 filters 求值器按 `and` → `or` → `not` 顺序取第一个存在的键，
@@ -555,7 +559,8 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
   （消息 + 字节区间定位），不丢内容、不静默按空配置渲染；
 - **写回交互**：表头点击排序（`ASC → DESC → 无` 循环）、筛选 chips 增删 →
   `writeback::plan_view_change` → 一次 `EditRequest`（一个撤销组）+
-  `body_seq` 乐观校验；校验失败提示「文档已变化」并重载，不覆盖他人修改；
+  正文快照乐观校验（当前 source 与写回计划快照逐字节相同才写）；校验失败提示「文档已变化」
+  并重载，不覆盖他人修改；
 - **kanban 暂不实现**（用户 2026-11-23 裁定：等 bases 其它功能都做完再开发）：
   显示「看板视图暂未实现」空态，保留配置、不崩，**M3f 后置**；
 - **工具条参考 Obsidian Bases 表格界面**（2026-11-23 用户截图）：视图选择器 + 结果计数 +
@@ -572,6 +577,19 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
   v1 只读**（写回 API 未覆盖 `groupBy`，面板提示「编辑源码」）；**搜索是客户端临时过滤**
   （不持久化）；「新建」走现有笔记创建路径；
 - 列宽不持久化；完整配置可视化编辑（`formulas` / `properties` / `views` 结构）仍不做。
+
+### 6.3-E 只读呈现边界（2026-11-24，用户裁定）
+
+- `.base` 的 **table / cards / list / kanban 都是只读呈现**：**不做**单元格编辑、行内新增、
+  行删除/复制；原 M4 计划里的「可编辑白名单 / 单元格并发 / frontmatter 文本 diff」移出范围。
+- **行点击 = 打开对应笔记**（已有）；**「＋新建」= 走现有笔记创建路径**（已有），
+  不在 base 内直接建行。
+- 与 Obsidian Bases 对齐的重点转为：**视图管理**（新建/重命名/复制/删除）、
+  **视图配置**（`groupBy` / 汇总 / `limit`）、**cards/list 真实布局**、
+  表头吸顶/分组折叠/列宽、导入导出。
+- M4 范围相应改为「cards/list 呈现 + 视图/配置 UI（只读单元格）」。
+- 写回仍只覆盖 `sort` / `filters` / `order`；`groupBy` 等配置写回需要扩展 `ViewChange`
+  时另行裁定（视图增删改涉及 `views` 数组结构，风险更高）。
 
 **M3 引擎层交付（2026-11-23）**：`bases-query` 新增四个模块，完整记录见
 [`docs/notes/bases-m3.md`](../notes/bases-m3.md)：
@@ -593,9 +611,10 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
 **验证**：`cargo test -p menghunote-bases-core -p menghunote-bases-query` = **219 passed**
 （core 47+31+5+5；query lib 126 + 集成 5）；fmt/clippy 干净。
 
-**M3e 交付（2026-11-23，headless 已验证、真机待验）**：`crates/app/src/bases/{model,view}.rs` +
+**M3e 交付（2026-11-23，2026-11-24 真机确认表格可见 + 筛选器）**：`crates/app/src/bases/{model,view}.rs` +
 `AppShell` 接线（Obsidian 风格工具条：视图选择器 / 结果计数 / 排序 / 分组 / 筛选 / 属性 /
 搜索 / 新建；表头 `ⓘ` + 列名 + 排序箭头；分组段 + 汇总行；错误条 / 空态；源码模式与
-EditorView 共享会话；写回 `sort`/`filters`/`order` + `body_seq` 乐观校验）。测试：
-app `bases` lib **54 passed**（model 20 + view 34）、`headless_bases` **14 passed**、
-i18n 16 passed；fmt/clippy 干净。M3f（kanban）按用户裁定后置，M3 尚未整体关闭。
+EditorView 共享会话；写回 `sort`/`filters`/`order` + **正文快照**乐观校验）。筛选器为
+结构化构建器（组合器 + 属性/操作符/值选择器 + 有界滚动列表）。测试：app `bases` lib
+**71 passed**（model 20 + view 51）、`headless_bases` **20 passed**、i18n 16 passed；
+workspace 3077 passed；fmt/clippy 干净。M3f（kanban）按用户裁定后置，M3 尚未整体关闭。

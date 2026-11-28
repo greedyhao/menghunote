@@ -84,7 +84,7 @@ filters（全局+视图 AND，错误行排除 + 警告）→ 单元格（`eval_c
   空 `sort`/`order` → `sort: []` / `order: []`；
 - `verify_round_trip`：re-parse 成功、目标字段语义相等（忽略 span）、**区间外字节逐字节一致**、
   视图数量不变；flow-style 视图等无法安全替换的形态明确报错（不静默写坏）；
-- 并发：`body_seq` 乐观校验由调用方（app/storage）负责，本模块只做纯文本计划。
+- 并发：**正文快照（逐字节）**乐观校验由调用方（app/shell）负责，本模块只做纯文本计划。
 
 ## 3. 验收与测试
 
@@ -138,8 +138,9 @@ ADR §7 轨道映射：① 规范一致性（fixtures 全解析）；③ `.base`
   错误条 / 空态；**34 测试**）。写回范围：`sort` / `filters` / `order` 持久化；
   `groupBy` 只读（提示源码模式）；搜索为客户端临时过滤；「新建」走现有笔记创建；
 - 接线：`AppShell` 打开 `.base` 时建 BaseView（行源 = 全量 `NoteRecord`，`this` = base 自身，
-  `body_seq` 快照）；表格/源码共享同一 EditorView 会话；写回走 `writeback` 计划 →
-  `replace_source_text`（一次 EditRequest/撤销组）→ `body_seq` 乐观校验（冲突重载）；
+  `source` 快照）；表格/源码共享同一 EditorView 会话；写回走 `writeback` 计划 →
+  `replace_source_text`（一次 EditRequest/撤销组）→ **正文快照校验**（冲突重载；不用
+  `durable_head_seq`——异步 flush 水位会滞后，导致自己的下一次写回被误判）；
 - 侧栏「＋ 数据库」快捷创建：新建 `.base` 并直接打开表格视图（默认 table + `file.name` 列；
   标题去重保留 `.base` 后缀）；headless 覆盖创建/去重/行源排除；
 - **筛选器结构化构建**：组合器（满足所有/任一/均不成立）+ 条件行「属性选择器（带搜索，
@@ -150,19 +151,25 @@ ADR §7 轨道映射：① 规范一致性（fixtures 全解析）；③ `.base`
   带搜索 + 「手动输入…」兜底）；
 - i18n：`bases.*` 中英文案；
 - 测试：`cargo test -p menghunote-app --lib bases` = **71 passed**（model 20 + view 51）；
-  `cargo test -p menghunote-app --test headless_bases` = **18 passed**（打开/排序/筛选构建器/
-  值选择器/列顺序/搜索/新建/源码切换/错误/kanban/map/行点击/body_seq 冲突/中文 emoji/视图 tabs）；
+  `cargo test -p menghunote-app --test headless_bases` = **20 passed**（打开/排序/筛选构建器/
+  值选择器/列顺序/搜索/新建/源码切换/错误/kanban/map/行点击/外部冲突/中文 emoji/视图 tabs）；
+  新增「stale body_seq 不阻止写回」「连续筛选修改都生效」回归；
   `cargo test -p menghunote-app --lib` = 515 passed；`cargo test -p menghunote-i18n` = 16 passed；
   fmt/clippy 干净。
 - 真机（Windows）：表格视图已由用户确认可见（2026-11-23）；筛选器构建器（属性/操作符/值
   选择器 + 组合器）仍在开发，未验证前提交用 `wip:` 前缀。
 
-## 7. 未做（M3f 起）
+## 7. 未做（M3f 起；2026-11-24 只读边界见 ADR §6.3-E）
+
+> **2026-11-24 用户裁定**：table / cards / list / kanban **全部只读**；不做单元格编辑、
+> 行内新增、行删除/复制；行点击打开笔记，「＋新建」= 新建笔记。M4 范围改为
+> cards/list 呈现 + 视图/配置 UI。
 
 - **M3f kanban 等价渲染**：按 `groupBy` 分组的 table 呈现（§6.3-A，用户裁定后置，
   等 bases 其它功能做完再开发）；
 - 分组（`groupBy`）编辑：写回 API 未覆盖，v1 只读 + 源码模式提示；
 - 列宽持久化、完整配置可视化编辑（`formulas` / `properties` / `views` 结构）；
-- M4：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
+- M4：cards/list 真实布局、视图管理（新建/重命名/复制/删除）、groupBy/汇总/limit
+  配置 UI、表头吸顶/分组折叠/列宽；**不做单元格编辑**；
 - M5：导入/导出互操作、`doc_kind` UI、真实社区 `.base` 差分；
 - M6：用户文档、差异清单定稿、性能 smoke。

@@ -1241,9 +1241,10 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   **M3e 已完成（真机已验证：表格可见，2026-11-23 用户确认）**：app 内 table 视图（`crates/app/src/bases/{model,view}.rs` +
   `AppShell` 接线）——Obsidian 风格工具条（视图选择器 / 结果计数 / 排序 / 分组 / 筛选 / 属性 /
   搜索 / 新建）、表头 `ⓘ` + 列名 + 排序箭头、分组段 + 汇总行、源码模式与 EditorView 共享会话、
-  写回 `sort`/`filters`/`order` + `body_seq` 乐观校验；侧栏「＋ 数据库」快捷创建 `.base`；
+  写回 `sort`/`filters`/`order` + **正文快照（逐字节）乐观校验**（不用异步 durable 水位）；
+  侧栏「＋ 数据库」快捷创建 `.base`；
   筛选器结构化构建（属性选择器带搜索 / 12 种操作符 / 组合器 / 按属性的值选择器 /
-  列表可滚动，不手写条件）；app `bases` lib **71 passed** + `headless_bases` **18 passed**，
+  列表可滚动，不手写条件）；app `bases` lib **71 passed** + `headless_bases` **20 passed**，
   fmt/clippy 干净。**M3f（kanban）按用户裁定后置**（等 bases
   其它功能做完再开发）；列宽等无官方字段的调整不持久化。
   **M4 起未做**：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；

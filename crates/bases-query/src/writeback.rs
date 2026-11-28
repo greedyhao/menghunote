@@ -619,6 +619,25 @@ mod tests {
     }
 
     #[test]
+    fn adds_sort_after_empty_flow_list() {
+        // 清空排序会写 `sort: []`；再次点击必须整段替换，不能留下 `]`。
+        let source = "views:\n  - type: table\n    sort: []\n";
+        let config = parse(source);
+        let change = ViewChange::Sort(vec![spec("file.name", SortDirection::Asc)]);
+        let plan = plan_view_change(&config, 0, &change, source).expect("计划");
+        let after = apply_edit(source, &plan.edit).expect("应用编辑");
+        assert!(
+            !after.contains("ASC]"),
+            "不能残留 flow 序列的右括号：{after:?}"
+        );
+        let reparsed = parse(&after);
+        assert_eq!(
+            reparsed.views[0].sort,
+            vec![spec("file.name", SortDirection::Asc)]
+        );
+    }
+
+    #[test]
     fn replaces_existing_sort_only_target_bytes() {
         let source = concat!(
             "# 顶部注释：逐字节保留\n",

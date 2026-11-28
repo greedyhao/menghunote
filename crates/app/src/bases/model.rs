@@ -28,11 +28,13 @@
 //! 当前视图是 `kanban` 时**不构建 table**（[`BaseDocument::is_kanban_deferred`] 为 `true`），
 //! UI 显示「看板视图暂未实现」空态；配置原样保留，排序 / 筛选写回照常可用。
 //!
-//! # 并发：`body_seq` 乐观校验由调用方比较
+//! # 并发：正文快照校验由调用方比较
 //!
-//! 本模块只**保存**最近一次 `load` / `commit_writeback` 的 `body_seq` 并提供
-//! [`BaseDocument::body_seq`]；**不持锁、不感知事务**。写回前由调用方（storage / shell）
-//! 比较该版本号：漂移时丢弃计划、重新 `load` 后重试（§3.7 目标 2 同一条路径），
+//! 本模块只**保存**最近一次 `load` / `commit_writeback` 的 `body_seq`（durable 水位，
+//! 仅诊断）并提供 [`BaseDocument::body_seq`]；**不持锁、不感知事务**。写回前由调用方
+//! （shell）比较 [`BaseDocument::source`] 与当前正文是否**逐字节一致**：不一致就丢弃
+//! 计划、重新 `load` 后重试（§3.7 目标 2 同一条路径）。不能用 `body_seq`（异步落盘
+//! 水位）做该判断——写回成功后它仍是旧值，会把下一次修改误判成外部冲突。
 //! 本模块不负责重算区间与冲突提示。
 //!
 //! # 模式
@@ -66,7 +68,7 @@ pub struct BaseDocument {
     notes: NotesView,
     /// `this` 上下文（`.base` 文档自身；`None` 时 `this.*` 落错误态）。
     this_note: Option<NoteView>,
-    /// 正文版本号（乐观校验；由调用方比较）。
+    /// 加载时的 durable 水位（仅诊断；写回校验以 [`Self::source`] 为准）。
     body_seq: u64,
     /// 当前视图下标（越界夹 0）。
     view_index: usize,
@@ -158,7 +160,7 @@ impl BaseDocument {
         &self.source
     }
 
-    /// 正文版本号（乐观校验；由调用方比较）。
+    /// 加载时的 durable 水位（仅诊断；写回校验以 [`Self::source`] 为准）。
     #[must_use]
     pub fn body_seq(&self) -> u64 {
         self.body_seq

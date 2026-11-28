@@ -4371,10 +4371,7 @@ impl AppShell {
                     self.open_entry_with_history(index, true, cx);
                 }
             }
-            BaseEvent::WriteBack {
-                change,
-                expected_body_seq,
-            } => self.apply_base_writeback(change, expected_body_seq, cx),
+            BaseEvent::WriteBack { change } => self.apply_base_writeback(change, cx),
             BaseEvent::NewNote => {
                 // 事件回调拿不到 `&mut Window`：置标记，下一帧 render 里真正创建。
                 self.pending_create_note = true;
@@ -4405,14 +4402,14 @@ impl AppShell {
 
     /// 写回视图调整（表头排序 / 筛选增删，§6.3-B）。
     ///
-    /// 乐观校验：加载时快照的 `body_seq` 与当前 durable head 不一致 = 文档已被其它
-    /// 路径修改，**重载而不是覆盖**；写回本身只替换目标字段区间，其余字节逐字节保留。
-    fn apply_base_writeback(
-        &mut self,
-        change: ViewChange,
-        expected_body_seq: u64,
-        cx: &mut Context<Self>,
-    ) {
+    /// 乐观校验：**当前正文与写回计划所基于的正文快照逐字节相同**才允许写回；不同 =
+    /// 文档已被其它路径修改，**重载而不是覆盖**。写回本身只替换目标字段区间，其余字节
+    /// 逐字节保留。
+    ///
+    /// 不能用 `durable_head_seq`（journal 落盘水位）做校验：它由异步 flush 推进，写回
+    /// 成功后立刻读取仍是旧值，下一次修改会被误判成外部冲突而丢弃（用户要点两次）。
+    /// 内容相同正是「字节区间仍然有效」的充要条件，因此直接比较 source。
+    fn apply_base_writeback(&mut self, change: ViewChange, cx: &mut Context<Self>) {
         let Some(active) = self.active.as_ref() else {
             return;
         };
@@ -4420,7 +4417,14 @@ impl AppShell {
         let Some(base) = active.base.clone() else {
             return;
         };
-        if editor.read(cx).durable_head_seq() != expected_body_seq {
+        // 组合中不重载（重载会丢 preedit）；交给 `replace_source_text` 的既有拒绝路径。
+        if editor.read(cx).is_composing() {
+            self.notice = Some("写回被拒绝（输入法组合中）".to_owned());
+            return;
+        }
+        let current_source = editor.read(cx).source_text();
+        let document_source = base.read(cx).document().source().to_owned();
+        if current_source != document_source {
             self.notice = Some("文档已变化，已重新加载".to_owned());
             self.reload_base_view(cx);
             return;
@@ -4459,6 +4463,7 @@ impl AppShell {
             self.notice = Some("写回被拒绝（同步持闸 / 输入法组合中）".to_owned());
             return;
         }
+        // `body_seq` 仅记录加载时的 durable 水位（诊断用）；写回校验以 source 为准。
         let new_seq = editor.read(cx).durable_head_seq();
         let new_document = BaseDocument::load(
             new_source,

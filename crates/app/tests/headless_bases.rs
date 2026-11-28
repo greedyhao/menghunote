@@ -8,7 +8,7 @@
 //! 5. 解析失败 → 错误条 + 源码视图（不丢内容）；
 //! 6. kanban 暂不实现 → 空态（保留配置、不崩）；
 //! 7. 行点击打开目标笔记；
-//! 8. `body_seq` 乐观校验：文档已被其它路径修改时重载而不是覆盖；
+//! 8. 正文快照校验：外部修改时重载而不是覆盖；自己的连续写回不误判；
 //! 9. 中文 / emoji 标题不 panic；map 视图空态；视图 tabs 切换。
 //!
 //! 纪律（AGENTS.md §6）：临时目录用 `CARGO_TARGET_TMPDIR`；收敛点只用
@@ -457,29 +457,14 @@ fn row_click_opens_target_note(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn body_seq_conflict_reloads_instead_of_overwriting(cx: &mut TestAppContext) {
+fn external_source_change_reloads_instead_of_overwriting(cx: &mut TestAppContext) {
     let (_dir, vault) = temp_vault("conflict");
     seed_books(&vault);
     let (host, cx) = open_shell(cx, vault);
     let shell = shell_of(cx, &host);
     open_note(cx, &shell, "Books.base");
 
-    // 模拟其它路径修改正文：BaseView 仍持有旧 body_seq（0），当前 durable head = 1。
-    // 直接重建一个 stale 文档，避免依赖 headless 下 durable ack 的时序。
-    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
-    cx.update(|_window, app| {
-        let document = base.read(app).document();
-        let stale = menghunote_app::bases::BaseDocument::load(
-            document.source().to_owned(),
-            document.notes().clone(),
-            document.this_note().cloned(),
-            0,
-            document.view_index(),
-            &menghunote_bases_query::SystemClock,
-            &mut menghunote_bases_query::fresh_rng(7),
-        );
-        base.update(app, |view, cx| view.replace_document(stale, cx));
-    });
+    // 模拟其它路径修改正文：BaseView 仍持有旧 source 快照。
     let editor =
         cx.update(|_window, app| shell.read(app).active_editor_view().expect("编辑器视图"));
     cx.update(|_window, app| {
@@ -495,12 +480,109 @@ fn body_seq_conflict_reloads_instead_of_overwriting(cx: &mut TestAppContext) {
             .read(app)
             .notice_text()
             .is_some_and(|notice| notice.contains("文档已变化"))),
-        "body_seq 不一致必须提示重载"
+        "正文快照不一致必须提示重载"
     );
     assert_eq!(
         editor_text(cx, &shell),
         source_before,
         "冲突时不得覆盖其它路径的修改"
+    );
+}
+
+#[gpui::test]
+fn stale_body_seq_does_not_block_writeback(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("stale-seq");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    // 人为漂移 body_seq、但正文完全相同：内容校验必须放行。
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        let document = base.read(app).document();
+        let stale = menghunote_app::bases::BaseDocument::load(
+            document.source().to_owned(),
+            document.notes().clone(),
+            document.this_note().cloned(),
+            document.body_seq().wrapping_add(97),
+            document.view_index(),
+            &menghunote_bases_query::SystemClock,
+            &mut menghunote_bases_query::fresh_rng(11),
+        );
+        base.update(app, |view, cx| view.replace_document(stale, cx));
+    });
+    cx.run_until_parked();
+    click_base_header(cx, &shell, "file.name");
+    assert!(
+        cx.update(|_window, app| shell
+            .read(app)
+            .notice_text()
+            .is_some_and(|notice| notice.contains("视图已保存"))),
+        "正文相同则 body_seq 漂移不应阻止写回"
+    );
+    assert!(
+        editor_text(cx, &shell).contains("sort:"),
+        "排序必须写回正文"
+    );
+}
+
+#[gpui::test]
+fn consecutive_filter_edits_apply_without_reload(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("consecutive-filter");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    // 模拟构建器的真实点击节奏：添加 → 属性 → 操作符 → 值，每步之间让写回完成。
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.add_filter_condition(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.set_filter_property(0, "file.name".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.set_filter_operator(0, FilterOperator::Is, cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.set_filter_value(0, "Alpha".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.result_count, 1, "筛选后只剩 Alpha");
+    assert!(editor_text(cx, &shell).contains("file.name == \"Alpha\""));
+
+    // 写回之后的第二次修改：不能因为上一轮写回而丢掉。
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.set_filter_value(0, "Beta".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        base_snapshot(cx, &shell).result_count,
+        1,
+        "第二次修改也必须生效（Beta）"
+    );
+    assert!(editor_text(cx, &shell).contains("file.name == \"Beta\""));
+    assert!(
+        !cx.update(|_window, app| shell
+            .read(app)
+            .notice_text()
+            .is_some_and(|notice| notice.contains("文档已变化"))),
+        "自己的连续写回不应被判成外部冲突"
     );
 }
 

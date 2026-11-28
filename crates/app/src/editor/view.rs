@@ -1226,11 +1226,12 @@ impl EditorView {
         self.controller.source_text()
     }
 
-    /// 当前会话已 durable 的 head seq（ADR 0027 §6.3-B 写回乐观校验的基准）。
+    /// 当前会话已 durable 的 head seq（journal 落盘水位）。
     ///
-    /// `.base` 视图写回前比较「加载时快照」与当前值：不等 = 文档已被其它路径修改，
-    /// 必须重载而不是覆盖。与 `dev_sync_durable_head_seq` 同源，但**不受 feature
-    /// 门禁**（Bases 是产品功能，不依赖同步 UI）。
+    /// **不要**用它做 `.base` 写回的乐观校验：它由异步 flush 推进，写回成功后立刻读取
+    /// 仍是旧值。Bases 改为比较正文快照（`source_text()`）。与
+    /// `dev_sync_durable_head_seq` 同源，但**不受 feature 门禁**（Bases 是产品功能，
+    /// 不依赖同步 UI）。
     #[must_use]
     pub fn durable_head_seq(&self) -> u64 {
         self.driver.durable_head_seq()

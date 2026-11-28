@@ -461,10 +461,21 @@ impl<'a> SourceMap<'a> {
     /// / 父 mapping 终点，并去掉尾部空白（缩进/换行属于下一个字段）。
     fn value_span(&self, node: &Node, next_start: Option<usize>, parent_end: usize) -> ByteSpan {
         let start = self.value_start(node).unwrap_or(parent_end);
-        let raw_end = node.span().end().map_or_else(
+        let mut raw_end = node.span().end().map_or_else(
             || next_start.unwrap_or(parent_end),
             |marker| self.byte(marker.character()),
         );
+        // `marked-yaml` 对**空** flow 集合（`[]` / `{}`）的 end marker 指向闭括号本身
+        // （半开区间会漏掉闭括号），非空集合才指向闭括号之后。写回替换整个字段时漏掉
+        // 闭括号会残留 `]` / `}`，写回后重新解析报 `direction: ASC]`。
+        let closing = match node {
+            Node::Sequence(_) => self.source.as_bytes().get(raw_end).copied() == Some(b']'),
+            Node::Mapping(_) => self.source.as_bytes().get(raw_end).copied() == Some(b'}'),
+            Node::Scalar(_) => false,
+        };
+        if closing {
+            raw_end += 1;
+        }
         let end = self.trim_end(start, raw_end.max(start));
         ByteSpan::new(start, end)
     }
