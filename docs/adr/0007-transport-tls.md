@@ -1,7 +1,7 @@
 # ADR 0007 — 传输层 TLS 与 relay 明文门禁
 
 - 状态：已采纳（2026-11-12）
-- 关联：ADR 0006 §5/§28、评审 0002「生产阻断：客户端只有 HTTP」
+- 关联：ADR 0006 §5/§28（安全评审结论已并入该 ADR）；当时评审指出「生产阻断：客户端只有 HTTP」
 - 实现：`crates/sync/src/http_transport.rs`、`crates/sync/tests/tls_transport.rs`、`crates/relay/src/config.rs`
 
 ## 背景

@@ -24,3 +24,6 @@ desktop.ini
 
 # 本地 agent 工作数据（WorkBuddy 记忆等），不入库
 /.workbuddy/
+
+# 一次性评审材料（喂模型的代码快照/分片/索引），用完即删，不入库
+/.review-tmp/

@@ -30,7 +30,8 @@
 
 - **当前状态/ADR 的实施锚点**已改为上表的新提交（或直接写主题，不再绑定哈希）。
 - `docs/notes/commit-attribution.md`、`docs/notes/history-rewrite-20261113.md`、
-  `docs/briefs/0005`/`0007`、`docs/reviews/0002`/`0003` 等是**历史记录**，
+  `docs/briefs/0005`/`0007`（现 `docs/outdated/`）、当时 `docs/reviews/` 下的三份安全评审
+  （原文已随 2026-11-22 清理，结论并入 ADR 0006）等是**历史记录**，
   其中哈希属于整理前历史，仅用于追溯；对象仍可由
   `backup/dev-before-cleanup-20261116` / 更早 backup 分支访问。
 - 不要在 `dev` 上用旧哈希作为“当前实现”引用；需要 diff 时用 backup 分支。

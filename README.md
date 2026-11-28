@@ -94,7 +94,7 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 | [`docs/adr/`](docs/adr/) | 26 篇架构决策记录（「为什么这样做」），不作为操作手册 |
 | [`docs/notes/`](docs/notes/) | 阶段性研发记录、功能说明、历史整理账本 |
 | [`docs/guides/`](docs/guides/README.md) | 面向开发者/部署者的可操作指南（构建、部署、配置） |
-| [`docs/reviews/`](docs/reviews/) | 同步/加密 v1 的安全与架构评审留档 |
+| 评审结论 | 不单独设目录，直接并入对应 [ADR 0006](docs/adr/0006-sync-v1.md) §28/§31/§35；一次性评审材料不入库，见 `AGENTS.md` §3.1 |
 | [`docs/outdated/`](docs/outdated/README.md) | **已作废 / 被取代**文档的归档，仅用于追溯，不作当前状态依据 |
 | [`scripts/README.md`](scripts/README.md) | 开发期自动化脚本（UI 冒烟等） |
 

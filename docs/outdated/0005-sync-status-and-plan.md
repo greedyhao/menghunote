@@ -12,7 +12,7 @@
 > `backup/dev-20261113` 可达，见 [`docs/notes/history-rewrite-20261113.md`](../notes/history-rewrite-20261113.md)。
 
 > 状态：2026-11-12，分支 `dev`，HEAD 旧基线（restart 执行链）；全仓测试在 旧基线 基线绿，之后 sync 新增 restart/repack/bugfix 在途。
-> 关联：[ADR 0006](../adr/0006-sync-v1.md)（§1–§30）、[评审 0001](../reviews/0001-rotation-security-review.md)、[ADR 0001](../adr/0001-storage-format.md)、[ADR 0003](../adr/0003-module-boundaries.md)。
+> 关联：[ADR 0006](../adr/0006-sync-v1.md)（§1–§30）、评审 0001（原文已随 2026-11-22 清理，结论见 ADR 0006 §28）、[ADR 0001](../adr/0001-storage-format.md)、[ADR 0003](../adr/0003-module-boundaries.md)。
 
 ## 1. 目标与非目标
 
@@ -206,7 +206,7 @@ ADR §23–§30 + 评审 0001 的硬约束：
 
 ## 12. 评审 0002 结论（2026-11-12，gpt-6.1-sol）
 
-完整评审见 [`docs/reviews/0002-sync-v1-security-review.md`](../reviews/0002-sync-v1-security-review.md)。
+原始评审记录已随 2026-11-22 文档整理清理；结论已并入 ADR 0006，本节保留作历史追溯。
 
 **结论：不批准按 M0 打 `v0.4-sync`，不批准生产部署。** 设计主干可保留，但当前不是"只差两个 bug/一条 e2e"。
 
