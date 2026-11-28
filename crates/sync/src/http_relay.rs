@@ -49,10 +49,10 @@ use crate::trace;
 use crate::{DeviceId, ObjectId, VaultId};
 use menghunote_sync_proto::{
     activation_t_signing_input, auth_signing_input, device_cert_signed_bytes,
-    device_profile_signing_input, management_request_cde, management_signing_input, ActivationTV1,
-    AuthRealm, Challenge, CheckpointCommit, ControlEvent, ControlKind, DeviceCertV1,
-    DeviceProfileV1, EpochActivated, HttpMethod, ManifestV1, RotationAbortBodyV1,
-    RotationBeginBodyV1, SignedControlRecord,
+    device_profile_self_signing_input, device_profile_signing_input, management_request_cde,
+    management_signing_input, ActivationTV1, AuthRealm, Challenge, CheckpointCommit, ControlEvent,
+    ControlKind, DeviceCertV1, DeviceProfileV1, EpochActivated, HttpMethod, ManifestV1,
+    RotationAbortBodyV1, RotationBeginBodyV1, SignedControlRecord,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -121,11 +121,12 @@ struct TokenState {
 /// 拖死客户端（正常轮换历史远小于此值）。
 const MAX_CONTROL_PAGES: usize = 4096;
 
-/// 本客户端支持的最高控制链格式（ADR 0028：2 = 含 `device.profile`）。
+/// 本客户端支持的最高控制链格式（ADR 0028：2 = 管理签名 `device.profile`，
+/// 3 = 设备自签 `device.profile.self`）。
 ///
 /// `/state` 字段 16 大于此值时，**在 replay 之前**明确拒绝（而不是 replay 到一半
 /// 撞未知 kind）；旧 relay 不返回该字段，按 1 处理。
-pub const SUPPORTED_CONTROL_FORMAT: u64 = 2;
+pub const SUPPORTED_CONTROL_FORMAT: u64 = 3;
 /// 控制链最多接受的记录数（fail-stop，防分页内存放大）。
 const MAX_CONTROL_COMMITS: u64 = 65_536;
 
@@ -286,6 +287,11 @@ pub struct MemberView {
     /// `None` = 链上还没有该设备的 profile（UI 回退短 id）。名字不是授权事实，
     /// 不参与 active/revoked 判定。
     pub display_name: Option<String>,
+    /// 该设备名字的 `updated_at`（Unix 毫秒；`None` = 还没写过 profile）。
+    ///
+    /// 客户端改名前用它取 `max(now_ms, current + 1)`，消除多设备墙钟偏差与
+    /// 同毫秒连续改名被 relay `updated_at` 单调校验拒绝（409）的问题。
+    pub profile_updated_at: Option<u64>,
 }
 
 impl core::fmt::Debug for MemberView {
@@ -370,7 +376,8 @@ struct SignedMemberFacts {
     joined_certs: HashMap<DeviceId, Vec<u8>>,
     /// 已签吊销事件命中的设备（永久，单调累积）。
     revoked: HashSet<DeviceId>,
-    /// 控制链 `device.profile` 的展示名（管理签名；`updated_at` 只增）。
+    /// 控制链 `device.profile`/`device.profile.self` 的展示名（管理签名或设备自签；
+    /// `updated_at` 只增）。
     ///
     /// 只读投影：名字不参与授权，也不影响 active/revoked 的判定。
     names: HashMap<DeviceId, (String, u64)>,
@@ -423,6 +430,11 @@ impl SignedMemberFacts {
     /// 该设备在链上的展示名（`None` = 还没写过 profile）。
     fn display_name(&self, device_id: &DeviceId) -> Option<&str> {
         self.names.get(device_id).map(|(name, _)| name.as_str())
+    }
+
+    /// 该设备名字的 `updated_at`（`None` = 还没写过 profile）。
+    fn profile_updated_at(&self, device_id: &DeviceId) -> Option<u64> {
+        self.names.get(device_id).map(|(_, updated_at)| *updated_at)
     }
 }
 
@@ -847,6 +859,54 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         let fields = decode_ok(&response)?;
         let rev = cbor::uint_field(&fields, 0)?;
         // 控制链已推进：丢弃缓存，下一次 refresh 重新验证（含新 profile 记录）。
+        self.control = None;
+        Ok(rev)
+    }
+
+    /// 设备自签自己的展示名（ADR 0028 修订），返回控制链新 `control_rev`。
+    ///
+    /// 不需要管理密钥/审批；relay 用该设备证书里的 Ed25519 公钥验签，且只允许
+    /// `device_id == 本机`。名字仍是公开元数据，不参与授权。
+    pub fn publish_device_profile_self(
+        &mut self,
+        device_key: &crate::device::DeviceSigningKey,
+        device_id: DeviceId,
+        name: String,
+        updated_at: u64,
+    ) -> Result<u64, SyncError> {
+        let profile = DeviceProfileV1 {
+            version: DeviceProfileV1::VERSION,
+            vault_id: self.config.vault_id,
+            device_id,
+            name,
+            updated_at,
+        };
+        profile.validate().map_err(SyncError::Proto)?;
+        if device_id != self.config.device_id {
+            return Err(SyncError::Unsupported(
+                "设备只能修改自己的展示名（自签 profile 的 device_id 必须是本机）",
+            ));
+        }
+        let state = self.state()?;
+        let input =
+            device_profile_self_signing_input(&state.instance_id, &self.config.vault_id, &profile)?;
+        let signature = device_key.sign(&input);
+        let request_id: [u8; 16] = crate::random::array(&mut crate::random::OsRandom)?;
+        let body = cbor::encode(vec![
+            (0, cbor::bytes(profile.encode()?)),
+            (1, cbor::bytes(signature.to_vec())),
+            (2, cbor::bytes(request_id.to_vec())),
+            (3, cbor::uint(state.control_rev)),
+            (4, cbor::uint(1)),
+        ])?;
+        let response = self.send(
+            "POST",
+            self.vault_path("/device-profiles"),
+            Some(CONTENT_TYPE_CBOR),
+            body,
+        )?;
+        let fields = decode_ok(&response)?;
+        let rev = cbor::uint_field(&fields, 0)?;
         self.control = None;
         Ok(rev)
     }
@@ -2600,6 +2660,7 @@ fn parse_control(
                     hpke_pk,
                     issued_manager_rev: None,
                     display_name: None,
+                    profile_updated_at: None,
                 });
                 continue;
             }
@@ -2675,6 +2736,7 @@ fn parse_control(
             hpke_pk,
             issued_manager_rev: Some(cert.issued_manager_rev),
             display_name: verifier.members.display_name(&device_id).map(str::to_owned),
+            profile_updated_at: verifier.members.profile_updated_at(&device_id),
         });
         if status == "active" && signed_active {
             member_cert_inputs.push(menghunote_sync_proto::MemberCertDigestInputV1 {
@@ -2853,6 +2915,7 @@ impl ControlVerifier<'_> {
                         &record,
                         self.manager_keys,
                         self.manager_transitions,
+                        &self.members.joined_certs,
                         self.authority,
                         self.prev_hash,
                         self.vault_id,
@@ -3065,7 +3128,8 @@ struct VerifiedControlEffects {
 }
 
 /// 校验一条 typed 控制记录：expected_rev 连续、由**当时有效**的管理权签名，签名覆盖
-/// `management_signing_input(instance, vault, request_id, expected_rev, SHA256(request CDE))`。
+/// `management_signing_input(instance, vault, request_id, expected_rev, SHA256(request CDE))`；
+/// `device.profile` 走管理密钥专用域，`device.profile.self` 走设备证书公钥专用域。
 ///
 /// 返回的 [`VerifiedControlEffects`] 只在验签成功后产生；调用方据此复算 active 集合，
 /// 并用 `next_authority` 推进 [`ControlVerifier::authority`]。
@@ -3074,6 +3138,7 @@ fn verify_typed_control_record(
     record: &SignedControlRecord,
     manager_keys: &HashMap<u64, [u8; 32]>,
     manager_transitions: &HashMap<u64, ManagerTransitionV1>,
+    device_certs: &HashMap<DeviceId, Vec<u8>>,
     authority: EffectiveAuthority,
     previous_record_hash: [u8; 32],
     vault_id: &VaultId,
@@ -3110,15 +3175,31 @@ fn verify_typed_control_record(
         .map_err(|_| SyncError::RelayWire("控制记录管理签名长度非法"))?;
     // ADR 0028：device.profile 用专用签名域（不绑定 method/path/request_id），
     // 不能走 rotation 的 `management_signing_input` 重建；单独验签后直接返回。
-    if record.kind == ControlKind::DeviceProfile {
+    if matches!(
+        record.kind,
+        ControlKind::DeviceProfile | ControlKind::DeviceProfileSelf
+    ) {
         let profile = DeviceProfileV1::decode(&record.signed_body)
             .map_err(|_| SyncError::RelayWire("device.profile body 不是合法 DeviceProfileV1"))?;
         if profile.vault_id != *vault_id {
             return Err(SyncError::RelayWire("device.profile 的 vault 不符"));
         }
-        let input = device_profile_signing_input(instance_id, vault_id, &profile)
-            .map_err(SyncError::Proto)?;
-        verify_signature(manager_key, &input, &signature)?;
+        if record.kind == ControlKind::DeviceProfileSelf {
+            let certificate = device_certs
+                .get(&profile.device_id)
+                .ok_or(SyncError::RelayWire(
+                    "device.profile.self 的签名设备还没有已签加入证书",
+                ))?;
+            let certificate = DeviceCertV1::decode(certificate)
+                .map_err(|_| SyncError::RelayWire("device.profile.self 的设备证书非法"))?;
+            let input = device_profile_self_signing_input(instance_id, vault_id, &profile)
+                .map_err(SyncError::Proto)?;
+            verify_signature(&certificate.sign_ed25519_pub, &input, &signature)?;
+        } else {
+            let input = device_profile_signing_input(instance_id, vault_id, &profile)
+                .map_err(SyncError::Proto)?;
+            verify_signature(manager_key, &input, &signature)?;
+        }
         let effects = VerifiedControlEffects {
             profile: Some(profile),
             ..VerifiedControlEffects::default()
@@ -3130,9 +3211,9 @@ fn verify_typed_control_record(
     let event = record.decoded_event()?;
     let mut effects = VerifiedControlEffects::default();
     let path = match record.kind {
-        ControlKind::DeviceProfile => {
+        ControlKind::DeviceProfile | ControlKind::DeviceProfileSelf => {
             return Err(SyncError::RelayWire(
-                "device.profile 必须走专用签名域，不能进入 rotation 验签",
+                "device.profile* 必须走专用签名域，不能进入 rotation 验签",
             ));
         }
         ControlKind::RotationBegin => {

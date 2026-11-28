@@ -449,6 +449,50 @@ async fn list_page_shows_active_reserved_deleting_and_deleted_rows() {
 // ---------------------------------------------------------------- 2) 详情
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detail_sync_log_shows_device_name_and_kind() {
+    let env = block(|| WebEnv::active("s4a-sync-log", Some(DATA_PUBLIC_URL)));
+    let fixture = env.fixture.as_ref().expect("active fixture");
+    let vault = fixture.vault_id;
+    let device = fixture.device;
+    let now = env.clock.now_secs();
+    let db = env.db.clone();
+    block(move || {
+        db.write_instance_blocking(move |conn| {
+            conn.execute(
+                "UPDATE devices SET display_name = '书房笔记本' WHERE vault_id = ?1 AND device_id = ?2",
+                (vault.as_slice(), device.as_slice()),
+            )?;
+            conn.execute(
+                "INSERT INTO log(vault_id, relay_seq, kind, object_id, epoch, device_id,
+                                 event, signature, created_at)
+                 VALUES (?1, 1, 'update', NULL, 1, ?2, X'00', NULL, ?3)",
+                (vault.as_slice(), device.as_slice(), now),
+            )?;
+            Ok(())
+        })
+    })
+    .expect("seed log");
+    let app = env.app.clone();
+    let client = login(&app).await;
+    let hex = hex_lower(&vault);
+    let (status, _, body) = call(
+        &app,
+        get_req(&format!("/admin/vaults/{hex}"), Some(&client)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("书房笔记本"), "日志必须按设备名展示：{body}");
+    assert!(
+        body.contains("<td>update</td>"),
+        "日志必须展示 kind：{body}"
+    );
+    assert!(
+        body.contains(&format!("<td>{}</td><td>书房笔记本", 1)),
+        "最近同步日志必须包含 relay_seq=1 与设备名：{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detail_page_separates_lifecycle_authz_devices_tickets_and_usage() {
     let env = block(|| WebEnv::active("s4a-detail", Some(DATA_PUBLIC_URL)));
     let app = env.app.clone();
@@ -462,7 +506,14 @@ async fn detail_page_separates_lifecycle_authz_devices_tickets_and_usage() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    for section in ["生命周期", "授权 / 运行", "设备与票据", "用量"] {
+    for section in [
+        "生命周期",
+        "授权 / 运行",
+        "设备与票据",
+        "设备",
+        "同步日志",
+        "用量",
+    ] {
         assert!(body.contains(section), "缺少小节 {section}：{body}");
     }
     assert!(body.contains(&active_hex), "{body}");

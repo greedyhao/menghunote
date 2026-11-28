@@ -34,7 +34,8 @@
 //! admin listener **不强制 TLS**（ADR 0018 §1）：默认绑定 loopback；改 LAN 时会打印
 //! "token/会话可被截获"的警告，生产应放在 TLS 反向代理之后。
 //!
-//! 请求日志只打 `method path -> status`，**不含** body/query/header/cookie/token。
+//! 请求日志打 `method path -> status device`（设备短 id 来自已鉴权 device realm），
+//! **不含** body/query/header/cookie/token。
 
 use std::fs;
 use std::net::SocketAddr;
@@ -673,9 +674,16 @@ async fn log_requests(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let started = std::time::Instant::now();
-    let response = next.run(request).await;
+    let response = relay::request_log::scope(next.run(request)).await;
+    let device = relay::request_log::device().map_or_else(
+        || "-".to_owned(),
+        |device| {
+            let hex = relay::ids::hex_lower(&device);
+            hex.chars().take(8).collect()
+        },
+    );
     println!(
-        "[req] {method} {path} -> {} ({} ms)",
+        "[req] {method} {path} -> {} ({} ms) device={device}",
         response.status().as_u16(),
         started.elapsed().as_millis()
     );

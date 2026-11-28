@@ -89,6 +89,11 @@ pub enum ControlKind {
     /// 见 ADR 0028：body 是 `DeviceProfileV1`，签名域 `MN/v1/device-profile\0`
     /// （`instance || vault || CDE(profile)`），不复用 rotation 的 path/body_digest。
     DeviceProfile,
+    /// 设备展示名（**设备自签**；只能改自己的名字，不需要管理审批）。
+    ///
+    /// 与 `DeviceProfile` 共用 body，但签名域是
+    /// `MN/v1/device-profile-self\0`，验签用目标设备证书里的 Ed25519 公钥。
+    DeviceProfileSelf,
 }
 
 impl ControlKind {
@@ -101,6 +106,7 @@ impl ControlKind {
             Self::RotationRestarted => "rotation.restarted",
             Self::RevocationsAdded => "rotation.revoked-more",
             Self::DeviceProfile => "device.profile",
+            Self::DeviceProfileSelf => "device.profile.self",
         }
     }
 
@@ -112,6 +118,7 @@ impl ControlKind {
             "rotation.restarted" => Ok(Self::RotationRestarted),
             "rotation.revoked-more" => Ok(Self::RevocationsAdded),
             "device.profile" => Ok(Self::DeviceProfile),
+            "device.profile.self" => Ok(Self::DeviceProfileSelf),
             _ => Err(ProtoError::Invalid(format!("未知控制记录 kind {value}"))),
         }
     }
@@ -196,9 +203,9 @@ impl SignedControlRecord {
                     "rotation.begin 不应带 typed event".to_owned(),
                 ));
             }
-            ControlKind::DeviceProfile => {
+            ControlKind::DeviceProfile | ControlKind::DeviceProfileSelf => {
                 return Err(ProtoError::Invalid(
-                    "device.profile 不应带 typed event".to_owned(),
+                    "device.profile* 不应带 typed event".to_owned(),
                 ));
             }
         };

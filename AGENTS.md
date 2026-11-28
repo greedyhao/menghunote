@@ -522,17 +522,35 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 支持 `INFO/WARN/ERROR` 筛选、刷新、复制全部（与 stderr dump 同形）；Esc 先关日志再关设置。
 > 同一分类新增只读「仓库大小」行（`settings-vault-size`）：主库+WAL、`assets.byte_len`
 > 之和、未 ACK 的 outbox 行数、待应用 inbox 行数；口径见 `crates/app/src/dev_sync/vault_size.rs`。
-> **设备名随控制链（ADR 0028，S0–S3 完成）**：用户选 A（V1 控制链新 kind
-> `device.profile`，协调升级）。`DeviceProfileV1`（trim 1..=64 字符、`updated_at` 单调）
-> + 专用签名域 `MN/v1/device-profile\0 || instance || vault || CDE`；relay schema **v15**
-> （`devices.display_name`/`profile_updated_at`，14→15 纯新增列）+ `POST /device-profiles`
-> （管理签名 + CAS + 幂等）+ 管理页设备表；客户端 replay 验签投影 `MemberView.display_name`；
-> 管理设备在设备行「改名…」内联提交（`Command::RenameDevice`）。
+> **设备名随控制链（ADR 0028，S0–S5 + 修订 B）**：用户选 A（V1 控制链新 kind
+> `device.profile`，协调升级），2026-11-26 修订 B 增加**设备自签** `device.profile.self`：
+> 任何 active 设备**只能改自己**的名字，不需要管理审批；管理设备也不能改其它设备。
+> `DeviceProfileV1`（trim 1..=64 字符、`updated_at` 单调）+ 两个互不复用签名域
+> （`MN/v1/device-profile\0` / `MN/v1/device-profile-self\0`）；relay schema **v17**
+> （`devices.display_name`/`profile_updated_at`/`profile_signer` +
+> `vaults.control_format` + `log.device_id`，14→17 纯新增列）+ `POST /device-profiles`（管理/自签 + CAS +
+> 幂等）+ 管理页设备表；客户端 replay 验签投影 `MemberView.display_name`；Join 设备
+> 只有本机行渲染「改名…」；其它设备没有入口。
 > **旧客户端 replay 到未知 kind 会 fail-stop：relay 必须先升级、所有设备随后一起升级**；
-> `/state` 字段 16 `control_format`（1/2）已实现：新客户端在 replay 前拒绝更高格式，
+> `/state` 字段 16 `control_format`（1/2/3）已实现：新客户端在 replay 前拒绝更高格式，
 > 旧 relay 不返回该字段按 1。回归：`dev_local::rename_device_*`、
-> `renamed_device_name_is_visible_on_the_other_device`、`migration_v15`。
-> 详见 `docs/adr/0028-device-profile-on-control-chain.md`。
+> `join_device_renames_itself_and_peer_sees_it`、
+> `renamed_device_name_is_visible_on_the_other_device`、`migration_v15`、
+> `relay/tests/device_profile.rs`（管理 6 + 自签 3）。
+> 评审修复：relay 强制 `profile.encode() == 原始字节`（验签/落库/去重同源）、
+> 客户端 `updated_at = max(now, current+1)`、名字拒绝零宽/BiDi/行分隔符。
+> **relay 同步日志按设备归属（schema v17）**：`log.device_id`（认证 actor）+ 索引
+> `log_device`，管理页「同步日志（最近 50 条）」显示设备名/短 id/kind/时间；`[req]`
+> 请求日志带 `device=<短 id>`；`/log` wire 响应不变。详见
+> `docs/adr/0028-device-profile-on-control-chain.md`。
+> **relay 传输 keep-alive（ADR 0030，2026-11-26）**：现场大差异同步反复
+> `TLS 握手失败（≈19.2s）`，根因是每个请求新建 TCP+TLS。`StdTcpTransport` 现对
+> GET/HEAD 复用单条 keep-alive 连接，按 Content-Length/chunked 分帧读响应；复用失败
+> 重连一次，连接/握手可重试错误重试一次（`Tls` 证书失败不重试）；POST/PUT 仍
+> `Connection: close`，wire/重试语义不变。回归：`http_transport::get_requests_reuse_*`、
+> `keep_alive_reconnects_*`、`chunked_response_*`；评审加固：响应体 32 MiB 硬上限、
+> 拒绝非法/冲突 `Content-Length`、跳过 `1xx`（拒绝 `101`）、空闲 45s 丢弃。详见
+> `docs/adr/0030-relay-http-keepalive.md`。
 > **同步分片并发预取（ADR 0029，2026-11-26）**：`fetch_object_inner` /
 > `verify_update_event` 先并发取分片（≤4，读路径 only），再串行验签/解密/落库；
 > 只有具体 `HttpRelayClient` 提供只读 fork（共享已刷新 bearer token，不共享控制链/

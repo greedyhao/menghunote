@@ -79,7 +79,7 @@ use crate::time::{Clock, SystemClock};
 /// 13 → 14：ADR 0016 §收件箱 B 的 relay 审批收件箱（`approval_jobs`/`approval_signatures`）。
 ///          **纯新增**两张租户表 + 索引，不改任何既有表/数据；收件箱只是协调记录，
 ///          不改控制链/门限，也不持有任何管理私钥。
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// relay_meta 中保存本实例 id 的键（cursor 的 `instance16`）。
 pub const META_INSTANCE_ID: &str = "instance_id";
@@ -242,6 +242,14 @@ pub fn apply_at(conn: &mut Connection, now: Option<i64>) -> Result<()> {
                 migrate_v14_to_v15(conn)?;
                 15
             }
+            15 => {
+                migrate_v15_to_v16(conn)?;
+                16
+            }
+            16 => {
+                migrate_v16_to_v17(conn)?;
+                17
+            }
             _ => return Err(Error::Invariant("unsupported relay schema version")),
         };
     }
@@ -318,6 +326,33 @@ fn infer_schema_version(conn: &Connection) -> Result<InferredVersion> {
             return Err(Error::Invariant(
                 "relay schema is ambiguous: v13 markers without the v12 shape",
             ));
+        }
+        if column_exists(conn, "log", "device_id")? {
+            return Ok(InferredVersion::Known(17));
+        }
+        let v15_markers = [
+            column_exists(conn, "devices", "display_name")?,
+            column_exists(conn, "devices", "profile_updated_at")?,
+        ];
+        let v16_markers = [
+            column_exists(conn, "vaults", "control_format")?,
+            column_exists(conn, "devices", "profile_signer")?,
+        ];
+        if v16_markers.iter().any(|marker| *marker) {
+            if !v16_markers.iter().all(|marker| *marker) {
+                return Err(Error::Invariant(
+                    "relay schema is ambiguous: partial v16 markers",
+                ));
+            }
+            return Ok(InferredVersion::Known(16));
+        }
+        if v15_markers.iter().any(|marker| *marker) {
+            if !v15_markers.iter().all(|marker| *marker) {
+                return Err(Error::Invariant(
+                    "relay schema is ambiguous: partial v15 markers",
+                ));
+            }
+            return Ok(InferredVersion::Known(15));
         }
         return Ok(InferredVersion::Known(if approval_jobs { 14 } else { 13 }));
     }
@@ -1114,6 +1149,69 @@ pub fn migrate_v13_to_v14_with_fault(
 
 /// v14 → v15：设备展示名（ADR 0028）。
 ///
+/// v15 → v16：`vaults.control_format`（1/2/3，权威格式门）与 `devices.profile_signer`。
+///
+/// - `control_format` 由 relay 在写入 profile 时单调推进；旧库按已有 profile 回填 2；
+/// - `profile_signer`：0=管理签名，1=设备自签（NULL=还没写过 profile）。
+fn migrate_v15_to_v16(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !column_exists(&tx, "vaults", "control_format")? {
+        tx.execute(
+            "ALTER TABLE vaults ADD COLUMN control_format INTEGER NOT NULL DEFAULT 1
+             CHECK(control_format >= 1)",
+            [],
+        )?;
+    }
+    if !column_exists(&tx, "devices", "profile_signer")? {
+        tx.execute(
+            "ALTER TABLE devices ADD COLUMN profile_signer INTEGER
+             CHECK(profile_signer IS NULL OR profile_signer IN (0, 1))",
+            [],
+        )?;
+    }
+    // v15 只有管理签名 profile；回填 2，避免升级后 /state 退回 1。
+    tx.execute(
+        "UPDATE vaults SET control_format = 2
+         WHERE control_format < 2
+           AND EXISTS (SELECT 1 FROM devices
+                       WHERE devices.vault_id = vaults.vault_id
+                         AND devices.profile_updated_at IS NOT NULL)",
+        [],
+    )?;
+    verify_migration(&tx)?;
+    tx.execute(
+        "UPDATE relay_meta SET value = ?1 WHERE key = ?2",
+        ("16".as_bytes(), META_SCHEMA_VERSION),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v16 → v17：`log.device_id`（认证设备归属）+ 按设备查询的索引。
+///
+/// 旧行无法回溯归属，保持 NULL；新追加由 `log::append` 从 auth context 写入。
+fn migrate_v16_to_v17(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !column_exists(&tx, "log", "device_id")? {
+        tx.execute(
+            "ALTER TABLE log ADD COLUMN device_id BLOB
+             CHECK(device_id IS NULL OR length(device_id) = 16)",
+            [],
+        )?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS log_device ON log(vault_id, device_id, relay_seq)",
+        [],
+    )?;
+    verify_migration(&tx)?;
+    tx.execute(
+        "UPDATE relay_meta SET value = ?1 WHERE key = ?2",
+        ("17".as_bytes(), META_SCHEMA_VERSION),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// 纯新增两列（旧行 NULL）：`devices.display_name`、`devices.profile_updated_at`。
 /// 与既有迁移一致，只做 `ALTER TABLE ADD COLUMN`，不重建表、不改数据。
 fn migrate_v14_to_v15(conn: &mut Connection) -> Result<()> {
@@ -1123,7 +1221,8 @@ fn migrate_v14_to_v15(conn: &mut Connection) -> Result<()> {
     }
     if !column_exists(&tx, "devices", "profile_updated_at")? {
         tx.execute(
-            "ALTER TABLE devices ADD COLUMN profile_updated_at INTEGER",
+            "ALTER TABLE devices ADD COLUMN profile_updated_at INTEGER
+             CHECK(profile_updated_at IS NULL OR profile_updated_at >= 1)",
             [],
         )?;
     }
@@ -1522,6 +1621,7 @@ const VAULTS_COLUMNS: &str = "  vault_id          BLOB PRIMARY KEY CHECK(length(
   upgrade_control_rev INTEGER CHECK(upgrade_control_rev IS NULL OR upgrade_control_rev >= 1),
   authz_state       TEXT NOT NULL DEFAULT 'legacy'
                     CHECK(authz_state IN ('legacy', 'active', 'recovery_only')),
+  control_format    INTEGER NOT NULL DEFAULT 1 CHECK(control_format >= 1),
   -- ADR 0015：旧 vault 一律 legacy/1/0；ACTIVE 必须有 V2 授权（policy + 恢复钥 +
   -- 指向真实控制提交的 upgrade rev）；RECOVERY_ONLY 只要求恢复钥（只许离线 Reset）。
   -- upgrade_control_rev 是复合 FK 到 control_commits(vault_id, rev)：不能指向不存在的提交。
@@ -1570,6 +1670,7 @@ CREATE TABLE IF NOT EXISTS vaults(
   upgrade_control_rev INTEGER CHECK(upgrade_control_rev IS NULL OR upgrade_control_rev >= 1),
   authz_state       TEXT NOT NULL DEFAULT 'legacy'
                     CHECK(authz_state IN ('legacy', 'active', 'recovery_only')),
+  control_format    INTEGER NOT NULL DEFAULT 1 CHECK(control_format >= 1),
   CHECK(
     (authz_state = 'legacy' AND authz_version = 1 AND authz_rev = 0 AND authority_rev = 0
      AND recovery_pub IS NULL AND policy_bytes IS NULL AND upgrade_control_rev IS NULL)
@@ -1756,6 +1857,7 @@ const TENANT_TABLES: &[(&str, &str, &[&str])] = &[
   last_seen             INTEGER,
   display_name          TEXT,
   profile_updated_at    INTEGER CHECK(profile_updated_at IS NULL OR profile_updated_at >= 1),
+  profile_signer        INTEGER CHECK(profile_signer IS NULL OR profile_signer IN (0, 1)),
   approval_control_rev  INTEGER CHECK(approval_control_rev IS NULL OR approval_control_rev >= 1),
   issued_authz_rev      INTEGER CHECK(issued_authz_rev IS NULL OR issued_authz_rev >= 0),
   PRIMARY KEY(vault_id, device_id),
@@ -1949,6 +2051,7 @@ const TENANT_TABLES: &[(&str, &str, &[&str])] = &[
   kind       TEXT NOT NULL CHECK(kind IN('update','asset','checkpoint','control')),
   object_id  BLOB CHECK(object_id IS NULL OR length(object_id) = 32),
   epoch      INTEGER NOT NULL CHECK(epoch > 0),
+  device_id  BLOB CHECK(device_id IS NULL OR length(device_id) = 16),
   event      BLOB NOT NULL,
   signature  BLOB,
   created_at INTEGER NOT NULL,
@@ -2308,6 +2411,8 @@ pub(crate) fn render_ddl() -> String {
         out.push_str(&template.replace("{table}", name));
     }
     out.push_str(INDEXES);
+    // v17：`log.device_id` 的按设备查询索引（旧迁移路径不跑 INDEXES，见 v16→v17）。
+    out.push_str("CREATE INDEX IF NOT EXISTS log_device ON log(vault_id, device_id, relay_seq);\n");
     // schema 14 收件箱索引（表已在 TENANT_TABLES 末尾建好）。
     out.push_str(APPROVAL_INDEXES);
     out

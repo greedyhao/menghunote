@@ -702,12 +702,19 @@ hash（短）；「复制安全指纹」给**完整公开值**（不含 token/�
 
 ### 3.3 设备改名（ADR 0028）
 
-- **relay 先升级到 schema v15**（`devices.display_name`/`profile_updated_at`）；旧客户端
-  replay 到 `device.profile` 会 fail-stop，因此所有设备随后一起升级。
-- 管理设备：设置 →「同步」→ 设备列表 → 目标行「改名…」→ 输入 1–64 个可见字符 →
-  「保存」（Enter 同提交）。成功后另一端刷新设备列表、relay 管理页 vault 详情「设备」
-  表都能看到名字；旧 `updated_at` 重放会被 relay 以 409 拒绝。
-- 名字是公开元数据：不要填 token/恢复码/密钥；Join 设备（无管理密钥）不显示改名入口。
+- **relay 先升级到 schema v16**（v15 设备名两列 + `profile_signer`/`control_format`）；
+  旧客户端 replay 到 `device.profile.self` 会 fail-stop，因此所有设备随后一起升级。
+- **改名不需要审批**：任何 active 设备**只能改自己**的名字（Join 设备用设备自签
+  `device.profile.self`；管理设备改自己可用管理签名 `device.profile`）；**管理设备也不能改其它设备**。
+  设置 →「同步」→ 设备列表 → 目标行「改名…」→ 输入 1–64 个可见字符 →「保存」
+  （Enter 同提交）。成功后另一端刷新设备列表、relay 管理页 vault 详情「设备」表都能
+  看到名字；旧 `updated_at` 重放会被 relay 以 409 拒绝。
+- 只有**本机**行出现「改名…」；其它设备行没有改名入口（管理设备也一样）。
+- 名字是公开元数据：不要填 token/恢复码/密钥。
+- relay 管理页 vault 详情新增「同步日志（最近 50 条）」：`relay_seq / 设备（名字 + 短 id）/
+  kind / 时间`；设备归属来自 schema v17 `log.device_id`，旧记录显示「—（旧记录/控制事件）」。
+  这样在 relay 上可以直接按设备名看同步事件，不再只有设备列表。relay 进程的
+  `[req]` 行也带 `device=<短 id>`（无设备路由为 `-`），可直接 grep 某台设备的请求。
 
 ### 4. 启动 pending 对账
 

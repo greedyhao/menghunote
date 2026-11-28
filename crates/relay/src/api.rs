@@ -647,7 +647,8 @@ fn require_device_face(
     face: ApiFace,
 ) -> Result<AuthContext> {
     let ctx = authenticate_face(state, headers, scope, face)?;
-    ctx.device_id()?;
+    let device = ctx.device_id()?;
+    crate::request_log::set_device(device);
     Ok(ctx)
 }
 
@@ -2973,18 +2974,35 @@ async fn put_device_profile(
 ) -> Result<Response> {
     state.check_v2_data_rate(face)?;
     let vault_id = parse_id16(&vault_id)?;
-    // 只要求"已鉴权的设备"（任何 active 设备都能提交，但必须持有管理密钥才能签名；
-    // 签名本身由下面的专用域验签保证）。
-    let _actor = require_device_face(&state, &headers, vault_id.into(), face)?;
+    // 只要求"已鉴权的 active 设备"：无论管理签名还是设备自签，都**只能改自己**
+    // （actor == target）；管理设备也不能改其它设备的名字。
+    let actor = require_device_face(&state, &headers, vault_id.into(), face)?;
+    let actor_device = actor.device_id()?;
     let fields = parse_body(&state, &body)?;
     let profile_bytes = wire::bytes_field(&fields, 0)?;
     let signature = wire::bytes_field(&fields, 1)?;
     let request_id = wire::id16_field(&fields, 2)?;
     let expected_control_rev = wire::uint_field(&fields, 3)?;
+    // 0=管理签名（可改任意 active 设备），1=设备自签（只能改自己）。缺省 0 兼容旧客户端。
+    let signer = wire::opt_uint_field(&fields, 4)?.unwrap_or(0);
+    if signer > 1 {
+        return Err(Error::api(ErrorCode::InvalidRequest));
+    }
     let profile = proto::DeviceProfileV1::decode(&profile_bytes)
         .map_err(|_| Error::api(ErrorCode::InvalidRequest))?;
     if profile.vault_id != vault_id {
         return Err(Error::api(ErrorCode::InvalidRequest));
+    }
+    // 验签、控制链落库、去重摘要必须使用**同一份规范字节**。解码器当前严格，
+    // 但这是跨 crate 边界，不能把"客户端原始字节 == profile.encode()"当成隐含前提。
+    let canonical = profile
+        .encode()
+        .map_err(|_| Error::api(ErrorCode::InvalidRequest))?;
+    if canonical != profile_bytes {
+        return Err(Error::api(ErrorCode::InvalidRequest));
+    }
+    if profile.device_id != actor_device {
+        return Err(Error::api(ErrorCode::Forbidden));
     }
     let hook = state.hook.clone();
     let outcome = state
@@ -2993,19 +3011,73 @@ async fn put_device_profile(
             let instance_id = vault::load(conn)?.instance_id;
             let manager_pub = vault::manager_pubkey(conn)?
                 .ok_or_else(|| Error::api(ErrorCode::ManagementRequired))?;
-            let check = SignatureCheck {
-                domain: SignDomain::DeviceProfile,
-                vault_id: &vault_id,
-                device_id: None,
-                public_key: &manager_pub,
-                message: &profile_bytes,
-                signature: &signature,
-                expect: &Expectation::DeviceProfile {
-                    instance_id: &instance_id,
-                    profile: &profile,
-                },
+            if signer == 1 {
+                // 设备自签：用目标设备自己的 Ed25519 公钥验签；设备行不存在/未 active
+                // 在下方统一返回 Forbidden，这里先取出公钥。
+                let device_pk: Option<Vec<u8>> = conn
+                    .prepare(
+                        "SELECT sign_pk FROM devices \
+                         WHERE device_id = ?1 AND vault_id = ?2",
+                    )?
+                    .query_row(
+                        (profile.device_id.as_slice(), conn.scope().as_slice()),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let device_pk: [u8; 32] = device_pk
+                    .ok_or_else(|| Error::api(ErrorCode::Forbidden))?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invariant("devices.sign_pk"))?;
+                let check = SignatureCheck {
+                    domain: SignDomain::DeviceProfileSelf,
+                    vault_id: &vault_id,
+                    device_id: Some(&profile.device_id),
+                    public_key: &device_pk,
+                    message: &canonical,
+                    signature: &signature,
+                    expect: &Expectation::DeviceProfileSelf {
+                        instance_id: &instance_id,
+                        profile: &profile,
+                    },
+                };
+                require_signature(hook.as_ref(), &check, ErrorCode::Forbidden)?;
+            } else {
+                let check = SignatureCheck {
+                    domain: SignDomain::DeviceProfile,
+                    vault_id: &vault_id,
+                    device_id: None,
+                    public_key: &manager_pub,
+                    message: &canonical,
+                    signature: &signature,
+                    expect: &Expectation::DeviceProfile {
+                        instance_id: &instance_id,
+                        profile: &profile,
+                    },
+                };
+                require_signature(hook.as_ref(), &check, ErrorCode::ManagementRequired)?;
+            }
+            let dedup_scope = if signer == 1 {
+                "device-profile-self"
+            } else {
+                "device-profile"
             };
-            require_signature(hook.as_ref(), &check, ErrorCode::ManagementRequired)?;
+
+            // 幂等查询必须在 CAS/updated_at 之前：同 request_id 重放时 control_rev 与
+            // profile_updated_at 都已推进，先查 CAS 会把**已成功**的请求误报 409，
+            // 客户端/代理的重试永远拿不到原响应。
+            // 幂等：request_id + (profile||signature) 摘要；同 id 不同 body → IdConflict。
+            let mut hash_input = canonical.clone();
+            hash_input.extend_from_slice(&signature);
+            let request_hash = sha256(&hash_input);
+            if let Some((stored, response)) =
+                management::lookup(conn, dedup_scope, &request_id)?
+            {
+                if stored != request_hash {
+                    return Err(Error::api(ErrorCode::IdConflict));
+                }
+                return Ok(ManagedOutcome::Replayed(response));
+            }
 
             // 目标设备必须是该 vault 的 active 设备（不能给不存在/已吊销设备写名字）。
             let status: Option<String> = conn
@@ -3038,19 +3110,6 @@ async fn put_device_profile(
                 return Err(Error::api(ErrorCode::CasConflict));
             }
 
-            // 幂等：request_id + (profile||signature) 摘要；同 id 不同 body → IdConflict。
-            let mut hash_input = profile_bytes.clone();
-            hash_input.extend_from_slice(&signature);
-            let request_hash = sha256(&hash_input);
-            if let Some((stored, response)) =
-                management::lookup(conn, "device-profile", &request_id)?
-            {
-                if stored != request_hash {
-                    return Err(Error::api(ErrorCode::IdConflict));
-                }
-                return Ok(ManagedOutcome::Replayed(response));
-            }
-
             let manager_rev: i64 = conn.query_row(
                 "SELECT MAX(rev) FROM manager_keys WHERE vault_id = ?1",
                 [conn.scope().as_slice()],
@@ -3062,24 +3121,35 @@ async fn put_device_profile(
                 conn,
                 clock.now_secs(),
                 &control::SignedControlRecord {
-                    kind: control::ControlKind::DeviceProfile,
+                    kind: if signer == 1 {
+                        control::ControlKind::DeviceProfileSelf
+                    } else {
+                        control::ControlKind::DeviceProfile
+                    },
                     request_id,
                     manager_rev,
                     expected_control_rev,
-                    signed_body: profile_bytes.clone(),
+                    signed_body: canonical.clone(),
                     signature: signature.clone(),
                     event: None,
                 },
             )?;
             conn.execute(
-                "UPDATE devices SET display_name = ?1, profile_updated_at = ?2 \
-                 WHERE device_id = ?3 AND vault_id = ?4",
+                "UPDATE devices SET display_name = ?1, profile_updated_at = ?2, \
+                 profile_signer = ?3 WHERE device_id = ?4 AND vault_id = ?5",
                 (
                     profile.name.clone(),
                     updated_at,
+                    i64::try_from(signer).map_err(|_| Error::Invariant("profile signer"))?,
                     profile.device_id.as_slice(),
                     conn.scope().as_slice(),
                 ),
+            )?;
+            // 控制链格式单调推进：2=管理签名，3=设备自签；只进不退。
+            conn.execute(
+                "UPDATE vaults SET control_format = MAX(control_format, ?1) \
+                 WHERE vault_id = ?2",
+                (if signer == 1 { 3 } else { 2 }, conn.scope().as_slice()),
             )?;
             let response = vec![(0, wire::uint(rev))];
             let encoded = wire::encode(response.clone())?;
@@ -3088,7 +3158,7 @@ async fn put_device_profile(
                  VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
                 (
                     conn.scope().as_slice(),
-                    "device-profile",
+                    dedup_scope,
                     request_id.as_slice(),
                     request_hash.as_slice(),
                     encoded.as_slice(),

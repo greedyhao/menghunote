@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 
 use crate::cursor::{self, Cursor, CursorKey};
 use crate::error::{ApiError, Error, ErrorCode, Result};
-use crate::ids::{be64, Hash32};
+use crate::ids::{be64, Hash32, Id16};
 use crate::scope::ScopeConn;
 use crate::vault::Vault;
 
@@ -70,12 +70,14 @@ pub struct LogPage {
 }
 
 /// 追加一条日志并分配 `relay_seq`（**同一写事务内**调用）。
+#[allow(clippy::too_many_arguments)]
 pub fn append(
     conn: &ScopeConn,
     now: i64,
     kind: LogKind,
     object_id: Option<&Hash32>,
     epoch: u64,
+    device_id: &Id16,
     event: &[u8],
     signature: Option<&[u8]>,
 ) -> Result<u64> {
@@ -90,15 +92,16 @@ pub fn append(
         .ok_or(Error::Invariant("relay_seq overflow"))?;
     let next_i64 = i64::try_from(next).map_err(|_| Error::Invariant("relay_seq overflow"))?;
     conn.execute(
-        "INSERT INTO log(vault_id, relay_seq, kind, object_id, epoch, event, signature,
-                         created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO log(vault_id, relay_seq, kind, object_id, epoch, device_id, event,
+                         signature, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         (
             conn.scope().as_slice(),
             next_i64,
             kind.as_str(),
             object_id.map(|id| id.as_slice()),
             i64::try_from(epoch).map_err(|_| Error::Invariant("epoch overflow"))?,
+            device_id.as_slice(),
             event,
             signature,
             now,

@@ -878,11 +878,8 @@ impl DevLocalRunner {
         let vault = self.open_vault()?;
         let context = self.relay_context()?;
         let identity = self.load_identity()?;
-        if identity.manager_seed.is_none() {
-            return Err(
-                "修改设备名被拒绝：本机没有管理密钥（Join 设备）；请用 Create 设备或最新恢复码"
-                    .to_owned(),
-            );
+        if target != identity.device_id {
+            return Err("修改设备名被拒绝：只能修改本机名字，不能修改其它设备的名字".to_owned());
         }
         let name = name.trim().to_owned();
         let chars = name.chars().count();

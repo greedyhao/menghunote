@@ -25,7 +25,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -209,7 +209,6 @@ struct ParsedUrl {
 /// 3. **整次请求**（[`StdTcpTransport::with_request_deadline`]）：`send` 的总预算，覆盖
 ///    重定向的各跳、连接与全部读写；每跳的 socket 超时取 `min(剩余预算, 读写超时)`，
 ///    预算耗尽立即返回 [`SyncError::Transport`]。
-#[derive(Clone)]
 pub struct StdTcpTransport {
     scheme: Scheme,
     host: String,
@@ -223,6 +222,80 @@ pub struct StdTcpTransport {
     policy: TransportPolicy,
     extra_roots: Vec<CertificateDer<'static>>,
     tls_config: Option<Arc<ClientConfig>>,
+    /// 空闲的 keep-alive 连接（仅 GET/HEAD 复用；克隆体各自持有空池）。
+    ///
+    /// 大同步会给 relay 发成百上千次请求；每次新建 TCP+TLS 在当前部署上会触发
+    /// 握手排队/超时（现场约 19s 的 `relay TLS 读写超时`）。复用连接后同一对象
+    /// 的分片/状态/控制请求共享一条 TLS 通道，握手次数从 O(请求数) 降到 O(轮次)。
+    pool: Arc<Mutex<Option<(PooledStream, Instant)>>>,
+}
+
+/// 一条可复用的连接（明文或 TLS）。
+enum PooledStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl PooledStream {
+    fn set_timeouts(&self, timeout: Duration) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))
+            }
+            Self::Tls(stream) => {
+                stream.sock.set_read_timeout(Some(timeout))?;
+                stream.sock.set_write_timeout(Some(timeout))
+            }
+        }
+    }
+
+    const fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+}
+
+impl Read for PooledStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for PooledStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+impl Clone for StdTcpTransport {
+    fn clone(&self) -> Self {
+        Self {
+            scheme: self.scheme,
+            host: self.host.clone(),
+            port: self.port,
+            timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
+            request_deadline: self.request_deadline,
+            policy: self.policy,
+            extra_roots: self.extra_roots.clone(),
+            tls_config: self.tls_config.clone(),
+            // 并发预取的每个 fork 各自独立一条连接，避免共享池把并发退化成串行。
+            pool: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl StdTcpTransport {
@@ -300,6 +373,7 @@ impl StdTcpTransport {
             policy,
             extra_roots: Vec::new(),
             tls_config: None,
+            pool: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -471,6 +545,78 @@ impl StdTcpTransport {
                 io_timeout.as_secs_f64() * 1000.0
             ),
         );
+        let host_header = self.host_header();
+        // 只对幂等的 GET/HEAD 复用连接：POST/PUT 的失败重放语义由上层 request_id 去重，
+        // 传输层不替它们做隐式重试。
+        let reusable = matches!(request.method, "GET" | "HEAD");
+
+        if reusable {
+            // 先取出 guard 再进入分支：`if let` 的临时 guard 会活到整个块结束，
+            // 块内再 `lock()` 存储会自锁。
+            let pooled = self.pool.lock().expect("transport pool").take();
+            if let Some((mut pooled, idle_since)) = pooled {
+                if idle_since.elapsed() >= KEEP_ALIVE_IDLE_TIMEOUT {
+                    trace::info("http", "keep-alive 空闲超过 45s，丢弃并新建连接");
+                } else if pooled.set_timeouts(io_timeout).is_ok() {
+                    trace::info("http", "复用 keep-alive 连接");
+                    match round_trip(&mut pooled, request, &host_header) {
+                        Ok((parsed, keep)) => {
+                            if keep {
+                                *self.pool.lock().expect("transport pool") =
+                                    Some((pooled, Instant::now()));
+                            }
+                            trace_http_response(started, &parsed);
+                            return Ok(parsed);
+                        }
+                        Err(error) => {
+                            // 空闲连接被对端/中间设备关掉是正常竞态：丢弃后重建一次。
+                            trace::warn(
+                                "http",
+                                format!("keep-alive 复用失败，重建连接重试一次：{error}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut connection = self.open_connection(deadline, io_timeout)?;
+        let (parsed, keep) = round_trip(&mut connection, request, &host_header)?;
+        if keep && reusable {
+            *self.pool.lock().expect("transport pool") = Some((connection, Instant::now()));
+        }
+        trace_http_response(started, &parsed);
+        Ok(parsed)
+    }
+
+    /// 新建一条连接并完成 TLS 握手（明文则直接返回）。
+    ///
+    /// 对**可重试**的连接/握手失败（`Transport` / `TlsHandshake`，例如入口排队导致的
+    /// 握手超时）重试一次新连接；`Tls`（本地证书校验失败）绝不重试。
+    fn open_connection(
+        &mut self,
+        deadline: Option<Instant>,
+        io_timeout: Duration,
+    ) -> Result<PooledStream, SyncError> {
+        match self.open_connection_once(deadline, io_timeout) {
+            Ok(stream) => Ok(stream),
+            Err(SyncError::Transport(message)) => {
+                trace::warn("http", format!("连接失败，重试一次：{message}"));
+                self.open_connection_once(deadline, io_timeout)
+            }
+            Err(SyncError::TlsHandshake(message)) => {
+                trace::warn("http", format!("TLS 握手失败，重试一次：{message}"));
+                self.open_connection_once(deadline, io_timeout)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_connection_once(
+        &mut self,
+        deadline: Option<Instant>,
+        io_timeout: Duration,
+    ) -> Result<PooledStream, SyncError> {
         let stream = self.connect(deadline)?;
         if let Err(error) = stream.set_read_timeout(Some(io_timeout)) {
             trace::error("http", format!("设置读超时失败：{error}"));
@@ -480,46 +626,8 @@ impl StdTcpTransport {
             trace::error("http", format!("设置写超时失败：{error}"));
             return Err(SyncError::Transport("设置写超时失败"));
         }
-        let host_header = self.host_header();
-        let raw = match self.scheme {
-            Scheme::Http => {
-                let mut stream = stream;
-                let write_started = Instant::now();
-                if let Err(error) = write_request(&mut stream, request, &host_header) {
-                    trace::error(
-                        "http",
-                        format!(
-                            "写请求失败（{:.1}ms）：{error}",
-                            write_started.elapsed().as_secs_f64() * 1000.0
-                        ),
-                    );
-                    return Err(SyncError::Transport("写请求失败"));
-                }
-                let read_started = Instant::now();
-                match read_plain_response(&mut stream) {
-                    Ok(raw) => {
-                        trace::info(
-                            "http",
-                            format!(
-                                "明文响应 {}B（{:.1}ms）",
-                                raw.len(),
-                                read_started.elapsed().as_secs_f64() * 1000.0
-                            ),
-                        );
-                        raw
-                    }
-                    Err(error) => {
-                        trace::error(
-                            "http",
-                            format!(
-                                "读响应失败/被截断（{:.1}ms）：{error}",
-                                read_started.elapsed().as_secs_f64() * 1000.0
-                            ),
-                        );
-                        return Err(SyncError::Transport("读响应失败/被截断"));
-                    }
-                }
-            }
+        match self.scheme {
+            Scheme::Http => Ok(PooledStream::Plain(stream)),
             Scheme::Https => {
                 let config = self.tls_config()?;
                 let server_name = ServerName::try_from(self.host.clone()).map_err(|_| {
@@ -548,68 +656,7 @@ impl StdTcpTransport {
                         handshake_started.elapsed().as_secs_f64() * 1000.0
                     ),
                 );
-                let write_started = Instant::now();
-                if let Err(err) = write_request(&mut tls, request, &host_header) {
-                    trace::error("http", format!("TLS 写请求底层错误：{err}"));
-                    let mapped = map_tls_io(err);
-                    trace::error(
-                        "http",
-                        format!(
-                            "TLS 写请求失败（{:.1}ms）：{mapped}",
-                            write_started.elapsed().as_secs_f64() * 1000.0
-                        ),
-                    );
-                    return Err(mapped);
-                }
-                let read_started = Instant::now();
-                match read_tls_response(&mut tls) {
-                    Ok(raw) => {
-                        trace::info(
-                            "http",
-                            format!(
-                                "TLS 响应 {}B（{:.1}ms）",
-                                raw.len(),
-                                read_started.elapsed().as_secs_f64() * 1000.0
-                            ),
-                        );
-                        raw
-                    }
-                    Err(error) => {
-                        trace::error(
-                            "http",
-                            format!(
-                                "TLS 读响应失败（{:.1}ms）：{error}",
-                                read_started.elapsed().as_secs_f64() * 1000.0
-                            ),
-                        );
-                        return Err(error);
-                    }
-                }
-            }
-        };
-        match parse_raw_response(&raw) {
-            Ok(parsed) => {
-                trace::info(
-                    "http",
-                    format!(
-                        "HTTP {} body={}B（总 {:.1}ms）",
-                        parsed.status,
-                        parsed.body.len(),
-                        started.elapsed().as_secs_f64() * 1000.0
-                    ),
-                );
-                Ok(parsed)
-            }
-            Err(error) => {
-                trace::error(
-                    "http",
-                    format!(
-                        "解析响应失败（{}B，总 {:.1}ms）：{error}",
-                        raw.len(),
-                        started.elapsed().as_secs_f64() * 1000.0
-                    ),
-                );
-                Err(error)
+                Ok(PooledStream::Tls(Box::new(tls)))
             }
         }
     }
@@ -765,9 +812,11 @@ fn write_request<W: Write>(
     stream: &mut W,
     request: &HttpRequest,
     host_header: &str,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "{} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {connection}\r\nContent-Length: {}\r\n",
         request.method,
         request.path,
         request.body.len()
@@ -789,31 +838,6 @@ fn write_request<W: Write>(
     stream.write_all(head.as_bytes())?;
     stream.write_all(&request.body)?;
     stream.flush()
-}
-
-fn read_plain_response<S: Read>(stream: &mut S) -> std::io::Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    Ok(raw)
-}
-
-/// 读 TLS 响应体。
-///
-/// 部分 TLS 端点/反向代理不发 `close_notify` 就关闭 TCP；只要已经收到字节就按 EOF 处理，
-/// 响应完整性由 [`parse_raw_response`] 的 `Content-Length` 校验兜底，避免把合法响应误判成截断。
-fn read_tls_response<S: Read>(stream: &mut S) -> Result<Vec<u8>, SyncError> {
-    let mut raw = Vec::new();
-    match stream.read_to_end(&mut raw) {
-        Ok(_) => Ok(raw),
-        Err(err) if err.kind() == ErrorKind::UnexpectedEof && !raw.is_empty() => Ok(raw),
-        Err(err) => {
-            trace::error(
-                "http",
-                format!("TLS 读响应底层错误（已读 {}B）：{err}", raw.len()),
-            );
-            Err(map_tls_io(err))
-        }
-    }
 }
 
 /// 把 rustls 的 IO 错误拆成三类（分类决定上层是退避重试还是安全暂停）：
@@ -864,6 +888,304 @@ fn rustls_cause(error: &std::io::Error) -> Option<&rustls::Error> {
     None
 }
 
+fn trace_http_response(started: Instant, parsed: &RawResponse) {
+    trace::info(
+        "http",
+        format!(
+            "HTTP {} body={}B（总 {:.1}ms）",
+            parsed.status,
+            parsed.body.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+}
+
+fn map_stream_error(
+    stream: &PooledStream,
+    error: std::io::Error,
+    context: &'static str,
+) -> SyncError {
+    if stream.is_tls() {
+        map_tls_io(error)
+    } else {
+        trace::error("http", format!("{context}：{error}"));
+        SyncError::Transport(context)
+    }
+}
+
+/// 写请求并读完整响应；返回 `(响应, 是否可复用连接)`。
+fn round_trip(
+    stream: &mut PooledStream,
+    request: &HttpRequest,
+    host_header: &str,
+) -> Result<(RawResponse, bool), SyncError> {
+    // 只有幂等的 GET/HEAD 才协商 keep-alive；写请求一律 close，避免传输层隐式重放。
+    let keep_alive = matches!(request.method, "GET" | "HEAD");
+    if let Err(error) = write_request(stream, request, host_header, keep_alive) {
+        let mapped = map_stream_error(stream, error, "写请求失败");
+        trace::error("http", format!("写请求失败：{mapped}"));
+        return Err(mapped);
+    }
+    read_framed_response(stream, request.method == "HEAD")
+}
+
+/// 按 HTTP/1.1 分帧读响应：Content-Length / chunked / 无长度（读到 EOF，连接不可复用）。
+/// 单次 HTTP 响应体硬上限（含 chunked 累计）。
+///
+/// 合法响应最大是单个对象分片（`MAX_ASSET_ENVELOPE`/`MAX_PART_CIPHERTEXT`，远小于
+/// 此值）或一页 `/log`；32 MiB 给未来留余量，同时保证恶意 `Content-Length`/
+/// chunk 声明不会在分配时 OOM。
+const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
+/// 空闲连接复用上限：低于常见反向代理 60–75s 的 idle timeout，避免每次空闲后
+/// 先打一次"复用失败"再重连。
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// 允许的 `1xx` 中间响应数量上限（防无限 Early Hints）。
+const MAX_INFORMATIONAL_RESPONSES: usize = 8;
+/// chunked trailer 行数/字节上限（防无限 trailer 挂死）。
+const MAX_TRAILER_LINES: usize = 64;
+const MAX_TRAILER_BYTES: usize = 8 * 1024;
+
+struct ParsedHead {
+    version: String,
+    status: u16,
+    content_length: Option<usize>,
+    chunked: bool,
+    close: bool,
+    location: Option<String>,
+}
+
+fn parse_response_head(head: &[u8]) -> Result<ParsedHead, SyncError> {
+    let text = std::str::from_utf8(head).map_err(|_| SyncError::Transport("响应头不是 ASCII"))?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().ok_or(SyncError::Transport("缺少状态行"))?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().ok_or(SyncError::Transport("状态行非法"))?;
+    if !version.starts_with("HTTP/") {
+        return Err(SyncError::Transport("状态行协议版本非法"));
+    }
+    let status = parts
+        .next()
+        .ok_or(SyncError::Transport("状态行非法"))?
+        .parse::<u16>()
+        .map_err(|_| SyncError::Transport("状态码非法"))?;
+    if !(100..=999).contains(&status) {
+        return Err(SyncError::Transport("状态码越界"));
+    }
+    let mut content_lengths: Vec<usize> = Vec::new();
+    let mut transfer_codings: Vec<String> = Vec::new();
+    let mut close = false;
+    let mut location = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(SyncError::Transport("响应头缺少冒号"));
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-length" => {
+                let length = value
+                    .parse::<usize>()
+                    .map_err(|_| SyncError::Transport("Content-Length 非法"))?;
+                content_lengths.push(length);
+            }
+            "transfer-encoding" => {
+                for token in value.split(',') {
+                    let token = token.trim().to_ascii_lowercase();
+                    if !token.is_empty() {
+                        transfer_codings.push(token);
+                    }
+                }
+            }
+            "connection" => {
+                close |= value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"));
+            }
+            "location" => location = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    let content_length = match content_lengths.as_slice() {
+        [] => None,
+        [length] => Some(*length),
+        [first, rest @ ..] if rest.iter().all(|other| other == first) => Some(*first),
+        _ => return Err(SyncError::Transport("Content-Length 冲突")),
+    };
+    let chunked = if transfer_codings.is_empty() {
+        false
+    } else if transfer_codings.len() == 1 && transfer_codings[0] == "chunked" {
+        true
+    } else {
+        return Err(SyncError::Transport("不支持的 Transfer-Encoding"));
+    };
+    if chunked && content_length.is_some() {
+        return Err(SyncError::Transport(
+            "响应同时含 Content-Length 与 chunked（拒绝以消除请求走私歧义）",
+        ));
+    }
+    Ok(ParsedHead {
+        version: version.to_owned(),
+        status,
+        content_length,
+        chunked,
+        close,
+        location,
+    })
+}
+
+/// 按 HTTP/1.1 分帧读响应：Content-Length / chunked / 无长度（读到 EOF，连接不可复用）。
+fn read_framed_response(
+    stream: &mut PooledStream,
+    head_request: bool,
+) -> Result<(RawResponse, bool), SyncError> {
+    let mut informational = 0usize;
+    let parsed = loop {
+        let head = read_response_head(stream)?;
+        let parsed = parse_response_head(&head)?;
+        if parsed.status == 101 {
+            return Err(SyncError::Transport("不支持 101 协议升级"));
+        }
+        if parsed.status < 200 {
+            informational += 1;
+            if informational > MAX_INFORMATIONAL_RESPONSES {
+                return Err(SyncError::Transport("1xx 中间响应过多"));
+            }
+            // 1xx 没有 body：丢弃并继续读最终响应头，绝不把连接放回池中。
+            continue;
+        }
+        break parsed;
+    };
+
+    let no_body = head_request || matches!(parsed.status, 204 | 304);
+    let (body, framed) = if no_body {
+        (Vec::new(), true)
+    } else if parsed.chunked {
+        (read_chunked_body(stream)?, true)
+    } else if let Some(length) = parsed.content_length {
+        if length > MAX_RESPONSE_BODY {
+            return Err(SyncError::Transport("响应体超过 32MiB 上限"));
+        }
+        let mut body = vec![0u8; length];
+        stream
+            .read_exact(&mut body)
+            .map_err(|error| map_stream_error(stream, error, "读响应失败/被截断"))?;
+        (body, true)
+    } else {
+        // 无长度：服务端必须关闭连接；用 `take` 防止无限增长。
+        let mut body = Vec::new();
+        let result = {
+            let mut limited = (&mut *stream).take((MAX_RESPONSE_BODY + 1) as u64);
+            limited.read_to_end(&mut body)
+        };
+        result.map_err(|error| map_stream_error(stream, error, "读响应失败/被截断"))?;
+        if body.len() > MAX_RESPONSE_BODY {
+            return Err(SyncError::Transport("响应体超过 32MiB 上限"));
+        }
+        (body, false)
+    };
+    // HTTP/1.0 默认不保持；只有明确 `Connection: keep-alive` 才复用，这里保守不复用。
+    let keep = framed && parsed.version != "HTTP/1.0" && !parsed.close;
+    Ok((
+        RawResponse {
+            status: parsed.status,
+            location: parsed.location,
+            body,
+        },
+        keep,
+    ))
+}
+
+fn read_response_head(stream: &mut PooledStream) -> Result<Vec<u8>, SyncError> {
+    const MAX_HEAD: usize = 64 * 1024;
+    let mut head = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        let read = stream
+            .read(&mut byte)
+            .map_err(|error| map_stream_error(stream, error, "读响应头失败"))?;
+        if read == 0 {
+            return Err(SyncError::Transport("relay 在响应头完成前关闭连接"));
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(head);
+        }
+        if head.len() > MAX_HEAD {
+            return Err(SyncError::Transport("响应头超过 64KiB 上限"));
+        }
+    }
+}
+
+fn read_chunked_body(stream: &mut PooledStream) -> Result<Vec<u8>, SyncError> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_ascii_line(stream)?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| SyncError::Transport("chunked 分片长度非法"))?;
+        if size == 0 {
+            let mut trailer_lines = 0usize;
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = read_ascii_line(stream)?;
+                trailer_lines += 1;
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                if trailer_lines > MAX_TRAILER_LINES || trailer_bytes > MAX_TRAILER_BYTES {
+                    return Err(SyncError::Transport("chunked trailer 超过上限"));
+                }
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+        if size > MAX_RESPONSE_BODY || body.len().saturating_add(size) > MAX_RESPONSE_BODY {
+            return Err(SyncError::Transport("chunked 响应体超过 32MiB 上限"));
+        }
+        let mut chunk = vec![0u8; size];
+        stream
+            .read_exact(&mut chunk)
+            .map_err(|error| map_stream_error(stream, error, "读 chunked 分片失败"))?;
+        body.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        stream
+            .read_exact(&mut crlf)
+            .map_err(|error| map_stream_error(stream, error, "读 chunked 分片失败"))?;
+        if &crlf != b"\r\n" {
+            return Err(SyncError::Transport("chunked 分片缺少 CRLF"));
+        }
+    }
+}
+
+fn read_ascii_line(stream: &mut PooledStream) -> Result<String, SyncError> {
+    const MAX_LINE: usize = 8 * 1024;
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        let read = stream
+            .read(&mut byte)
+            .map_err(|error| map_stream_error(stream, error, "读 chunked 行失败"))?;
+        if read == 0 {
+            return Err(SyncError::Transport("chunked 响应提前结束"));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_LINE {
+            return Err(SyncError::Transport("chunked 行超过 8KiB 上限"));
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line).map_err(|_| SyncError::Transport("chunked 行不是 ASCII"))
+}
+
+#[cfg(test)]
 fn parse_raw_response(raw: &[u8]) -> Result<RawResponse, SyncError> {
     let split = raw
         .windows(4)
@@ -1429,5 +1751,270 @@ mod tests {
         assert!(parse_raw_response(raw).is_err(), "chunked 不支持");
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcdef";
         assert_eq!(parse_raw_response(raw).expect("按长度截断").body, b"abcde");
+    }
+
+    // ---------------------------------------------------------------- keep-alive
+
+    fn read_request(stream: &mut std::net::TcpStream) {
+        let mut head = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte).expect("读请求头");
+            assert_ne!(read, 0, "客户端提前关闭");
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8(head).expect("请求头 ASCII");
+        let length = text
+            .lines()
+            .find_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        if length > 0 {
+            stream.read_exact(&mut body).expect("读请求体");
+        }
+    }
+
+    fn write_response(stream: &mut std::net::TcpStream, body: &[u8], keep_alive: bool) {
+        let connection = if keep_alive { "keep-alive" } else { "close" };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
+            body.len()
+        )
+        .expect("写响应头");
+        stream.write_all(body).expect("写响应体");
+        stream.flush().expect("flush");
+    }
+
+    fn get(path: &str) -> HttpRequest {
+        HttpRequest {
+            method: "GET",
+            path: path.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn get_requests_reuse_one_keep_alive_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            for index in 0..2 {
+                read_request(&mut stream);
+                write_response(&mut stream, format!("resp{index}").as_bytes(), true);
+            }
+            // 等客户端关闭，避免服务端先 drop 造成竞态。
+            let mut buffer = [0u8; 16];
+            let _ = stream.read(&mut buffer);
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        let first = transport.send(&get("/a")).expect("第一次 GET");
+        let second = transport.send(&get("/b")).expect("第二次 GET");
+        assert_eq!(first.body, b"resp0");
+        assert_eq!(second.body, b"resp1");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "两次 GET 必须复用同一条 TCP 连接"
+        );
+        drop(transport);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn keep_alive_reconnects_when_server_closes_the_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut stream);
+                write_response(&mut stream, format!("resp{index}").as_bytes(), false);
+                // `Connection: close`：服务端发完即关。
+            }
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        assert_eq!(
+            transport.send(&get("/a")).expect("第一次 GET").body,
+            b"resp0"
+        );
+        assert_eq!(
+            transport.send(&get("/b")).expect("第二次 GET").body,
+            b"resp1"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "Connection: close 后必须重建连接"
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn oversized_or_invalid_content_length_is_rejected_without_allocation() {
+        for (label, header) in [
+            ("oversized", "Content-Length: 999999999\r\n"),
+            ("invalid", "Content-Length: abc\r\n"),
+            ("conflict", "Content-Length: 1\r\nContent-Length: 2\r\n"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                read_request(&mut stream);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{header}Connection: keep-alive\r\n\r\n"
+                );
+                let _ = stream.flush();
+            });
+            let mut transport = StdTcpTransport::new_with_policy(
+                &format!("http://{addr}"),
+                TransportPolicy::localhost_development(),
+            )
+            .expect("transport");
+            let error = transport.send(&get("/a")).expect_err(label);
+            assert!(
+                matches!(error, SyncError::Transport(_)),
+                "{label}: {error:?}"
+            );
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn informational_response_is_skipped_before_the_final_response() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 103 Early Hints\r\n\r\n\
+                      HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                      Connection: keep-alive\r\n\r\nok",
+                )
+                .expect("1xx + 200");
+            read_request(&mut stream);
+            write_response(&mut stream, b"ok2", true);
+            let mut buffer = [0u8; 16];
+            let _ = stream.read(&mut buffer);
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        assert_eq!(
+            transport.send(&get("/a")).expect("1xx 后最终响应").body,
+            b"ok"
+        );
+        assert_eq!(transport.send(&get("/b")).expect("复用连接").body, b"ok2");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        drop(transport);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn oversized_chunk_is_rejected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream);
+            // 33,554,433 > 32 MiB：必须在分配前拒绝。
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                 Connection: keep-alive\r\n\r\n2000001\r\n"
+            );
+            let _ = stream.flush();
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        let error = transport.send(&get("/a")).expect_err("超大 chunk");
+        assert!(matches!(error, SyncError::Transport(_)), "{error:?}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn chunked_response_is_decoded_and_connection_reused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                      Connection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                )
+                .expect("chunked 响应");
+            read_request(&mut stream);
+            write_response(&mut stream, b"world", true);
+            let mut buffer = [0u8; 16];
+            let _ = stream.read(&mut buffer);
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        assert_eq!(
+            transport.send(&get("/a")).expect("chunked GET").body,
+            b"hello"
+        );
+        assert_eq!(
+            transport.send(&get("/b")).expect("第二次 GET").body,
+            b"world"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "chunked 后仍复用连接");
+        drop(transport);
+        server.join().expect("server");
     }
 }

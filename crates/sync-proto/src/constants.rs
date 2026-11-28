@@ -26,6 +26,9 @@ pub const SIGN_MANAGE_DOMAIN: &[u8] = b"MN/v1/manage\0";
 
 /// 设备名记录签名域（ADR 0028）。
 pub const SIGN_DEVICE_PROFILE_DOMAIN: &[u8] = b"MN/v1/device-profile\0";
+/// 设备自签展示名签名域（ADR 0028 修订：任何 active 设备可改**自己**的名字，
+/// 不需要管理审批；管理设备仍可用 `SIGN_DEVICE_PROFILE_DOMAIN` 改任意设备）。
+pub const SIGN_DEVICE_PROFILE_SELF_DOMAIN: &[u8] = b"MN/v1/device-profile-self\0";
 /// ObjectCommit 签名域。
 pub const SIGN_OBJECT_COMMIT_DOMAIN: &[u8] = b"MN/v1/object-commit\0";
 /// DeviceCertV1 管理签名域（§17.1）。
@@ -142,8 +145,34 @@ pub fn device_profile_signing_input(
     vault_id: &[u8; 16],
     profile: &crate::records::DeviceProfileV1,
 ) -> Result<Vec<u8>, ProtoError> {
-    let mut out = Vec::with_capacity(SIGN_DEVICE_PROFILE_DOMAIN.len() + 32 + 128);
-    out.extend_from_slice(SIGN_DEVICE_PROFILE_DOMAIN);
+    device_profile_input_with_domain(SIGN_DEVICE_PROFILE_DOMAIN, instance_id, vault_id, profile)
+}
+
+/// 设备自签展示名签名输入：`MN/v1/device-profile-self\0 || instance || vault || CDE`。
+///
+/// 与管理员签名域**互不复用**：同一个 `(profile, signature)` 不能同时被解释成
+/// 管理签名或设备签名。
+pub fn device_profile_self_signing_input(
+    instance_id: &[u8; 16],
+    vault_id: &[u8; 16],
+    profile: &crate::records::DeviceProfileV1,
+) -> Result<Vec<u8>, ProtoError> {
+    device_profile_input_with_domain(
+        SIGN_DEVICE_PROFILE_SELF_DOMAIN,
+        instance_id,
+        vault_id,
+        profile,
+    )
+}
+
+fn device_profile_input_with_domain(
+    domain: &[u8],
+    instance_id: &[u8; 16],
+    vault_id: &[u8; 16],
+    profile: &crate::records::DeviceProfileV1,
+) -> Result<Vec<u8>, ProtoError> {
+    let mut out = Vec::with_capacity(domain.len() + 32 + 128);
+    out.extend_from_slice(domain);
     out.extend_from_slice(instance_id);
     out.extend_from_slice(vault_id);
     out.extend_from_slice(&profile.encode()?);

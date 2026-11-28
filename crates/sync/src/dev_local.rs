@@ -1123,19 +1123,38 @@ impl DevLocal {
         name: String,
         updated_at: u64,
     ) -> Result<RenamedDevice, SyncError> {
-        let Some(seed) = identity.manager_seed.clone() else {
+        if target != identity.device_id {
             return Err(SyncError::Unsupported(
-                "本机没有管理密钥（Join 设备）：无法修改设备名；请用 Create 设备或最新恢复码操作",
+                "只能修改本机名字；即使有管理密钥也不能修改其它设备的名字",
             ));
-        };
-        let manager = ManagementKey::from_seed(seed);
+        }
+        let manager = identity.manager_seed.clone().map(ManagementKey::from_seed);
         let context = relay.relay_context(None)?;
         let mut client = context.open(vault, identity)?.into_client();
         let state = client.state()?;
         if state.instance_id != identity.pinned_instance {
             return Err(SyncError::RelayWire("relay instance 与本地 pin 不符"));
         }
-        let control_rev = client.publish_device_profile(&manager, target, name, updated_at)?;
+        // 时钟偏差/同毫秒：改名前读目标设备链上 updated_at，取 `max(now, current+1)`。
+        // 这消除了"另一台设备墙钟快"或连续两次改名被 relay 409 拒绝的路径；
+        // relay 侧仍保留严格单调校验作为权威防线。
+        let current = {
+            let members = client.members()?;
+            members
+                .iter()
+                .find(|member| member.device_id == target)
+                .and_then(|member| member.profile_updated_at)
+                .unwrap_or(0)
+        };
+        let updated_at = updated_at.max(current.saturating_add(1));
+        let control_rev = if let Some(manager) = manager {
+            client.publish_device_profile(&manager, target, name, updated_at)?
+        } else {
+            // Join 设备没有管理私钥：用设备自己的 Ed25519 私钥签 `device.profile.self`，
+            // 只能改自己；relay 用该设备证书公钥验签，不需要管理审批。
+            let device_key = DeviceSigningKey::from_seed(identity.ed25519_seed.clone());
+            client.publish_device_profile_self(&device_key, target, name, updated_at)?
+        };
         let members = Self::members(&context, vault, identity)?;
         Ok(RenamedDevice {
             control_rev,

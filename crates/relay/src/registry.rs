@@ -508,6 +508,20 @@ pub struct VaultDetail {
     pub usage_maintenance_bytes: Option<u64>,
     /// 设备公开投影（`device_id` 升序；只读）。
     pub devices: Vec<VaultDeviceEntry>,
+    /// 最近同步日志（`relay_seq` 降序，最多 50 条；只读）。
+    ///
+    /// 设备归属来自 v17 `log.device_id`（认证 actor）；旧行/控制事件可能为 NULL。
+    pub sync_log: Vec<VaultSyncLogEntry>,
+}
+
+/// 管理页「同步日志」的一行（只读投影）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSyncLogEntry {
+    pub relay_seq: u64,
+    pub kind: String,
+    pub device_id: Option<Id16>,
+    pub display_name: Option<String>,
+    pub created_at: i64,
 }
 
 /// `RESERVED` 的有效状态推导（读时；不写库）。
@@ -710,6 +724,40 @@ pub fn vault_detail(conn: &Connection, vault_id: &Id16, now: i64) -> Result<Opti
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut stmt = conn.prepare(
+        "SELECT l.relay_seq, l.kind, l.device_id, d.display_name, l.created_at
+           FROM log l
+           LEFT JOIN devices d
+             ON d.vault_id = l.vault_id AND d.device_id = l.device_id
+          WHERE l.vault_id = ?1
+          ORDER BY l.relay_seq DESC
+          LIMIT 50",
+    )?;
+    let sync_log = stmt
+        .query_map([vault_id.as_slice()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .map(|row| {
+            let (relay_seq, kind, device_id, display_name, created_at) = row?;
+            Ok(VaultSyncLogEntry {
+                relay_seq: u64::try_from(relay_seq)
+                    .map_err(|_| Error::Invariant("log.relay_seq"))?,
+                kind,
+                device_id: match device_id {
+                    None => None,
+                    Some(bytes) => Some(id16_from_blob(bytes, "log.device_id")?),
+                },
+                display_name,
+                created_at,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(Some(VaultDetail {
         entry: VaultListEntry {
             vault_id,
@@ -743,6 +791,7 @@ pub fn vault_detail(conn: &Connection, vault_id: &Id16, now: i64) -> Result<Opti
         usage_normal_bytes,
         usage_maintenance_bytes,
         devices: device_list,
+        sync_log,
     }))
 }
 

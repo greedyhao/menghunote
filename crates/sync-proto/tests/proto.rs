@@ -1049,7 +1049,19 @@ fn device_profile_validates_name_and_updated_at() {
     let mut bad = profile.clone();
     bad.updated_at = 0;
     assert!(bad.validate().is_err(), "updated_at 必须 >0");
-    for name in ["", "  x", "x  ", "a\nb", "a\u{0}b", &"中".repeat(65)] {
+    for name in [
+        "",
+        "  x",
+        "x  ",
+        "a\nb",
+        "a\u{0}b",
+        "a\u{202E}b",
+        "a\u{200B}b",
+        "a\u{FEFF}b",
+        "a\u{2028}b",
+        "a\u{2066}b",
+        &"中".repeat(65),
+    ] {
         let mut bad = profile.clone();
         bad.name = name.to_owned();
         assert!(
@@ -1061,6 +1073,25 @@ fn device_profile_validates_name_and_updated_at() {
     let mut ok = profile;
     ok.name = "中".repeat(64);
     ok.validate().expect("64 字符名字合法");
+}
+
+#[test]
+fn device_profile_self_signing_input_uses_a_separate_domain() {
+    let profile = sample_device_profile();
+    let manager = device_profile_signing_input(&[9; 16], &[1; 16], &profile).expect("管理输入");
+    let own = device_profile_self_signing_input(&[9; 16], &[1; 16], &profile).expect("自签输入");
+    assert!(own.starts_with(b"MN/v1/device-profile-self\0"));
+    assert_ne!(manager, own, "管理签名与自签必须使用不同域");
+    assert!(!own.starts_with(b"MN/v1/device-profile\0"));
+    // 同一 profile 不会因为两种域而改变 body。
+    assert!(own.ends_with(&profile.encode().expect("encode")));
+}
+
+#[test]
+fn control_kind_parses_device_profile_self() {
+    let kind = ControlKind::parse("device.profile.self").expect("自签 kind");
+    assert_eq!(kind, ControlKind::DeviceProfileSelf);
+    assert_eq!(kind.as_str(), "device.profile.self");
 }
 
 #[test]

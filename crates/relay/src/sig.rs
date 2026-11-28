@@ -44,6 +44,8 @@ pub enum SignDomain {
     ActivationT,
     /// `MN/v1/device-profile\0`：设备展示名（ADR 0028，管理密钥签名）。
     DeviceProfile,
+    /// `MN/v1/device-profile-self\0`：设备展示名（设备自签，只能改自己）。
+    DeviceProfileSelf,
 }
 
 impl SignDomain {
@@ -64,6 +66,7 @@ impl SignDomain {
             Self::Rotation => b"MN/v1/rotation\0",
             Self::ActivationT => proto::SIGN_ACTIVATION_T_DOMAIN,
             Self::DeviceProfile => proto::SIGN_DEVICE_PROFILE_DOMAIN,
+            Self::DeviceProfileSelf => proto::SIGN_DEVICE_PROFILE_SELF_DOMAIN,
         }
     }
 
@@ -87,6 +90,7 @@ impl SignDomain {
             Self::Rotation => "rotation",
             Self::ActivationT => "activation-t",
             Self::DeviceProfile => "device-profile",
+            Self::DeviceProfileSelf => "device-profile-self",
         }
     }
 }
@@ -177,6 +181,12 @@ pub enum Expectation<'a> {
     ///
     /// `message` 与 `profile.encode()` 必须一致（endpoint 已解码并校验过一次）。
     DeviceProfile {
+        instance_id: &'a Id16,
+        profile: &'a proto::DeviceProfileV1,
+    },
+    /// 设备自签名：`MN/v1/device-profile-self\0 || instance || vault || CDE(profile)`，
+    /// 签名者必须是目标设备自己（realm=Device 的 actor）。
+    DeviceProfileSelf {
         instance_id: &'a Id16,
         profile: &'a proto::DeviceProfileV1,
     },

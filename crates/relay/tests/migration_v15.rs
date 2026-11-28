@@ -1,7 +1,8 @@
-//! ADR 0028：schema 14 → 15（`devices.display_name` / `devices.profile_updated_at`）。
+//! ADR 0028：schema 14 → 17（v15 设备名两列 + v16 `control_format`/`profile_signer`
+//! + v17 `log.device_id`）。
 //!
-//! 覆盖：真实 v14 形状库（删掉两列 + 版本写回 14）升级后版本=15、两列到位、
-//! 既有设备行保留且新列初始为 NULL；重复 apply 幂等。
+//! 覆盖：真实 v14 形状库（删掉 v15/v16/v17 列 + 版本写回 14）升级后版本=17、
+//! 五列/索引到位、既有设备行保留且新列初始为 NULL；重复 apply 幂等。
 
 mod support;
 
@@ -22,15 +23,19 @@ fn version(conn: &Connection) -> String {
 }
 
 #[test]
-fn v14_database_is_migrated_to_v15_and_keeps_device_rows() {
+fn v14_database_is_migrated_to_v17_and_keeps_device_rows() {
     let mut conn = Connection::open_in_memory().expect("open memory db");
     // 1) 先建当前（v15）库，再删两列/写回 14，得到真实 v14 形状。
-    schema::apply(&mut conn).expect("建 v15 库");
+    schema::apply(&mut conn).expect("建 v16 库");
     conn.execute_batch(
-        "ALTER TABLE devices DROP COLUMN display_name;
-         ALTER TABLE devices DROP COLUMN profile_updated_at;",
+        "ALTER TABLE devices DROP COLUMN profile_signer;
+         ALTER TABLE devices DROP COLUMN profile_updated_at;
+         ALTER TABLE devices DROP COLUMN display_name;
+         ALTER TABLE vaults DROP COLUMN control_format;
+         DROP INDEX IF EXISTS log_device;
+         ALTER TABLE log DROP COLUMN device_id;",
     )
-    .expect("删两列");
+    .expect("删 v15/v16/v17 列");
     conn.execute(
         "UPDATE relay_meta SET value = ?1 WHERE key = ?2",
         (b"14".as_slice(), "schema_version"),
@@ -54,8 +59,8 @@ fn v14_database_is_migrated_to_v15_and_keeps_device_rows() {
     .expect("插入 v14 设备行");
 
     // 3) 升级。
-    schema::apply(&mut conn).expect("14→15 迁移");
-    assert_eq!(version(&conn), "15");
+    schema::apply(&mut conn).expect("14→16 迁移");
+    assert_eq!(version(&conn), "17");
     let name: Option<String> = conn
         .query_row(
             "SELECT display_name FROM devices WHERE device_id = ?1",
@@ -68,8 +73,28 @@ fn v14_database_is_migrated_to_v15_and_keeps_device_rows() {
         .query_row("SELECT COUNT(*) FROM devices", [], |row| row.get(0))
         .expect("设备行数");
     assert_eq!(count, 1, "迁移不得丢设备行");
+    for (table, column) in [("vaults", "control_format"), ("devices", "profile_signer")] {
+        let has = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("pragma")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("rows")
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        assert!(has, "{table}.{column} 必须由 v16 迁移补齐");
+    }
+
+    let has_log_device_index: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type = 'index' AND name = 'log_device')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("log_device index");
+    assert!(has_log_device_index, "v17 必须建立 log_device 索引");
 
     // 4) 重复 apply 幂等。
     schema::apply(&mut conn).expect("重复 apply 幂等");
-    assert_eq!(version(&conn), "15");
+    assert_eq!(version(&conn), "17");
 }

@@ -61,6 +61,7 @@ pub mod quota;
 pub mod ratelimit;
 pub mod refs;
 pub mod registry;
+pub mod request_log;
 pub mod revocation;
 pub mod rotations;
 pub mod scope;

@@ -161,7 +161,13 @@ fn strip_to_v13_shape(path: &Path) {
     let conn = Connection::open(path).expect("open raw");
     conn.execute_batch(
         "DROP TABLE IF EXISTS approval_signatures;
-         DROP TABLE IF EXISTS approval_jobs;",
+         DROP TABLE IF EXISTS approval_jobs;
+         ALTER TABLE devices DROP COLUMN profile_signer;
+         ALTER TABLE devices DROP COLUMN profile_updated_at;
+         ALTER TABLE devices DROP COLUMN display_name;
+         ALTER TABLE vaults DROP COLUMN control_format;
+         DROP INDEX IF EXISTS log_device;
+         ALTER TABLE log DROP COLUMN device_id;",
     )
     .expect("drop approval tables");
     conn.execute(
@@ -208,10 +214,24 @@ fn seeded_vault(label: &str) -> Snapshot {
 }
 
 fn assert_preserved(conn: &Connection, snapshot: &Snapshot) {
+    // `vaults`/`devices` 是 v15/v16 的**有意加列目标**；本测试先把它们剥回 v13 再迁移，
+    // SQLite `ALTER ADD COLUMN` 会把列追加到末尾，SQL 文本的列序与快照不同。
+    // 这里只比较其余 schema 对象，数据/新列由下方逐行与迁移测试覆盖。
+    let without_profile_tables = |objects: Vec<(String, String)>| {
+        objects
+            .into_iter()
+            .filter(|(name, _)| {
+                name != "table:vaults"
+                    && name != "table:devices"
+                    && name != "table:log"
+                    && name != "index:log_device"
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        non_approval_schema(conn),
-        snapshot.schema,
-        "13→14 不得改动任何既有 schema 对象"
+        without_profile_tables(non_approval_schema(conn)),
+        without_profile_tables(snapshot.schema.clone()),
+        "13→14 不得改动除 profile 加列目标外的 schema 对象"
     );
     assert_eq!(dump_meta(conn), snapshot.meta, "relay_meta 既有键不得变化");
     for (table, rows) in &snapshot.tables {
@@ -241,15 +261,15 @@ fn v13_database_migrates_to_v14_additively_preserving_every_fact() {
     let snapshot = seeded_vault("migration-v14-full");
     assert_eq!(
         schema::SCHEMA_VERSION,
-        15,
-        "当前最新 schema（13→14→15；本测试关注 13→14 的纯新增事实）"
+        17,
+        "当前最新 schema（13→14→15→16→17；本测试关注 13→14 的纯新增事实）"
     );
 
     // 改回 13 形状后重新打开：必须升级且只**新增**收件箱对象。
     strip_to_v13_shape(&snapshot.path);
     let db = open_db(&snapshot.path).expect("open triggers 13 -> 14");
     db.read_instance(|conn| {
-        assert_eq!(version(conn).as_deref(), Some("15"), "必须升到 schema 14");
+        assert_eq!(version(conn).as_deref(), Some("17"), "必须升到 schema 14");
         assert_preserved(conn, &snapshot);
         assert_approval_shape(conn);
         Ok(())
@@ -273,7 +293,7 @@ fn v13_database_migrates_to_v14_additively_preserving_every_fact() {
     };
     let db = open_db(&snapshot.path).expect("reopen is idempotent");
     db.read_instance(|conn| {
-        assert_eq!(version(conn).as_deref(), Some("15"));
+        assert_eq!(version(conn).as_deref(), Some("17"));
         assert_eq!(non_approval_schema(conn), snapshot_after);
         assert_approval_shape(conn);
         Ok(())
@@ -302,6 +322,11 @@ fn interrupted_migration_rolls_back_and_retry_succeeds() {
     assert!(!table_exists(&conn, "approval_jobs"));
     assert!(!table_exists(&conn, "approval_signatures"));
     for (table, rows) in &snapshot.tables {
+        // devices/vaults 在 strip 阶段被剥掉 v15/v16 列；中断回滚后仍是 v13 形状，
+        // 与迁移前快照的列集不同。其余表必须逐字节不变。
+        if table == "devices" || table == "vaults" || table == "log" {
+            continue;
+        }
         assert_eq!(&dump(&conn, table), rows, "{table} 的既有行必须逐字节不变");
     }
     assert_eq!(fk_violations(&conn), 0);
@@ -313,7 +338,7 @@ fn interrupted_migration_rolls_back_and_retry_succeeds() {
 
     // 重试（正常路径）成功。
     schema::apply(&mut conn).expect("retry succeeds");
-    assert_eq!(version(&conn).as_deref(), Some("15"));
+    assert_eq!(version(&conn).as_deref(), Some("17"));
     assert_approval_shape(&conn);
     assert_preserved(&conn, &snapshot);
     drop(conn);
@@ -335,7 +360,7 @@ fn missing_metadata_is_inferred_from_shape_and_never_guesses() {
     db.read_instance(|conn| {
         assert_eq!(
             version(conn).as_deref(),
-            Some("15"),
+            Some("17"),
             "14 形状必须写回版本且不再迁移"
         );
         assert_eq!(non_approval_schema(conn), snapshot.schema);
@@ -357,7 +382,7 @@ fn missing_metadata_is_inferred_from_shape_and_never_guesses() {
     }
     let db = open_db(&snapshot.path).expect("13 shape must upgrade");
     db.read_instance(|conn| {
-        assert_eq!(version(conn).as_deref(), Some("15"));
+        assert_eq!(version(conn).as_deref(), Some("17"));
         assert_approval_shape(conn);
         assert_preserved(conn, &snapshot);
         Ok(())
@@ -392,10 +417,10 @@ fn newer_schema_is_rejected_without_touching_data() {
     let snapshot = seeded_vault("migration-v14-newer");
     {
         let conn = Connection::open(&snapshot.path).expect("open raw");
-        // 16 > 当前 15：与"旧 binary 看到更高版本"走**同一条**版本门禁。
+        // 18 > 当前 17：与"旧 binary 看到更高版本"走**同一条**版本门禁。
         conn.execute(
             "UPDATE relay_meta SET value = ?1 WHERE key = 'schema_version'",
-            [b"16".as_slice()],
+            [b"18".as_slice()],
         )
         .expect("bump");
     }
@@ -406,7 +431,7 @@ fn newer_schema_is_rejected_without_touching_data() {
     );
     // 拒绝时不得改写版本/数据（等运维恢复快照）。
     let conn = Connection::open(&snapshot.path).expect("open raw");
-    assert_eq!(version(&conn).as_deref(), Some("16"));
+    assert_eq!(version(&conn).as_deref(), Some("18"));
     assert_eq!(non_approval_schema(&conn), snapshot.schema);
     assert_approval_shape(&conn);
     drop(conn);

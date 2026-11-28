@@ -739,6 +739,7 @@ pub fn complete(
             kind,
             Some(object_id),
             object.epoch,
+            &actor_device,
             commit,
             Some(signature),
         )?),

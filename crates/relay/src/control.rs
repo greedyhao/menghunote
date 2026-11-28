@@ -45,6 +45,8 @@ pub enum ControlKind {
     RotationRevokedMore,
     /// 设备展示名（ADR 0028；专用管理签名域，body=DeviceProfileV1）。
     DeviceProfile,
+    /// 设备自签展示名（ADR 0028 修订；专用设备签名域，只能改自己）。
+    DeviceProfileSelf,
 }
 
 impl ControlKind {
@@ -56,6 +58,7 @@ impl ControlKind {
             Self::RotationRestarted => "rotation.restarted",
             Self::RotationRevokedMore => "rotation.revoked-more",
             Self::DeviceProfile => "device.profile",
+            Self::DeviceProfileSelf => "device.profile.self",
         }
     }
 
@@ -67,6 +70,7 @@ impl ControlKind {
             "rotation.restarted" => Some(Self::RotationRestarted),
             "rotation.revoked-more" => Some(Self::RotationRevokedMore),
             "device.profile" => Some(Self::DeviceProfile),
+            "device.profile.self" => Some(Self::DeviceProfileSelf),
             _ => None,
         }
     }

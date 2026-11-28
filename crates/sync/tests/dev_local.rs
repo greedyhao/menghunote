@@ -1343,23 +1343,23 @@ fn renamed_device_name_is_visible_on_the_other_device() {
         assert_eq!(client.control_format(), 1, "写入 profile 前必须是格式 1");
     }
 
-    // 管理设备 A 给 B 改名；B 端必须通过控制链 replay 看到同一个名字。
+    // 管理设备 A 只能改**自己**的名字；B 端必须通过控制链 replay 看到同一个名字。
     let renamed = DevLocal::rename_device(
         relay.base_url(),
         &a.vault,
         &a.identity,
-        b.identity.device_id,
-        "B 的笔记本".to_owned(),
+        a.identity.device_id,
+        "A 的笔记本".to_owned(),
         1_700_000_000_100,
     )
-    .expect("A 给 B 改名必须成功");
+    .expect("A 改自己的名字必须成功");
     assert!(
         renamed
             .members
             .iter()
-            .any(|member| member.device_id == b.identity.device_id
-                && member.display_name.as_deref() == Some("B 的笔记本")),
-        "A 端成员视图必须立即看到 B 的新名字"
+            .any(|member| member.device_id == a.identity.device_id
+                && member.display_name.as_deref() == Some("A 的笔记本")),
+        "A 端成员视图必须立即看到自己的新名字"
     );
 
     // 写入后：格式 2（relay `/state` 字段 16）。
@@ -1376,12 +1376,101 @@ fn renamed_device_name_is_visible_on_the_other_device() {
         DevLocal::members(relay.base_url(), &b.vault, &b.identity).expect("B 重新拉控制链必须成功");
     let target = members
         .iter()
-        .find(|member| member.device_id == b.identity.device_id)
-        .expect("B 的成员视图必须包含自己");
+        .find(|member| member.device_id == a.identity.device_id)
+        .expect("B 的成员视图必须包含 A");
     assert_eq!(
         target.display_name.as_deref(),
-        Some("B 的笔记本"),
-        "另一台设备必须通过控制链看到名字"
+        Some("A 的笔记本"),
+        "另一台设备必须通过控制链看到 A 的名字"
+    );
+}
+
+/// ADR 0028 修订：Join 设备没有管理密钥，但可以用自己的设备私钥改**自己**的名字；
+/// 管理设备不再需要参与，也不需要审批。
+#[test]
+fn join_device_renames_itself_and_peer_sees_it() {
+    let relay = DevRelay::start().expect("起进程内 dev relay 失败");
+    let dir = temp_root("join-self-rename");
+    let a_path = dir.path().join("a").join("vault.sqlite3");
+    let a = DevLocal::create(relay.base_url(), relay.setup_secret(), &a_path, "A 实例")
+        .expect("A create 失败");
+    DevLocal::publish_initial_pair_with_identity(relay.base_url(), &a.vault, &a.identity)
+        .expect("A 发布初始基线");
+    let b_path = dir.path().join("b").join("vault.sqlite3");
+    let b = DevLocal::join(relay.base_url(), &a.vault_id, &a.recovery_code, &b_path)
+        .expect("B join 失败");
+    assert!(
+        b.identity.manager_seed.is_none(),
+        "B 是 Join 设备，没有管理密钥"
+    );
+
+    let renamed = DevLocal::rename_device(
+        relay.base_url(),
+        &b.vault,
+        &b.identity,
+        b.identity.device_id,
+        "B 自己改的名字".to_owned(),
+        1_700_000_000_500,
+    )
+    .expect("Join 设备必须能改自己的名字");
+    assert!(
+        renamed
+            .members
+            .iter()
+            .any(|member| member.device_id == b.identity.device_id
+                && member.display_name.as_deref() == Some("B 自己改的名字")),
+        "B 端必须看到自己改后的名字"
+    );
+
+    // 设备自签 → 控制链格式 3。
+    let ctx = RelayContext::local_dev(relay.base_url(), DEFAULT_TRANSPORT_TIMEOUTS)
+        .expect("local_dev context");
+    {
+        let mut client = ctx
+            .open(&b.vault, &b.identity)
+            .expect("open B client")
+            .into_client();
+        client.state().expect("read state");
+        assert_eq!(client.control_format(), 3, "设备自签 profile 必须是格式 3");
+    }
+    let members =
+        DevLocal::members(relay.base_url(), &a.vault, &a.identity).expect("A 重新拉控制链");
+    let target = members
+        .iter()
+        .find(|member| member.device_id == b.identity.device_id)
+        .expect("A 的成员视图必须包含 B");
+    assert_eq!(
+        target.display_name.as_deref(),
+        Some("B 自己改的名字"),
+        "A 必须通过控制链看到 B 自签的名字"
+    );
+}
+
+/// 即使 A 有管理密钥，也不能改 B 的名字；改名只允许改本机。
+#[test]
+fn manager_cannot_rename_another_device() {
+    let relay = DevRelay::start().expect("起进程内 dev relay 失败");
+    let dir = temp_root("manager-rename-other");
+    let a_path = dir.path().join("a").join("vault.sqlite3");
+    let a = DevLocal::create(relay.base_url(), relay.setup_secret(), &a_path, "A 实例")
+        .expect("A create 失败");
+    DevLocal::publish_initial_pair_with_identity(relay.base_url(), &a.vault, &a.identity)
+        .expect("A 发布初始基线");
+    let b_path = dir.path().join("b").join("vault.sqlite3");
+    let b = DevLocal::join(relay.base_url(), &a.vault_id, &a.recovery_code, &b_path)
+        .expect("B join 失败");
+    let error = DevLocal::rename_device(
+        relay.base_url(),
+        &a.vault,
+        &a.identity,
+        b.identity.device_id,
+        "越权改名".to_owned(),
+        1_700_000_000_600,
+    )
+    .expect_err("管理设备也不能改别人的名字");
+    assert!(
+        format!("{error}").contains("只能修改本机"),
+        "必须明确拒绝：{error}"
     );
 }
 
@@ -1411,8 +1500,9 @@ fn rename_device_publishes_profile_and_members_expose_the_name() {
         .expect("成员视图必须包含本机");
     assert_eq!(member.display_name.as_deref(), Some("我的笔记本"));
 
-    // 同设备旧 updated_at 必须被 relay 拒绝（单调校验；不是静默成功）。
-    let error = DevLocal::rename_device(
+    // 客户端会取 `max(now, current+1)`：传回退时间戳也不能被 relay 409 拒绝，
+    // 而是自动推进到新的单调值并成功改名。
+    let second = DevLocal::rename_device(
         relay.base_url(),
         &a.vault,
         &a.identity,
@@ -1420,9 +1510,12 @@ fn rename_device_publishes_profile_and_members_expose_the_name() {
         "旧名字".to_owned(),
         updated_at,
     )
-    .expect_err("回退时间戳必须拒绝");
-    assert!(
-        matches!(&error, SyncError::RelayApi { code, .. } if code == "CAS_CONFLICT"),
-        "旧 updated_at 必须映射为 CAS 冲突，实际：{error:?}"
-    );
+    .expect("客户端必须自动推进 updated_at");
+    assert!(second.control_rev > renamed.control_rev);
+    let member = second
+        .members
+        .iter()
+        .find(|member| member.device_id == target)
+        .expect("成员视图必须包含本机");
+    assert_eq!(member.display_name.as_deref(), Some("旧名字"));
 }

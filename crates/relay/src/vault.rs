@@ -430,13 +430,14 @@ pub fn append_control(conn: &ScopeConn, now: i64, signed_record: &[u8]) -> Resul
 /// 可回放）。返回给 `/state` 的字段 16，供**新客户端**在 replay 前拒绝更晚的格式；
 /// 旧客户端忽略该字段（它们会在未知 kind 上 fail-stop，见 ADR）。
 pub fn control_format(conn: &ScopeConn) -> Result<u64> {
-    let has_profile: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM devices \
-         WHERE vault_id = ?1 AND profile_updated_at IS NOT NULL)",
+    // schema v16 起是 vaults 的单调列：写 profile 时由 relay 推进（2=管理签名，
+    // 3=设备自签）；不再从 devices 投影推导（设备行 GC/未来格式会误判）。
+    let value: i64 = conn.query_row(
+        "SELECT control_format FROM vaults WHERE vault_id = ?1",
         [conn.scope().as_slice()],
         |row| row.get(0),
     )?;
-    Ok(if has_profile == 0 { 1 } else { 2 })
+    u64::try_from(value).map_err(|_| Error::Invariant("vaults.control_format"))
 }
 
 /// 当前管理公钥（作用域内 `manager_keys` 的最大 rev）。

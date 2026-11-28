@@ -26,8 +26,8 @@
 //! S4a 起提供**最小管理界面**（ADR 0018 §6）：
 //! - `GET /admin`：vault 列表（registry 只读投影；状态/创建时间/数据面 URL/设备数/
 //!   票据过期/删除进度，稳定排序）；
-//! - `GET /admin/vaults/{id}`：详情（生命周期、授权/运行状态分开、设备数、epoch/control rev、
-//!   票据元数据、用量、时间；不显示票据 hash/明文）；
+//! - `GET /admin/vaults/{id}`：详情（生命周期、授权/运行状态分开、设备数、最近同步日志、
+//!   epoch/control rev、票据元数据、用量、时间；不显示票据 hash/明文）；
 //! - `GET /admin/vaults/new` + `POST /admin/vaults`：创建预留（自动 `vault_id`/900s/quota=1），
 //!   成功 303 到**一次性**领取链接页（链接只在首次 GET 显示，刷新即失效）；
 //! - `POST /admin/vaults/{id}/cancel`：取消 `RESERVED` 预留（claim 已赢 → 409）；
@@ -1692,6 +1692,36 @@ fn detail_page_body(web: &AdminWeb, detail: &VaultDetail, session: &ActiveSessio
                 escape_html(&device.status),
                 escape_html(&short),
                 escape_html(&updated),
+            ));
+        }
+        body.push_str("</table>");
+    }
+
+    // ADR 0028 修订 B：同步日志按设备归属（v17 `log.device_id`），管理页只读展示。
+    body.push_str("<h2>同步日志（最近 50 条）</h2>");
+    if detail.sync_log.is_empty() {
+        body.push_str("<p class=\"muted\">暂无同步记录</p>");
+    } else {
+        body.push_str(
+            "<table>\n<tr><th>relay_seq</th><th>设备</th><th>kind</th>\
+             <th>时间</th></tr>\n",
+        );
+        for event in &detail.sync_log {
+            let device = match (&event.display_name, event.device_id) {
+                (Some(name), Some(id)) => format!(
+                    "{}（{}）",
+                    name,
+                    hex_lower(&id).chars().take(8).collect::<String>()
+                ),
+                (None, Some(id)) => hex_lower(&id).chars().take(8).collect::<String>(),
+                _ => "—（旧记录/控制事件）".to_owned(),
+            };
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                event.relay_seq,
+                escape_html(&device),
+                escape_html(&event.kind),
+                escape_html(&format_utc(event.created_at)),
             ));
         }
         body.push_str("</table>");

@@ -258,6 +258,24 @@ fn concurrent_complete_yields_exactly_one_seq() {
     assert_eq!(duplicates, 1, "并发只有一个真正 commit，另一个拿幂等 ACK");
     assert_eq!(seqs[0], seqs[1]);
     assert_eq!(log_count(&fx), 1, "并发不得产生两条 log");
+    let logged_device: Vec<u8> = fx
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT device_id FROM log WHERE vault_id = ?1 AND relay_seq = ?2",
+                (
+                    fx.vault_id.as_slice(),
+                    i64::try_from(seqs[0]).expect("relay_seq"),
+                ),
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read log.device_id");
+    assert_eq!(
+        logged_device.as_slice(),
+        fx.device.as_slice(),
+        "log 行必须记录完成上传的认证设备"
+    );
     assert_eq!(fx.head_seq(), 1);
 }
 

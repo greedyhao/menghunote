@@ -29,7 +29,7 @@ use support::relay::time::FakeClock;
 const V11_DDL: &str = include_str!("fixtures/relay_schema11.sql");
 
 /// 当前版本号的字符串形式（12→13→14 之后本文件的全量迁移测试都落在 14）。
-const SCHEMA_VERSION_STR: &str = "15";
+const SCHEMA_VERSION_STR: &str = "17";
 
 // ---------------------------------------------------------------- 固定 seed
 

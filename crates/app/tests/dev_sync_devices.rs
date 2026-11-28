@@ -123,6 +123,7 @@ fn member(device_id: DeviceId, status: MemberStatus, fingerprint: Option<&str>) 
         hpke_pk: [0x22; 32],
         issued_manager_rev: (status == MemberStatus::Active).then_some(1),
         display_name: None,
+        profile_updated_at: None,
     }
 }
 
@@ -824,6 +825,37 @@ async fn panel_lists_devices_revokes_other_and_join_device_cannot_remove(cx: &mu
             .is_some(),
         "其它 Active 设备必须有移除按钮"
     );
+    assert!(
+        cx_a.debug_bounds(probe(&format!("dev-sync-rename-{index_a}")))
+            .is_some(),
+        "管理设备可以改**本机**名字"
+    );
+    assert!(
+        cx_a.debug_bounds(probe(&format!("dev-sync-rename-{index_b}")))
+            .is_none(),
+        "任何设备都不能改其它设备名字"
+    );
+
+    // --- B（Join 设备）能打开**本机**改名行；改别人仍被拒绝 ---
+    drive_devices(&mut cx_b, &host_b, "B 读到两台设备", |members| {
+        members.len() == 2
+    });
+    let members_b = devices(&mut cx_b, &host_b);
+    let index_b_b = device_index(&members_b, b_device);
+    assert!(
+        !read_panel(&mut cx_b, &host_b, DevSyncPanel::can_manage_devices),
+        "Join 设备没有管理密钥"
+    );
+    click_dynamic(&mut cx_b, &format!("dev-sync-rename-{index_b_b}"));
+    assert!(
+        cx_b.debug_bounds("dev-sync-rename-row").is_some(),
+        "Join 设备必须能打开本机改名行"
+    );
+    click_selector(&mut cx_b, "dev-sync-rename-cancel");
+    assert!(
+        cx_b.debug_bounds("dev-sync-rename-row").is_none(),
+        "取消改名必须收起编辑行"
+    );
 
     // 手动「刷新设备」按钮：真实重新读一次（notice 显示已排队），并等它收尾。
     click_selector(&mut cx_a, "dev-sync-refresh-devices");
@@ -943,6 +975,11 @@ async fn panel_lists_devices_revokes_other_and_join_device_cannot_remove(cx: &mu
         cx_b.debug_bounds(probe(&format!("dev-sync-remove-{index_a_b}")))
             .is_some(),
         "Join 设备也渲染移除按钮（只是置灰）"
+    );
+    assert!(
+        cx_b.debug_bounds(probe(&format!("dev-sync-rename-{index_a_b}")))
+            .is_none(),
+        "Join 设备也不得渲染其它设备的改名入口"
     );
     click_dynamic(&mut cx_b, &format!("dev-sync-remove-{index_a_b}"));
     assert_eq!(

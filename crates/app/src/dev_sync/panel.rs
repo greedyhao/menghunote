@@ -1027,8 +1027,8 @@ impl DevSyncPanel {
                     move |panel, cx| panel.request_revoke(target, cx),
                 ));
             }
-            // 改名：Active 设备（含本机）且本机有管理密钥；名字是公开元数据。
-            if member.status == MemberStatus::Active && can_manage {
+            // 改名：**只给本机**渲染；任何设备（含管理设备）都不能改别人的名字。
+            if member.status == MemberStatus::Active && is_self {
                 let target = member.device_id;
                 let dimmed = busy || self.snapshot.state.is_busy();
                 row = row.child(self.action_button(
@@ -1271,7 +1271,7 @@ impl DevSyncPanel {
                     .child(SharedString::from(if can_manage {
                         "丢失设备时，在另一台设备上点「移除」即可；移除只阻断它继续访问 relay。"
                     } else {
-                        "只有管理设备可以移除其它设备；本机没有管理密钥。"
+                        "改名只能改本机；任何设备（含管理设备）都不能改其它设备的名字。"
                     })),
             )
             .child(
@@ -1540,13 +1540,10 @@ impl DevSyncPanel {
             )
     }
 
-    /// 点击「改名…」：展开编辑行并清空输入（管理设备才可见）。
+    /// 点击「改名…」：展开编辑行并清空输入（只给本机渲染）。
     fn request_rename(&mut self, target: DeviceId, cx: &mut Context<Self>) {
-        if !self.snapshot.can_manage_devices {
-            self.notice = Some(
-                "本机没有管理密钥（Join 设备）：无法修改设备名；请用 Create 设备或最新恢复码"
-                    .to_owned(),
-            );
+        if self.snapshot.self_device != Some(target) {
+            self.notice = Some("只能修改本机名字，不能修改其它设备的名字".to_owned());
             return;
         }
         self.renaming = Some(target);

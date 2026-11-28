@@ -1097,13 +1097,34 @@ impl DeviceProfileV1 {
                 Self::MAX_NAME_CHARS
             )));
         }
-        if self.name.chars().any(char::is_control) {
+        if self.name.chars().any(is_forbidden_name_char) {
             return Err(ProtoError::Invalid(
-                "DeviceProfileV1.name 不能包含控制字符".to_owned(),
+                "DeviceProfileV1.name 不能包含控制/双向/零宽/行分隔字符".to_owned(),
             ));
         }
         Ok(())
     }
+}
+
+/// 名字里禁止的不可见/方向控制字符。
+///
+/// `char::is_control` 只覆盖 `Cc`；以下字符在 UI 里不可见或会重排相邻文本：
+/// - 零宽/格式符：`U+200B..=U+200F`（ZWSP/ZWNJ/ZWJ/LRM/RLM）、`U+2060..=U+2064`、
+///   `U+FEFF`（BOM）、`U+00AD`（软连字符）；
+/// - BiDi 控制：`U+202A..=U+202E`、`U+2066..=U+2069`；
+/// - 行/段分隔符：`U+2028`/`U+2029`（在管理页/设备列表里可伪造换行）。
+fn is_forbidden_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}' | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 /// 鉴权 challenge。

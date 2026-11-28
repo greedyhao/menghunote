@@ -168,6 +168,22 @@ impl SignatureHook for Ed25519Hook {
                 verify_raw(check, &input)
             }
 
+            Expectation::DeviceProfileSelf {
+                instance_id,
+                profile,
+            } => {
+                if profile.vault_id != *check.vault_id {
+                    return Err(reject());
+                }
+                let canonical = profile.encode().map_err(|_| reject())?;
+                if check.message != canonical.as_slice() {
+                    return Err(reject());
+                }
+                let input =
+                    proto::device_profile_self_signing_input(instance_id, check.vault_id, profile)
+                        .map_err(|_| reject())?;
+                verify_raw(check, &input)
+            }
             Expectation::DeviceProfile {
                 instance_id,
                 profile,
@@ -175,8 +191,12 @@ impl SignatureHook for Ed25519Hook {
                 if profile.vault_id != *check.vault_id {
                     return Err(reject());
                 }
-                // endpoint 已把 `profile.encode()` 交给 check.message；这里独立重算签名输入，
-                // 不复用客户端提供的字节，避免"签了 A、存了 B"。
+                // endpoint 必须把规范字节交给 check.message；这里再独立重算一次并逐字节
+                // 对齐，避免"签了 A、存了 B"跨 crate 假设。
+                let canonical = profile.encode().map_err(|_| reject())?;
+                if check.message != canonical.as_slice() {
+                    return Err(reject());
+                }
                 let input =
                     proto::device_profile_signing_input(instance_id, check.vault_id, profile)
                         .map_err(|_| reject())?;

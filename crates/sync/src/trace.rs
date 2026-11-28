@@ -143,7 +143,20 @@ fn buffer() -> &'static Mutex<TraceBuffer> {
 /// 实时打印全部等级（`MENGHUNOTE_TRACE_SYNC=1`；未设置时只实时打印 warn/error）。
 fn verbose() -> bool {
     static VERBOSE: OnceLock<bool> = OnceLock::new();
-    *VERBOSE.get_or_init(|| std::env::var_os("MENGHUNOTE_TRACE_SYNC").is_some())
+    *VERBOSE.get_or_init(|| {
+        std::env::var("MENGHUNOTE_TRACE_SYNC")
+            .ok()
+            .is_some_and(|value| parse_verbose(&value))
+    })
+}
+
+/// `MENGHUNOTE_TRACE_SYNC` 的真值解析：空/`0`/`false`/`no`/`off`（大小写不敏感）
+/// 都视为关闭；其它非空值开启。旧实现只看变量是否存在，`=0` 也会实时打印。
+fn parse_verbose(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
 }
 
 /// 记录一条轨迹；`Info` 在非 verbose 下只入缓冲、不实时打印。
@@ -274,6 +287,16 @@ mod tests {
             events.last().map(|e| e.message.as_str()),
             Some(format!("event {}", CAPACITY + 9).as_str())
         );
+    }
+
+    #[test]
+    fn verbose_env_accepts_only_truthy_values() {
+        for value in ["1", "true", "yes", "on", " TRUE "] {
+            assert!(parse_verbose(value), "{value:?} 应开启实时打印");
+        }
+        for value in ["", "0", "false", "no", "off", " FALSE "] {
+            assert!(!parse_verbose(value), "{value:?} 应关闭实时打印");
+        }
     }
 
     #[test]
