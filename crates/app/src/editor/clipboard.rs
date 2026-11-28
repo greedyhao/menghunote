@@ -111,6 +111,21 @@ impl ImportImageFormat {
     }
 }
 
+/// 位图格式 → GPUI 剪贴板图片格式（「复制图片」写回系统剪贴板用）。
+///
+/// 与 [`ImportImageFormat::from_clipboard`] 是反方向的一一映射（只覆盖首版支持的
+/// 五种容器）；SVG/TIFF/ICO 不在 [`ImportImageFormat`] 里，因此不会出现在这里。
+#[must_use]
+pub fn clipboard_image_format(format: ImportImageFormat) -> ImageFormat {
+    match format {
+        ImportImageFormat::Png => ImageFormat::Png,
+        ImportImageFormat::Jpeg => ImageFormat::Jpeg,
+        ImportImageFormat::WebP => ImageFormat::Webp,
+        ImportImageFormat::Gif => ImageFormat::Gif,
+        ImportImageFormat::Bmp => ImageFormat::Bmp,
+    }
+}
+
 /// 一次粘贴/拖放里需要**落库**的负载（每次只选一种）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportPayload {

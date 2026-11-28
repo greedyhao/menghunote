@@ -669,8 +669,14 @@ pub struct AppShell {
     sync: Option<SyncContext>,
     /// 状态栏展示的库路径。
     vault_label: String,
+    /// vault 级显式属性类型表（默认 Text；`tags` 系统保留为 Tags）。
+    property_types: crate::property_types::SharedPropertyTypes,
+    /// vault 级属性历史值补全缓存（Text/Tags）。
+    property_suggestions: crate::property_suggestions::SharedPropertySuggestions,
     /// `list_tree` 的最近一次结果（先序 DFS，已展平）。
     tree: Vec<TreeEntry>,
+    /// `[[` wiki 补全的只读笔记索引（`refresh_tree` 更新；编辑器共享同一份）。
+    wiki_notes: crate::wiki_suggest::SharedWikiIndex,
     /// 当前打开的笔记；`None` 表示库里还没有可打开的笔记。
     active: Option<OpenNote>,
     /// 浏览器式笔记历史（只存 node_id；打开失败不入栈）。
@@ -1191,6 +1197,7 @@ impl AppShell {
         if self.trash_panel.is_some() {
             return;
         }
+        self.purge_expired_trash();
         let vault = self.vault.clone();
         let panel = cx.new(|cx| TrashPanel::new(vault, cx));
         let events = cx.subscribe(
@@ -1199,6 +1206,9 @@ impl AppShell {
                 TrashEvent::Closed => shell.close_trash(cx),
                 TrashEvent::RestoreRequested { node_id, title } => {
                     shell.restore_trashed_note(node_id.clone(), title.clone(), cx);
+                }
+                TrashEvent::PurgeRequested { node_id, title } => {
+                    shell.purge_trashed_note(node_id.clone(), title.clone(), cx);
                 }
             },
         );
@@ -1263,6 +1273,88 @@ impl AppShell {
             eprintln!("[menghunote] 恢复后侧栏里找不到 node={node_id}（「{title}」）");
             self.notice = Some(trash::RESTORE_LIST_FAILED_NOTICE.to_owned());
             self.set_trash_error(trash::RESTORE_LIST_FAILED_NOTICE, cx);
+        }
+    }
+
+    /// 彻底删除一行：先删结构节点（不可逆），再清 SQL 投影；成功后刷新列表。
+    fn purge_trashed_note(&mut self, node_id: String, title: String, cx: &mut Context<Self>) {
+        #[cfg(feature = "sync-ui")]
+        if self.dev_sync_sync.is_some() {
+            eprintln!("[menghunote] 彻底删除被拒绝：dev-sync 同步进行中（结构写入已冻结）");
+            self.set_trash_error(trash::PURGE_FAILED_NOTICE, cx);
+            return;
+        }
+        let purged = self.write_structure("彻底删除笔记", |writer| {
+            writer.doc().purge_node(&node_id)?;
+            Ok(node_id.clone())
+        });
+        if purged.is_none() {
+            let message = self
+                .notice
+                .clone()
+                .unwrap_or_else(|| trash::PURGE_FAILED_NOTICE.to_owned());
+            self.set_trash_error(message, cx);
+            return;
+        }
+        if let Err(error) = menghunote_storage::purge_note_rows(&self.vault, &node_id) {
+            eprintln!("[menghunote] 彻底删除「{title}」清理投影失败：{error:?}");
+            self.set_trash_error(trash::PURGE_FAILED_NOTICE, cx);
+            return;
+        }
+        self.refresh_tree();
+        if let Some(panel) = self.trash_panel.clone() {
+            panel.update(cx, |panel, cx| panel.reload(self.vault.clone(), cx));
+        }
+        self.notice = Some(trash::PURGED_NOTICE.to_owned());
+        eprintln!("[menghunote] 已彻底删除「{title}」（node={node_id}）");
+        cx.notify();
+    }
+
+    /// 打开回收站/启动时清理超过保留期的行。
+    ///
+    /// 只在**没有同步持闸**时执行；失败只记日志，不影响启动/打开回收站。
+    fn purge_expired_trash(&mut self) {
+        #[cfg(feature = "sync-ui")]
+        if self.dev_sync_sync.is_some() {
+            return;
+        }
+        let retention = crate::trash_settings::retention();
+        if retention.days().is_none() {
+            return;
+        }
+        let Ok(rows) = trash::load_rows(&self.vault) else {
+            return;
+        };
+        let now = now_millis();
+        let expired: Vec<_> = rows
+            .into_iter()
+            .filter(|row| retention.expired(row.updated_at, now))
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let mut purged = 0usize;
+        for row in expired {
+            let node_id = row.node_id.clone();
+            let deleted = self.write_structure("清理过期回收站", |writer| {
+                writer.doc().purge_node(&node_id)?;
+                Ok(node_id.clone())
+            });
+            if deleted.is_none() {
+                continue;
+            }
+            if let Err(error) = menghunote_storage::purge_note_rows(&self.vault, &node_id) {
+                eprintln!(
+                    "[menghunote] 清理过期回收站「{}」投影失败：{error:?}",
+                    row.title
+                );
+                continue;
+            }
+            purged += 1;
+        }
+        if purged > 0 {
+            self.refresh_tree();
+            eprintln!("[menghunote] 已按保留策略彻底清理 {purged} 篇回收站笔记");
         }
     }
 
@@ -1899,12 +1991,18 @@ impl AppShell {
         sync: Option<SyncContext>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let property_types = crate::property_types::PropertyTypes::load(&vault);
+        let property_suggestions = crate::property_suggestions::PropertySuggestions::new(&vault);
+        let wiki_notes = std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
         let mut shell = Self {
             vault,
             peer_id,
             sync,
             vault_label,
+            property_types,
+            property_suggestions,
             tree: Vec::new(),
+            wiki_notes,
             active: None,
             history: Vec::new(),
             history_index: 0,
@@ -2003,6 +2101,7 @@ impl AppShell {
             pending_focus_daily_template: false,
         };
         shell.refresh_tree();
+        shell.purge_expired_trash();
         if let Some(index) = shell.tree.iter().position(TreeEntry::is_note) {
             shell.open_entry(index, cx);
         } else {
@@ -3771,6 +3870,13 @@ impl AppShell {
                     tree.iter().filter(|entry| entry.is_folder()).count()
                 );
                 self.tree = tree;
+                // 补全索引与侧栏树同源；编辑器持有 Arc，下一次渲染即可看到。
+                // 写锁只包住拷贝，解析路径/排序仍在锁外完成。
+                let notes = crate::wiki_suggest::build_wiki_index(&self.tree);
+                match self.wiki_notes.write() {
+                    Ok(mut shared) => *shared = notes,
+                    Err(poisoned) => *poisoned.into_inner() = notes,
+                }
             }
             Err(error) => {
                 eprintln!("[menghunote] 读取侧栏树失败：{error:?}");
@@ -4197,6 +4303,14 @@ impl AppShell {
                 import_writer,
                 cx,
             )
+        });
+        // 属性类型表与历史值补全按 vault 共享：面板在创建前注入，之后切换笔记
+        // 也看到同一份显式类型（改一次类型，vault 内同名属性一起变）。
+        let property_types = self.property_types.clone();
+        let property_suggestions = self.property_suggestions.clone();
+        view.update(cx, |view, _| {
+            view.set_property_context(property_types, property_suggestions);
+            view.set_wiki_notes(self.wiki_notes.clone());
         });
         // 编辑器 → 宿主：F2 请重命名侧栏选中项；点正文则取消行内编辑。
         // 订阅挂在 `OpenNote` 上，切换文档时随之 drop。
@@ -5465,6 +5579,7 @@ impl AppShell {
                         .id("context-menu-overlay")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -5809,6 +5924,12 @@ impl AppShell {
                 MouseButton::Left,
                 cx.listener(|shell, event: &MouseDownEvent, _window, cx| {
                     shell.graph_mouse_down(event.position, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_shell, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
                 }),
             )
             .on_mouse_move(cx.listener(|shell, event: &MouseMoveEvent, _window, cx| {
@@ -6568,6 +6689,15 @@ impl AppShell {
             .when_some(self.management_section_if_enabled(cx), |this, section| {
                 this.child(section)
             })
+            // 回收站保留策略（本机设置；与 AppRoot 设置页同一分区）。
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme::sidebar_border())
+                    .child(crate::trash_settings::trash_settings_section()),
+            )
             // ADR 0021 P2：外观（浅色/深色/跟随系统）。放在最下面，避免把既有
             // 同步/设备/轮换按钮顶出设置页可视区（headless 真机都按可见 bounds 点击）。
             .child(
@@ -6599,10 +6729,18 @@ impl AppShell {
                 .items_start()
                 .pt(px(24.0))
                 .bg(theme::overlay_scrim_soft())
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
                         shell.close_settings(cx);
+                    }),
+                )
+                // 右键停在覆盖层，不能落到下面的笔记/侧栏。
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
                     }),
                 )
                 .child(card)

@@ -126,3 +126,34 @@ fn enter_on_continuation_or_fence_line_falls_back_to_plain_newline() {
     );
     assert_eq!(controller.source_text(), source, "未产生编辑");
 }
+#[test]
+fn enter_on_task_item_inserts_a_new_unchecked_checkbox() {
+    let source = "- [ ] alpha\n";
+    let mut controller = open(source);
+    set_caret(&mut controller, source.chars().count() - 1);
+    controller
+        .list_enter()
+        .expect("Enter 不应失败")
+        .expect("应产生请求");
+    assert_eq!(
+        controller.source_text(),
+        "- [ ] alpha\n- [ ] \n",
+        "任务项回车必须继续创建未勾选的复选框"
+    );
+}
+
+#[test]
+fn enter_on_checked_ordered_task_keeps_numbering_and_resets_the_box() {
+    let source = "1. [x] done\n";
+    let mut controller = open(source);
+    set_caret(&mut controller, source.chars().count() - 1);
+    controller
+        .list_enter()
+        .expect("Enter 不应失败")
+        .expect("应产生请求");
+    assert_eq!(
+        controller.source_text(),
+        "1. [x] done\n2. [ ] \n",
+        "已勾选任务回车：新项用下一个编号且默认未勾选"
+    );
+}

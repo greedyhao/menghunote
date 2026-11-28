@@ -50,6 +50,7 @@ define_messages! {
         NAV_SECURITY = "settings.nav.security";
         NAV_PLUGINS = "settings.nav.plugins";
         NAV_ABOUT = "settings.nav.about";
+        NAV_TRASH = "settings.nav.trash";
 
         PLUGINS_TITLE = "settings.plugins.title";
         PLUGINS_HINT = "settings.plugins.hint";
@@ -68,6 +69,14 @@ define_messages! {
         APPEARANCE_LIGHT = "settings.appearance.light";
         APPEARANCE_DARK = "settings.appearance.dark";
         APPEARANCE_SYSTEM = "settings.appearance.system";
+        TRASH_TITLE = "settings.trash.title";
+        TRASH_RETENTION = "settings.trash.retention";
+        TRASH_HINT = "settings.trash.hint";
+        TRASH_7D = "settings.trash.7d";
+        TRASH_15D = "settings.trash.15d";
+        TRASH_30D = "settings.trash.30d";
+        TRASH_NEVER = "settings.trash.never";
+        TRASH_CURRENT = "settings.trash.current";
         APPEARANCE_CURRENT = "settings.appearance.current";
 
         LANGUAGE_TITLE = "settings.language.title";
@@ -173,6 +182,16 @@ define_messages! {
         TITLE = "properties.title";
         ADD = "properties.add";
         NO_VALUE = "properties.no_value";
+        TYPE_TEXT = "properties.type.text";
+        TYPE_NUMBER = "properties.type.number";
+        TYPE_CHECKBOX = "properties.type.checkbox";
+        TYPE_DATE = "properties.type.date";
+        TYPE_LIST = "properties.type.list";
+        TODAY = "properties.today";
+        LIST_HINT = "properties.list_hint";
+        DATE_HINT = "properties.date_hint";
+        REMOVE = "properties.remove";
+        TYPE_MENU = "properties.type_menu";
     }
 
     editor_menu {
@@ -181,6 +200,20 @@ define_messages! {
         OPEN_LINK = "editor.menu.open_link";
         COPY_LINK = "editor.menu.copy_link";
         COPY_MARKDOWN = "editor.menu.copy_markdown";
+        CUT = "editor.menu.cut";
+        COPY = "editor.menu.copy";
+        PASTE = "editor.menu.paste";
+        SELECT_ALL = "editor.menu.select_all";
+        WIKI_HEADING_HINT = "editor.wiki_suggestions.heading";
+        WIKI_BLOCK_HINT = "editor.wiki_suggestions.block";
+        WIKI_ALIAS_HINT = "editor.wiki_suggestions.alias";
+    }
+
+    trash {
+        PURGE = "trash.purge";
+        PURGE_CONFIRM = "trash.purge_confirm";
+        PURGED = "trash.purged";
+        PURGE_FAILED = "trash.purge_failed";
     }
 
     status {
@@ -290,11 +323,13 @@ mod tests {
                     "settings.",
                     "sidebar.",
                     "editor.menu.",
+                    "editor.wiki_suggestions.",
                     "drawing.",
                     "properties.",
                     "status.",
                     "templates.",
                     "daily_notes.",
+                    "trash.",
                     "local.",
                     "vault.",
                     "plugin."

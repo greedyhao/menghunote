@@ -366,6 +366,19 @@ impl StructureDoc {
         Ok(event_id)
     }
 
+    /// **彻底删除**的结构侧：从 CRDT 树里真正移除节点。
+    ///
+    /// 与 [`Self::delete_note`] 的 grow-only 删除事件不同，这里会写入
+    /// `LoroTree::delete`（ADR 0001 §3.3 只禁止把它当作**普通删除真源**；
+    /// 回收站的彻底删除是用户显式确认的不可逆操作，必须让结构投影不再复活该节点）。
+    /// 调用方必须在结构提交成功后清理 SQL 投影，见 `crate::purge_note_rows`。
+    pub fn purge_node(&self, node_id: &str) -> Result<(), StorageError> {
+        let node = self.parse_node(node_id)?;
+        self.tree.delete(node)?;
+        self.doc.commit();
+        Ok(())
+    }
+
     /// 恢复笔记：只确认**当前已观察到**的删除事件，返回本次新确认的条数。
     ///
     /// 并发的新删除事件不在确认集合里，所以恢复之后它仍然生效（ADR 0001 §3.3）。

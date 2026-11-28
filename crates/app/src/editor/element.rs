@@ -254,19 +254,17 @@ impl EditorElement {
         &self,
         bounds: Bounds<Pixels>,
         geometry: &EditorGeometry,
+        blocks: &[std::ops::Range<usize>],
         window: &mut Window,
         cx: &mut App,
     ) {
-        let blocks = self
-            .view
-            .update(cx, |view, _| view.code_block_display_ranges());
         let mut painted = 0usize;
         let left = bounds.origin.x + px(theme::PAD_X);
         let right = bounds.origin.x + bounds.size.width - px(theme::PAD_X);
         let top_limit = bounds.origin.y;
         let bottom_limit = bounds.origin.y + bounds.size.height;
         if right > left && !blocks.is_empty() {
-            for range in &blocks {
+            for range in blocks {
                 let Some(rows) = geometry.visible_rows_for_display_range(range) else {
                     continue;
                 };
@@ -800,6 +798,18 @@ impl EditorElement {
                         .ok();
                     return;
                 }
+                // 双击选词：只对**纯文本**生效。任务框/表格单元格/对象行/链接都在
+                // 上面的分支里已经按各自语义处理并 `return`，因此双击它们仍保持
+                // “进入对象/单元格/打开链接优先”；走到这里才是普通正文。
+                //
+                // 双击**立即**提交词选区（不等 mouse-up）：随后元素层只移动 1~2px
+                // 也不会把它塌成 caret（`pending_pointer`/`drag_anchor` 均为 None）。
+                if event.click_count >= 2 {
+                    down_view
+                        .update(cx, |view, cx| view.begin_word_selection(byte, window, cx))
+                        .ok();
+                    return;
+                }
                 down_view
                     .update(cx, |view, cx| {
                         view.begin_pointer_selection(byte, bias, event.position, window, cx)
@@ -1261,10 +1271,18 @@ impl Element for EditorElement {
         };
         // 任务复选框（ADR 0019 S3）：display 上的占位区间 → 本帧窗口矩形。
         // 与链接 hitbox 一样用 `caret_row_x`（同一份 shaping 几何），不按字符宽度估算。
-        geometry.task_boxes = self
-            .view
-            .read(cx)
-            .task_checkboxes()
+        //
+        // IME 组合期间也必须画：`task_checkboxes()` 的 display 区间来自原 display，
+        // 而本帧 shaping 用的是 `composition_display()` 的临时文本，直接查会把矩形
+        // 算到组合串内部（或 None）→ 复选框在输入时消失。这里逐项映射到临时坐标。
+        let mut task_checkboxes = self.view.read(cx).task_checkboxes();
+        if let Some(composition) = &composition {
+            for checkbox in &mut task_checkboxes {
+                let range = composition.map_display_range(checkbox.display.0..checkbox.display.1);
+                checkbox.display = (range.start, range.end);
+            }
+        }
+        geometry.task_boxes = task_checkboxes
             .into_iter()
             .filter_map(|checkbox| task_box_paint(&geometry, &checkbox, bounds))
             .collect();
@@ -1372,22 +1390,38 @@ impl Element for EditorElement {
             // 组合期间 frame 用的是临时 display 文本，`display_selection` / 分隔线 /
             // 任务框 / 链接 / 代码块区间仍是原 display 坐标；这些按字节映射会错位，
             // 先跳过（正文与 preedit 本身照常绘制，提交后下一帧恢复）。
-            let composing = self.view.read(cx).composition_display().is_some();
+            let composition = self.view.read(cx).composition_display();
+            let composing = composition.is_some();
+            // 代码块灰底要在正文/选区**之前**：它是"这一块是一个代码块"的底层，
+            // 不能被文字或选区盖成别的颜色。
+            //
+            // 组合期间也要画：区间按 `CompositionDisplay` 映射到临时 display 坐标，
+            // 否则输入法一打字整块灰底就消失（用户实测）。语法高亮仍按原规则关闭
+            // （临时文本偏移不同，着色会错位）；这里只恢复块级底色。
+            let blocks: Vec<std::ops::Range<usize>> = {
+                let raw = self
+                    .view
+                    .update(cx, |view, _| view.code_block_display_ranges());
+                match &composition {
+                    Some(composition) => raw
+                        .into_iter()
+                        .map(|range| composition.map_display_range(range))
+                        .filter(|range| !range.is_empty())
+                        .collect(),
+                    None => raw,
+                }
+            };
+            self.paint_code_block_backgrounds(bounds, &geometry, &blocks, window, cx);
             if !composing {
-                // 代码块灰底要在正文/选区**之前**：它是"这一块是一个代码块"的底层，
-                // 不能被文字或选区盖成别的颜色。
-                self.paint_code_block_backgrounds(bounds, &geometry, window, cx);
                 self.paint_selection(&geometry, selection, display_selection, window, cx);
-            } else {
-                // 组合帧没有画底色，计数归零（提交后恢复）。
-                self.view
-                    .update(cx, |view, _| view.code_block_backgrounds = 0);
             }
             self.paint_text(&geometry, window, cx);
             if !composing {
+                // 分隔线仍只在稳定帧画：组合串可能跨行替换，空行映射没有意义。
                 self.paint_thematic_breaks(bounds, &geometry, window, cx);
-                self.paint_task_boxes(&geometry, window);
             }
+            // 复选框在组合帧继续画（位置已映射到临时 display）：IME 输入时不再消失。
+            self.paint_task_boxes(&geometry, window);
             self.paint_objects(bounds, &geometry, window, cx);
             let body_focused = self.view.read(cx).focus_handle(cx).is_focused(window);
             // 聚焦/失焦：闪烁立刻回到可见并重新计时（只在绘制帧观察，不额外注册监听）。

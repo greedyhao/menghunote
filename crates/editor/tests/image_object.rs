@@ -69,12 +69,11 @@ fn trailing_spaces_after_the_image_still_allow_a_block_object() {
 
 #[test]
 fn inline_and_mixed_images_stay_source_only() {
-    // 首版明确选择：混排/行内图片**保持源码原样显示**，绝不原子替换半行内容。
+    // 混排/行内图片**保持源码原样显示**，绝不原子替换半行内容。
+    // （行首缩进 / 引用前缀 / 列表续行里的整行图片是合法的 Object，见下一个测试。）
     for (source, reason) in [
         ("前 ![a](asset://b) 后\n", "同一行有其它文字"),
-        (" ![a](asset://b)\n", "行首缩进"),
-        ("- ![a](asset://b)\n", "列表项里"),
-        ("> ![a](asset://b)\n", "引用里"),
+        ("- ![a](asset://b)\n", "列表项首行（bullet 与图片挤一行）"),
         ("# ![a](asset://b)\n", "标题里"),
     ] {
         let doc = parse(source);
@@ -123,6 +122,57 @@ fn inline_and_mixed_images_stay_source_only() {
     let doc = parse(fenced);
     assert!(doc.images().is_empty(), "围栏代码内不得解析出图片");
     assert_eq!(project(&doc, 0).display_text().as_ref(), fenced);
+}
+
+#[test]
+fn indented_quoted_and_list_continuation_images_become_objects() {
+    // 图片仍必须**独占一行**，但“行前缀”可以是布局性的：
+    // 行首缩进 / 引用前缀 / 列表（任务）续行缩进。这些是真实笔记里的常见写法，
+    // v1 起都投影成 Object；混排（图片前后有正文）仍然保持源码。
+    for (source, line, reason) in [
+        ("  ![a](asset://b)\n", 0, "行首缩进"),
+        ("> ![a](asset://b)\n", 0, "引用里独占一行"),
+        ("> 文字\n> ![a](asset://b)\n", 1, "引用续行"),
+        ("文字\n  ![a](asset://b)\n", 1, "普通段落缩进续行"),
+        ("- 文字\n  ![a](asset://b)\n", 1, "列表续行"),
+        ("1. 文字\n   ![a](asset://b)\n", 1, "有序列表续行"),
+        (
+            "- [ ] 文字\n![a](asset://b)\n",
+            1,
+            "任务项 lazy continuation",
+        ),
+    ] {
+        let doc = parse(source);
+        assert_eq!(doc.images().len(), 1, "{reason}：必须解析出图片 {source:?}");
+        let image = &doc.images()[0];
+        assert!(image.is_block(), "{reason}：整行独占必须成为 Object 候选");
+        assert_eq!(image.line(), line, "{reason}：line 仍是图片起点所在源码行");
+        assert_eq!(
+            doc.block_image_at_line(line).map(|image| image.span()),
+            Some(image.span()),
+            "{reason}：block_image_at_line 必须命中"
+        );
+        let map = project(&doc, source.chars().count());
+        let display = map.display_text();
+        assert_eq!(
+            map.object_segments().len(),
+            1,
+            "{reason}：必须产生一个 Object 段：{display:?}"
+        );
+        assert!(
+            display.contains(OBJECT_PLACEHOLDER) && !display.contains("![a]"),
+            "{reason}：display 只显示占位符，不显示图片源码：{display:?}"
+        );
+    }
+
+    // 前缀里出现正文仍是混排：缩进 + 文字 + 图片不投影。
+    let mixed_indent = "  文字 ![a](asset://b)\n";
+    let doc = parse(mixed_indent);
+    assert!(!doc.images()[0].is_block(), "缩进后仍有正文：不是独占");
+    // 图片后还有正文同样不投影。
+    let mixed_tail = "  ![a](asset://b) 后\n";
+    let doc = parse(mixed_tail);
+    assert!(!doc.images()[0].is_block(), "图片行尾还有正文：不是独占");
 }
 
 #[test]

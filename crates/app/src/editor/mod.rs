@@ -34,6 +34,7 @@ pub mod link;
 pub mod link_settings;
 pub mod mermaid_preview;
 pub mod object_image;
+pub mod pair;
 pub mod shared;
 pub mod theme;
 pub mod view;

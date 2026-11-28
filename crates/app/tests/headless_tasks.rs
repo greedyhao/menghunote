@@ -320,9 +320,192 @@ async fn reopened_vault_keeps_the_toggled_state(cx: &mut TestAppContext) {
         "重开后两个复选框都必须来自 source 的新勾选态"
     );
     let display = cx.update(|_window, app| view.read(app).display_text());
+    let task_box = menghunote_editor::TASK_BOX_DISPLAY;
     assert!(
-        display.starts_with(&format!("• {}", menghunote_editor::TASK_BOX_DISPLAY)),
-        "重开后仍应投影成占位（不是源码 `[x]`）：{display:?}"
+        display.starts_with(task_box),
+        "重开后仍应投影成复选框占位（不是源码 `[x]`、也不再画列表圆点）：{display:?}"
+    );
+    assert!(
+        !display.contains('•'),
+        "任务项不得再画列表圆点：{display:?}"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn task_item_renders_only_checkbox_without_list_bullet(cx: &mut TestAppContext) {
+    // 需求：隐藏态只出现复选框，不再出现「列表圆点 + 复选框」叠加；
+    // `- `、中间空格、`[ ]` 是**一个整体 marker**，caret 落在其中任意位置都显示源码。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let text = "- [ ] 渲染有问题\n";
+    seed_task_note(&vault, "只显示复选框", text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+
+    // 打开时 caret 默认在行首 `-` 上：整体 marker 显现，显示完整源码，不画复选框。
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert_eq!(display, text, "caret 在 `-` 上必须显示完整源码");
+    let rects = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert!(rects.is_empty(), "源码显现时不得再画复选框：{rects:?}");
+
+    // 点进正文：隐藏态只显示复选框占位（没有 `•`、没有 `- [`）。
+    focus_first_line_content(cx);
+    let task_box = menghunote_editor::TASK_BOX_DISPLAY;
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert_eq!(
+        display,
+        format!("{task_box} 渲染有问题\n"),
+        "正文 caret 时任务项必须只显示复选框占位"
+    );
+    assert!(
+        !display.contains('•'),
+        "任务项不得再画列表圆点：{display:?}"
+    );
+    assert!(
+        !display.contains("- ["),
+        "隐藏态不得显示源码 marker：{display:?}"
+    );
+
+    // 复选框几何：恰好 1 个，且画在第 0 行。
+    let rects = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert_eq!(rects.len(), 1, "任务项必须有一个可见复选框：{rects:?}");
+    let (item, checked, rect) = rects[0];
+    assert_eq!(item, 0, "复选框属于第 0 个 item");
+    assert!(!checked, "种子是未勾选状态");
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器正文必须画出来");
+    let first_line_top = pane.origin.y + gpui::px(theme::PAD_Y);
+    assert!(
+        rect.origin.y >= first_line_top
+            && rect.origin.y < first_line_top + gpui::px(theme::LINE_HEIGHT),
+        "复选框必须画在第 0 行：rect={rect:?} line_top={first_line_top:?}"
+    );
+
+    // caret 进入 `- [ ]` 整体 marker（含行首 `-` 与中间空格）时显示源码：
+    // 可编辑 marker 的入口不能丢。
+    cx.simulate_keystrokes("home");
+    cx.simulate_keystrokes("right right");
+    cx.run_until_parked();
+    let (caret, display) = cx.update(|_window, app| {
+        let view = view.read(app);
+        (view.selection(), view.display_text())
+    });
+    assert!(
+        caret.anchor().get() >= 2 && caret.anchor().get() < 5,
+        "测试前提：caret 必须落进任务框 source 2..5（实际 {:?}）",
+        caret.anchor().get()
+    );
+    assert!(
+        display.contains("[ ]") && display.contains("- ["),
+        "caret 在任务框内必须显现源码 `- [ ]`：{display:?}"
+    );
+    // 显现源码时不再画复选框（避免双份）。
+    let rects = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert!(rects.is_empty(), "源码显现时不得再画复选框：{rects:?}");
+
+    // caret 移出整体 marker（到正文里）后恢复「只有复选框」的隐藏态。
+    cx.simulate_keystrokes("right right right");
+    cx.run_until_parked();
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert!(
+        !display.contains("[ ]") && display.starts_with(task_box),
+        "caret 离开 marker 后必须恢复占位：{display:?}"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn pressing_enter_on_a_task_item_creates_another_checkbox(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    seed_task_note(&vault, "任务续写", "- [ ] alpha\n");
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    focus_first_line_content(cx);
+    cx.simulate_keystrokes("end");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(
+        source_of(&view, cx),
+        "- [ ] alpha\n- [ ] \n",
+        "任务项回车必须继续生成复选框，而不是普通列表"
+    );
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert!(
+        !display.contains("- ["),
+        "新项 caret 在内容起点，应保持复选框隐藏态：{display:?}"
+    );
+    let boxes = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert!(
+        boxes.len() >= 2,
+        "两行都应有可见复选框（原项 + 新项）：{boxes:?}"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn delete_at_the_end_of_the_line_before_a_task_removes_only_the_newline(
+    cx: &mut TestAppContext,
+) {
+    // 回归：任务行的 `- ` 被投影隐藏后，Delete 上一行末尾的换行曾把 `- ` 一起吞掉，
+    // 留下裸 `[ ]`。display 区间终点映射必须停在隐藏 marker 之前。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    seed_task_note(&vault, "del 任务", "上一行文字\n- [ ] 后面应该有空格\n");
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器面板必须画出来");
+    cx.simulate_click(
+        gpui::point(
+            pane.origin.x + gpui::px(theme::PAD_X + 5.0),
+            pane.origin.y + gpui::px(theme::PAD_Y + 5.0),
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+
+    assert_eq!(
+        source_of(&view, cx),
+        "上一行文字- [ ] 后面应该有空格\n",
+        "Delete 只应删除换行，不能吞掉下一行的任务 marker"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn a_task_box_needs_a_trailing_space_to_render(cx: &mut TestAppContext) {
+    // 用户要求：`- [ ]` 后面没有空格时保持 Markdown 源码（普通列表项），不画复选框。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    seed_task_note(
+        &vault,
+        "无空格任务",
+        "- [ ]\n- [ ]后面没有空格\n- [ ] 有空格\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    let boxes = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert_eq!(
+        boxes.len(),
+        1,
+        "只有带尾随空格的 `- [ ] ` 才渲染复选框：{boxes:?}"
+    );
+    assert_eq!(boxes[0].0, 2, "可见复选框应属于第三行");
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert!(
+        display.contains("[ ]"),
+        "无空格的行必须保留字面 `[ ]`：{display:?}"
     );
     close_shell(&host, cx);
 }

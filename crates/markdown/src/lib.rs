@@ -308,7 +308,9 @@ pub struct ListItem {
     /// 任务框**源码**区间（`[ ]` / `[x]` / `[X]`）。
     ///
     /// 覆盖两个方括号与其内部字符（GFM 允许单个空格/Tab/`x`/`X`），
-    /// **不含** `]` 之后的空白或正文内容。`None` 表示该 item 不是任务项。
+    /// **不含** `]` 之后的空白或正文内容。`None` 表示该 item 不是任务项：
+    /// 既包括形状不符，也包括 `]` 后没有空格/Tab（如行尾裸 `- [ ]`），
+    /// 这类行按普通列表项显示，`[ ]` 保持字面 Markdown。
     ///
     /// 与 `pulldown-cmark` 的 `Event::TaskListMarker` 一一对应：状态看 [`Self::task`]，
     /// 写回时只替换这 3 个字节，缩进/marker/其它正文逐字不变（ADR 0019 S3）。
@@ -915,7 +917,9 @@ impl<'a> Builder<'a> {
                 let marker = Self::task_marker_span(self.source, range);
                 if let Some(frame) = self.items_stack.last() {
                     if let Some(item) = frame.item.and_then(|index| self.items.get_mut(index)) {
-                        item.task = Some(checked);
+                        // 没有尾随空格时整项按普通列表项处理（marker 正常投影成 bullet，
+                        // `[ ]` 保留为字面文本），不留 task 状态。
+                        item.task = marker.map(|_| checked);
                         item.task_marker = marker;
                     }
                 }
@@ -1392,6 +1396,11 @@ impl<'a> Builder<'a> {
             return None;
         }
         if !matches!(bytes[1], b' ' | b'\t' | b'x' | b'X') {
+            return None;
+        }
+        // GFM：任务框后必须紧跟空格/Tab；行尾直接换行（`- [ ]\n`）不算任务框，
+        // 否则 `- [ ]` 没有尾随空格也会渲染成复选框（用户明确要求保持 Markdown 源码）。
+        if !matches!(source.as_bytes().get(range.end), Some(b' ' | b'\t')) {
             return None;
         }
         Some(Span::new(range.start, range.end))

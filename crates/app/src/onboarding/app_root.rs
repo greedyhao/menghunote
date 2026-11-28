@@ -6412,6 +6412,8 @@ pub enum SettingsSection {
     Security,
     /// 插件（第一方核心插件总开关：模板/日记）。
     Plugins,
+    /// 回收站（保留策略）。
+    Trash,
     /// 关于（版本/构建信息）。
     About,
     /// 模板（第一方插件设置；仅在模板插件启用时显示）。
@@ -6422,7 +6424,7 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// 固定分类（永远显示；顺序 = 左侧导航顺序，分界线之前）。
-    pub const FIXED: [SettingsSection; 8] = [
+    pub const FIXED: [SettingsSection; 9] = [
         SettingsSection::Appearance,
         SettingsSection::Language,
         SettingsSection::Shortcuts,
@@ -6430,6 +6432,7 @@ impl SettingsSection {
         SettingsSection::Relay,
         SettingsSection::Security,
         SettingsSection::Plugins,
+        SettingsSection::Trash,
         SettingsSection::About,
     ];
 
@@ -6438,7 +6441,7 @@ impl SettingsSection {
         [SettingsSection::Templates, SettingsSection::DailyNotes];
 
     /// 全部分类（固定在前、插件在后；仅供枚举/测试，导航本身按固定/插件分组渲染）。
-    pub const ALL: [SettingsSection; 10] = [
+    pub const ALL: [SettingsSection; 11] = [
         SettingsSection::Appearance,
         SettingsSection::Language,
         SettingsSection::Shortcuts,
@@ -6446,6 +6449,7 @@ impl SettingsSection {
         SettingsSection::Relay,
         SettingsSection::Security,
         SettingsSection::Plugins,
+        SettingsSection::Trash,
         SettingsSection::About,
         SettingsSection::Templates,
         SettingsSection::DailyNotes,
@@ -6462,6 +6466,7 @@ impl SettingsSection {
             SettingsSection::Relay => "relay",
             SettingsSection::Security => "security",
             SettingsSection::Plugins => "plugins",
+            SettingsSection::Trash => "trash",
             SettingsSection::About => "about",
             SettingsSection::Templates => "templates",
             SettingsSection::DailyNotes => "daily_notes",
@@ -6516,6 +6521,7 @@ impl SettingsSection {
             SettingsSection::Relay => crate::ui_text::settings_nav_relay(),
             SettingsSection::Security => crate::ui_text::settings_nav_security(),
             SettingsSection::Plugins => crate::ui_text::settings_nav_plugins(),
+            SettingsSection::Trash => crate::ui_text::settings_nav_trash(),
             SettingsSection::About => crate::ui_text::settings_nav_about(),
             SettingsSection::Templates => crate::ui_text::settings_nav_templates(),
             SettingsSection::DailyNotes => crate::ui_text::settings_nav_daily_notes(),
@@ -7149,6 +7155,7 @@ impl AppRoot {
                 .justify_center()
                 .pt(px(56.0))
                 .bg(theme::overlay_scrim())
+                .occlude()
                 // 覆盖层拦住滚轮（不把滚动漏给下面的编辑器）。
                 .on_scroll(
                     cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
@@ -7160,6 +7167,12 @@ impl AppRoot {
                     MouseButton::Left,
                     cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
                         root.close_vault_manager(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
                     }),
                 )
@@ -7490,6 +7503,9 @@ impl AppRoot {
                             )),
                     );
             }
+            SettingsSection::Trash => {
+                content = content.child(crate::trash_settings::trash_settings_section());
+            }
             SettingsSection::Relay => {
                 content = content
                     .child(section_text(crate::ui_text::settings_relay_title()))
@@ -7562,6 +7578,7 @@ impl AppRoot {
                 .justify_center()
                 .pt(px(56.0))
                 .bg(theme::overlay_scrim())
+                .occlude()
                 // 设置页是覆盖层：滚轮/触控板滚动到这里就停住，不能穿透到下面的
                 // 编辑器（真机反馈：滚设置页时底部笔记也跟着滚）。
                 .on_scroll(
@@ -7574,6 +7591,13 @@ impl AppRoot {
                     MouseButton::Left,
                     cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
                         root.close_settings(cx);
+                    }),
+                )
+                // 右键也必须停在覆盖层，不能落到下面的编辑器/侧栏。
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
                     }),
                 )
                 .child(

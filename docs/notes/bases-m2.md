@@ -128,9 +128,13 @@ cargo test  -p menghunote-bases-core -p menghunote-bases-query
 
 ## 6. 未做（M3 起的范围）
 
+> **M3 动工前三项已裁定**（ADR §6.3，2026-11-23）：kanban 用 table 等价渲染（**排在 M3 最后实现**）；
+> **视图调整持久化写回**（表头排序 / 筛选增删，覆盖原 C2「配置只读」）；filters 并存宽松，
+> 按 `and` → `or` → `not` 取第一个。下列 M3 项按此口径执行。
+
 - `.base` YAML 解析与配置模型、filters（`and`/`or`/`not`、裸列表 U-07、并存 U-08）、
   `properties`/`displayName`、summaries、`groupBy/groupOrder/order/sort/limit`；
-- table/cards/list/kanban 视图与降级、事件去抖与按行脏标记重算（UI 层）；
+- table/cards/list/kanban 视图与降级、**视图级写回（sort/filters）**、事件去抖与按行脏标记重算（UI 层）；
 - cards/list 单元格编辑、`body_seq` 乐观校验、白名单、frontmatter 文本区间写回（M4）；
 - 导入/导出互操作、`doc_kind`、`.base` 全文索引/图谱规则（M5）；
 - 用户文档与差异清单定稿（M6）。

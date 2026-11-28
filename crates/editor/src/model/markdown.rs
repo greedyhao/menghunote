@@ -309,10 +309,17 @@ impl MarkdownWikiLink {
 ///
 /// 判定 `block` 的规则（写死，测试钉住）：
 ///
-/// 1. 图片 span 必须从行内容起点开始（行首缩进/列表 marker/引用前缀都会破坏它）；
-/// 2. 图片 span 之后到行内容结尾只能是空白（行尾空格/Tab 允许，不产生错位）；
-/// 3. 该行必须是普通段落（不是标题/引用/列表/围栏/缩进代码/表格/HTML/分隔线），
-///    且不在 [`ParsedMarkdown::opaque_spans`]（代码 / 表格 / 未支持块）里。
+/// 1. 图片必须在行内容里**独占**：`image.start` 之前只允许“行前缀”（行首缩进 /
+///    引用前缀 / 列表续行缩进），`image.end` 到行内容结尾只允许空格/Tab；
+/// 2. 允许的前缀（非空白的构造性前缀会破坏独占判定）：
+///    - 行首缩进：`info.span.start..image.start` 全是空格/Tab（如 `文字\n  ![img]`）；
+///    - 引用前缀：`info.quote.end..image.start` 全是空格/Tab（如 `> ![img]`）；
+///    - 列表/任务项**续行**：`info.list` 存在且 `is_item_start == false`，
+///      去掉引用前缀后只剩空白（如 `- 文字\n  ![img]`、`- [ ] 文字\n![img]`）；
+/// 3. 该行不能是标题/围栏代码/缩进代码/表格/HTML/分隔线，也不在
+///    [`ParsedMarkdown::opaque_spans`]（代码 / 表格 / 未支持块）里；
+/// 4. 列表项**首行**（`- ![img]` / `- [ ] ![img]`）暂不投影：bullet 与图片挤在同一行
+///    没有合理的 Object 布局（v1 保持源码）。
 ///
 /// 不满足时 `block = false`：**首版保持源码原样显示**（混排/行内图片），
 /// 绝不原子替换半行内容（否则会产生错位）。
@@ -973,11 +980,19 @@ impl MarkdownDocument {
     /// 第 `index` 个列表项在**隐藏态**下要显示的 marker 文本（bullet / 右对齐编号）。
     ///
     /// 有序列表示例（最大编号 10）：`" 9. "`、`"10. "` —— 编号右对齐、宽度稳定。
+    ///
+    /// **任务项返回空串**：`- ` / `1. ` 不再投影成 bullet/编号，隐藏态只显示自绘
+    /// 复选框占位（[`TASK_BOX_DISPLAY`]）。app 的 block_metrics 会把空 marker 与
+    /// `TASK_BOX_DISPLAY + 尾随空白` 拼起来算 hanging indent（内容列仍在复选框之后）。
     #[must_use]
     pub fn list_marker_text(&self, index: usize) -> Option<String> {
         let item = self.semantic.items.get(index)?;
         if item.marker.is_empty() {
             return None;
+        }
+        // ADR 0019 S3 修订：任务项只画复选框，不画列表圆点。
+        if item.task_marker.is_some() {
+            return Some(String::new());
         }
         if item.ordered {
             Some(format!(
@@ -1002,8 +1017,12 @@ impl MarkdownDocument {
     /// 与构造显现规则不同：caret 恰好在 `marker.end`（内容起点）时**不**显现，
     /// 这样按 `End`/点内容时仍显示 bullet。
     ///
-    /// ADR 0019 S3 起，任务项的 `[ ]`/`[x]` 也算 marker：caret 进入任务框同样整段
-    /// 显现源码（`- [ ] …`），于是点击/键盘进框时看到的是真实字符而不是自绘复选框。
+    /// ADR 0019 S3 起，任务项的 `[ ]`/`[x]` 也是“可进入”的源头：caret 进入任务框时
+    /// 整段显现源码（`- [ ] …`），点击/键盘进框时看到的是真实字符而不是自绘复选框。
+    ///
+    /// 任务项把 `- ` 与 `[ ]` 当成**一个整体 marker**：caret/选区命中 `-`、两者之间
+    /// 的空格或 `[ ]` 任意位置，都整段显现源码 `- [ ]`（用户明确要求）；隐藏态只画
+    /// 自绘复选框、不画列表圆点。普通列表仍只按自己的 marker 命中显现。
     pub fn list_marker_revealed(
         &self,
         index: usize,
@@ -1019,7 +1038,7 @@ impl MarkdownDocument {
                 len: self.semantic.items.len(),
             })?;
         let (start, end) = self.selection_bytes(selection)?;
-        Ok(item_span_revealed(item, start, end))
+        Ok(item_span_revealed(item, start, end, &self.source))
     }
 
     /// 一次性算出所有列表 marker 的显现状态（`true` = 显示源码 marker）。
@@ -1032,7 +1051,7 @@ impl MarkdownDocument {
             .semantic
             .items
             .iter()
-            .map(|item| item_span_revealed(item, start, end))
+            .map(|item| item_span_revealed(item, start, end, &self.source))
             .collect())
     }
 
@@ -1116,10 +1135,17 @@ impl MarkdownDocument {
             if item.marker.is_empty() || revealed.get(index).copied().unwrap_or(false) {
                 continue;
             }
+            let marker = self.range(item.marker.start, item.marker.end)?;
+            if item.task_marker.is_some() {
+                // ADR 0019 S3 修订：任务项不投影 bullet/编号 —— 隐藏态只有复选框。
+                // marker 整段隐藏（不是 Replace），display 因此从 `TASK_BOX_DISPLAY`
+                // 开始；任务框 Replace 由下面的循环生成（两段相邻、不重叠）。
+                hidden.push(marker);
+                continue;
+            }
             let Some(text) = self.list_marker_text(index) else {
                 continue;
             };
-            let marker = self.range(item.marker.start, item.marker.end)?;
             replacements.push(ProjectionPiece::Replace(marker, text));
         }
         // ADR 0019 S3：任务框 `[ ]`/`[x]` → 不可见占位（绘制层在这个 display 区间
@@ -1387,9 +1413,12 @@ fn caret_inside_span(start: usize, end: usize, span: SourceRange) -> bool {
 /// 一个列表 item 的 marker（含任务框）是否被 caret/选区显现。
 ///
 /// 规则与旧实现一致：折叠 caret 严格落在 `[start, end)` 内；非空选区取相交。
-/// 任务框与列表 marker 是**同一条**“进入即显现”规则（ADR 0019 S3）：
-/// 二者任一命中就整段显示源码。
-fn item_span_revealed(item: &semantic::ListItem, start: usize, end: usize) -> bool {
+///
+/// **任务项把 `- ` 与 `[ ]` 当成一个整体 marker**：caret/选区命中 `-`、`-` 与
+/// `[` 之间的空格、`[ ]` 任意位置，都整段显示源码 `- [ ]`（用户明确要求）。
+/// 隐藏态则只画自绘复选框，不画列表圆点；两者互斥，不会同时出现。
+/// 普通列表项仍按列表 marker 命中显现（caret 在 `- ` 上显示 `- `）。
+fn item_span_revealed(item: &semantic::ListItem, start: usize, end: usize, source: &str) -> bool {
     let hits = |span: &semantic::Span| {
         if start == end {
             span.start <= start && start < span.end
@@ -1397,9 +1426,21 @@ fn item_span_revealed(item: &semantic::ListItem, start: usize, end: usize) -> bo
             span.start < end && span.end > start
         }
     };
-    let marker_hit = !item.marker.is_empty() && hits(&item.marker);
-    let box_hit = item.task_marker.is_some_and(|span| hits(&span));
-    marker_hit || box_hit
+    if let Some(task_box) = item.task_marker {
+        let combined_start = if item.marker.is_empty() {
+            task_box.start
+        } else {
+            item.marker.start.min(task_box.start)
+        };
+        let mut combined_end = item.marker.end.max(task_box.end);
+        // 任务框与正文之间的那一个空格也属于整体 marker：caret 贴在 `]` 右侧时
+        // 也应显现源码，否则左移会先掉进占位符内部、视觉跳到 `[` 左边。
+        if matches!(source.as_bytes().get(combined_end), Some(b' ' | b'\t')) {
+            combined_end += 1;
+        }
+        return hits(&semantic::Span::new(combined_start, combined_end));
+    }
+    !item.marker.is_empty() && hits(&item.marker)
 }
 
 /// 合并有序/无序、可能重叠的 source 区间（保证升序、不重叠）。
@@ -1546,9 +1587,19 @@ fn collect_images(source: &str, semantic: &ParsedMarkdown) -> Vec<MarkdownImage>
 ///
 /// 条件（见 [`MarkdownImage`] 文档）：
 /// 1. 不在代码块 / 表格 / 未支持块（HTML）里；
-/// 2. 所在行是普通段落（不是标题/引用/列表/围栏/缩进代码/分隔线/表格/HTML）；
-/// 3. 图片 span 恰好从行内容起点开始；
-/// 4. 图片 span 之后到行内容结尾只有空白（行尾空格/Tab 允许）。
+/// 2. 图片在行内容里独占：图片之前只有“行前缀”（行首缩进 / 引用前缀 / 列表续行
+///    缩进，去掉构造性前缀后必须全是空格/Tab），图片之后到行内容结尾只有空白；
+/// 3. 该行是普通段落或引用行（列表续行在无引用时也是普通段落）；列表项**首行**、
+///    标题 / 代码 / 表格 / HTML / 分隔线一律不投影。
+///
+/// 允许的前缀（对应真实笔记里会遇到的写法）：
+/// - `文字\n  ![img]`：行首缩进；
+/// - `> 文字\n> ![img]`：引用前缀 `> ` 之后直接是图片；
+/// - `- 文字\n  ![img]`：列表续行（`info.list.is_some() && !is_item_start`）；
+/// - `- [ ] 文字\n![img]`：任务项 lazy continuation（图片行可以没有缩进）。
+///
+/// 仍拒绝：`文字 ![img]` / `![img] 文字`（混排/行内），以及 `- ![img]` 这种
+/// 列表首行写法（v1 不让 bullet/复选框与 Object 挤在同一行）。
 fn is_block_image(
     source: &str,
     semantic: &ParsedMarkdown,
@@ -1562,15 +1613,42 @@ fn is_block_image(
     let Some(info) = semantic.lines.get(line) else {
         return false;
     };
-    if info.kind != semantic::LineKind::Paragraph || info.list.is_some() || !info.quote.is_empty() {
-        return false;
-    }
-    if image.start != info.content.start || image.end > info.content.end {
-        return false;
-    }
-    source
+    // 图片之后到行内容终点只允许空格/Tab：`![img] 文字` 仍然是行内混排。
+    if !source
+        .as_bytes()
         .get(image.end..info.content.end)
-        .is_some_and(|tail| tail.bytes().all(|byte| byte == b' ' || byte == b'\t'))
+        .is_some_and(is_horizontal_blank)
+    {
+        return false;
+    }
+    // 列表项首行（`- ![img]` / `- [ ] ![img]`）不投影；续行才允许。
+    if info.list.as_ref().is_some_and(|list| list.is_item_start) {
+        return false;
+    }
+    // 行前缀判定：引用行从引用前缀之后算起，其它行从行首算起。
+    let prefix_start = if info.quote.is_empty() {
+        info.span.start
+    } else {
+        info.quote.end
+    };
+    if image.start < prefix_start
+        || !source
+            .as_bytes()
+            .get(prefix_start..image.start)
+            .is_some_and(is_horizontal_blank)
+    {
+        return false;
+    }
+    match info.kind {
+        semantic::LineKind::Paragraph => true,
+        semantic::LineKind::BlockQuote => !info.quote.is_empty(),
+        _ => false,
+    }
+}
+
+/// 字节切片是否只含水平空白（空格 / Tab；不含换行，调用方已按行切好）。
+fn is_horizontal_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| *byte == b' ' || *byte == b'\t')
 }
 
 /// 新解析器的表格块 → editor 的 [`MarkdownTable`]（ADR 0019 S3a）。

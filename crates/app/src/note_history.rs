@@ -547,12 +547,19 @@ impl Render for NoteHistoryPanel {
             .items_center()
             .justify_center()
             .bg(theme::overlay_scrim())
+            .occlude()
             .track_focus(&focused)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_panel, _event, _window, cx| {
                     cx.emit(NoteHistoryEvent::Closed);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_panel, _event, _window, cx| {
                     cx.stop_propagation();
                 }),
             )

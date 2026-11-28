@@ -1,4 +1,4 @@
-//! ADR 0019 S3b4：app headless「正文右键 → 插入 → 表格」集成测试。
+//! ADR 0019 S3b4：app headless「正文右键菜单（编辑动作 + 插入 → 表格）」集成测试。
 //!
 //! 真实 `AppShell` + 临时 vault（`CARGO_TARGET_TMPDIR`、不 sleep）+ 真实 `#[gpui::test]`
 //! 窗口：断言
@@ -17,8 +17,8 @@
 use std::path::Path;
 
 use gpui::{
-    div, point, px, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
-    ParentElement as _, Styled as _, TestAppContext, VisualTestContext,
+    div, point, px, AppContext as _, ClipboardItem, Entity, InteractiveElement as _, Modifiers,
+    MouseButton, ParentElement as _, Styled as _, TestAppContext, VisualTestContext,
 };
 use menghunote_app::editor::view::EditorView;
 use menghunote_app::shell::AppShell;
@@ -156,6 +156,70 @@ fn right_click_point(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
     point(editor.origin.x + px(80.0), editor.origin.y + px(20.0))
 }
 
+/// 源码字节 → 可点击的窗口坐标（字符左边界左侧 0.5px，行顶 + 8px）。
+fn point_at_byte(
+    view: &Entity<EditorView>,
+    byte: usize,
+    cx: &mut VisualTestContext,
+) -> gpui::Point<gpui::Pixels> {
+    let origin = cx
+        .update(|window, app| view.read(app).point_for_source_byte(byte, window))
+        .unwrap_or_else(|| panic!("源码字节 {byte} 必须能换算成窗口坐标"));
+    point(origin.x - px(0.5), origin.y + px(8.0))
+}
+
+fn click_at(view: &Entity<EditorView>, byte: usize, cx: &mut VisualTestContext) {
+    let position = point_at_byte(view, byte, cx);
+    cx.simulate_click(position, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn shift_click_at(view: &Entity<EditorView>, byte: usize, cx: &mut VisualTestContext) {
+    let position = point_at_byte(view, byte, cx);
+    let modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+    cx.run_until_parked();
+    cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+    cx.run_until_parked();
+}
+
+fn selection_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> (usize, usize) {
+    cx.update(|_window, app| {
+        let selection = view.read(app).selection();
+        (selection.anchor().get(), selection.head().get())
+    })
+}
+
+fn clipboard_text(cx: &mut VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+/// 右键正文并断言常规正文菜单出现（四个编辑项 + 插入入口都在）。
+fn open_body_menu(cx: &mut VisualTestContext) {
+    let position = right_click_point(cx);
+    cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("editor-context-menu").is_some(),
+        "右键正文必须弹出菜单"
+    );
+    for selector in [
+        "editor-context-cut",
+        "editor-context-copy",
+        "editor-context-paste",
+        "editor-context-select-all",
+        "editor-context-insert-table",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "普通正文右键菜单必须包含 `{selector}`"
+        );
+    }
+}
+
 /// 正文前 3 行（第 2 行是正文行），以及引用/列表/围栏都不参与。
 const NOTE_SOURCE: &str = "开头\n\n正文\n\n结尾\n";
 /// 把 caret 的字节位置换算成 scalar（日志/断言用）。
@@ -188,6 +252,18 @@ async fn right_click_opens_the_insert_menu_without_moving_the_caret(cx: &mut Tes
         cx.debug_bounds("editor-context-insert-table").is_some(),
         "菜单里必须有「表格」项"
     );
+    // 编辑区四行（剪切/复制/粘贴/全选）必须都在；菜单高度按行数计算，不能裁掉。
+    for selector in [
+        "editor-context-cut",
+        "editor-context-copy",
+        "editor-context-paste",
+        "editor-context-select-all",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "菜单里必须有 `{selector}`"
+        );
+    }
     assert_eq!(
         caret_of(&view, cx),
         (0, 0),
@@ -343,6 +419,88 @@ async fn insert_table_into_an_empty_document_is_an_object_on_line_zero(cx: &mut 
             scalar_of_byte(DEFAULT_TABLE, DEFAULT_TABLE.len())
         ),
         "caret 落在表格之后（文档末尾）"
+    );
+
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn context_menu_cut_removes_the_selection_and_copies_it(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    seed_note(&vault, "右键剪切", "abcdef");
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    click_at(&view, 1, cx);
+    shift_click_at(&view, 4, cx);
+    assert_eq!(selection_of(&view, cx), (1, 4), "先选中 bcd");
+
+    open_body_menu(cx);
+    click_selector(cx, "editor-context-cut");
+
+    assert_eq!(source_of(&view, cx), "aef", "右键剪切必须删除选区");
+    assert_eq!(
+        clipboard_text(cx),
+        Some("bcd".to_owned()),
+        "右键剪切必须把选区写进剪贴板"
+    );
+    assert!(
+        cx.debug_bounds("editor-context-menu").is_none(),
+        "动作执行后菜单必须消失"
+    );
+    // 一次撤销组：一次 Ctrl+Z 恢复。
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(source_of(&view, cx), "abcdef", "一次 Ctrl+Z 恢复");
+
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn context_menu_select_all_selects_the_whole_body(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    seed_note(&vault, "右键全选", "abcdef");
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+
+    open_body_menu(cx);
+    click_selector(cx, "editor-context-select-all");
+
+    assert_eq!(selection_of(&view, cx), (0, 6), "右键全选必须选中整篇正文");
+    assert!(
+        cx.debug_bounds("editor-context-menu").is_none(),
+        "动作执行后菜单必须消失"
+    );
+    assert_eq!(source_of(&view, cx), "abcdef", "全选不改正文");
+
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn context_menu_paste_inserts_the_clipboard_text_at_the_caret(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    seed_note(&vault, "右键粘贴", "abcdef");
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    assert_eq!(selection_of(&view, cx), (0, 0), "初始 caret 在文档开头");
+    cx.write_to_clipboard(ClipboardItem::new_string("粘贴-".to_owned()));
+
+    open_body_menu(cx);
+    click_selector(cx, "editor-context-paste");
+
+    assert_eq!(
+        source_of(&view, cx),
+        "粘贴-abcdef",
+        "右键粘贴必须在 caret 处插入剪贴板文本"
+    );
+    assert!(
+        cx.debug_bounds("editor-context-menu").is_none(),
+        "动作执行后菜单必须消失"
     );
 
     close_shell(&host, cx);

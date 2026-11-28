@@ -372,6 +372,11 @@ async fn ime_composition_hides_copy_button(cx: &mut TestAppContext) {
         cx.debug_bounds("code-copy-0").is_none(),
         "IME 组合中复制按钮必须隐藏（临时布局与 display 区间会错位）"
     );
+    assert_eq!(
+        background_count(&view, cx),
+        1,
+        "IME 组合期间代码块灰底必须仍然绘制（区间映射到临时 display）"
+    );
 
     // 取消组合 → 按钮恢复（组合中不画、也不该永久消失）。
     cx.simulate_keystrokes("f10");
@@ -384,6 +389,7 @@ async fn ime_composition_hides_copy_button(cx: &mut TestAppContext) {
         cx.debug_bounds("code-copy-0").is_some(),
         "组合结束后复制按钮必须恢复"
     );
+    assert_eq!(background_count(&view, cx), 1, "组合取消后灰底仍在");
 
     close_shell(&host, cx);
 }

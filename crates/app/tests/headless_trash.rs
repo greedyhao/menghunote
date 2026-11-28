@@ -141,6 +141,14 @@ fn open_shell(
     (host, cx)
 }
 
+fn close_shell(host: &Entity<ShellHost>, cx: &mut VisualTestContext) {
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_all(cx));
+    });
+    cx.run_until_parked();
+}
+
 fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -613,4 +621,135 @@ async fn close_paths_return_focus_and_selectors_exist(cx: &mut TestAppContext) {
         "关闭按钮必须关闭回收站"
     );
     assert!(editor_focused(cx), "关闭按钮关闭后焦点必须回到编辑器");
+}
+
+/// `notes` 里是否还有这一行（彻底删除后必须为 false）。
+fn note_exists(vault: &Vault, note_id: &str) -> bool {
+    let rows = vault
+        .query(
+            "SELECT COUNT(*) FROM notes WHERE note_id = ?1",
+            &[Value::Text(note_id.to_owned())],
+        )
+        .expect("查询 notes 失败");
+    matches!(
+        rows.first().and_then(|row| row.first()),
+        Some(Value::Integer(1))
+    )
+}
+
+#[gpui::test]
+async fn permanent_delete_needs_two_clicks_and_removes_the_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("purge");
+    let first = seed_note(&vault, "彻底删除 A", "A\n");
+    let second = seed_note(&vault, "彻底删除 B", "B\n");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    delete_note_via_menu(&host, cx, &first.node_id);
+    delete_note_via_menu(&host, cx, &second.node_id);
+    click_selector(cx, "ribbon-trash");
+    let panel = trash_panel(&host, cx);
+    assert_eq!(cx.update(|_window, app| panel.read(app).row_count()), 2);
+
+    // 第一次点击只进入二次确认：行还在，笔记还在。
+    click_selector(cx, "trash-purge-1");
+    assert_eq!(
+        cx.update(|_window, app| panel.read(app).row_count()),
+        2,
+        "第一次点彻底删除不能直接删"
+    );
+    assert!(
+        note_exists(&vault, &first.note_id),
+        "二次确认前 notes 行必须还在"
+    );
+
+    // 第二次点击才真正删除：行消失、正文行/结构节点清掉，另一篇不受影响。
+    click_selector(cx, "trash-purge-1");
+    assert!(
+        !note_exists(&vault, &first.note_id),
+        "确认后 notes 行必须删除"
+    );
+    let remaining = trashed_notes(&vault).expect("读回收站失败");
+    assert_eq!(remaining.len(), 1, "只应删掉确认的那一行");
+    assert_eq!(remaining[0].note_id, second.note_id);
+    assert_eq!(
+        cx.update(|_window, app| panel.read(app).row_count()),
+        1,
+        "面板列表必须刷新为剩余一行"
+    );
+    assert_eq!(
+        restored_notice(&host, cx).as_deref(),
+        Some("已彻底删除"),
+        "彻底删除成功必须有提示"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn right_click_on_trash_overlay_does_not_reach_the_note_below(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("right-click");
+    let seeded = seed_note(&vault, "底层笔记", "正文\n");
+    let (host, cx) = open_shell(cx, vault.clone());
+    click_selector(cx, "ribbon-trash");
+    assert!(cx.debug_bounds("trash-panel").is_some());
+
+    // 右键覆盖层空白：停留回收站；不弹出编辑器右键菜单、不关闭回收站。
+    right_click_selector(cx, "trash-panel");
+    assert!(
+        cx.debug_bounds("trash-panel").is_some(),
+        "右键覆盖层不能关闭回收站"
+    );
+    assert!(
+        cx.debug_bounds("context-menu").is_none(),
+        "右键不能穿透到底层笔记的右键菜单"
+    );
+    assert_eq!(
+        cx.update(|_window, app| host
+            .read(app)
+            .shell
+            .read(app)
+            .active_note_id()
+            .map(str::to_owned)),
+        Some(seeded.note_id),
+        "底层活动笔记不应被右键改变"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn trashed_notes_older_than_the_default_retention_are_purged_on_startup(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, vault) = temp_vault("retention");
+    let seeded = seed_note(&vault, "过期回收站", "旧正文\n");
+    // 直接追加删除事件（不经过 UI），再把投影时间改成 8 天前。
+    let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+    writer
+        .doc()
+        .delete_note(&seeded.node_id, 1)
+        .expect("删除事件写入失败");
+    writer
+        .commit("headless-trash-retention")
+        .expect("结构提交失败");
+    let old = 1_000i64;
+    vault
+        .exec_transaction(
+            &[menghunote_storage::Statement::new(
+                "UPDATE notes SET updated_at = ?1 WHERE note_id = ?2",
+                vec![Value::Integer(old), Value::Text(seeded.note_id.clone())],
+            )],
+            &[],
+        )
+        .expect("改写更新时间失败");
+    assert_eq!(trashed_notes(&vault).expect("读回收站失败").len(), 1);
+
+    // 默认保留 7 天：启动 AppShell 时自动彻底清理。
+    let (_host, _cx) = open_shell(cx, vault.clone());
+    assert!(
+        !note_exists(&vault, &seeded.note_id),
+        "超过 7 天的回收站笔记必须被自动彻底删除"
+    );
+    assert!(
+        trashed_notes(&vault).expect("读回收站失败").is_empty(),
+        "自动清理后回收站必须为空"
+    );
 }

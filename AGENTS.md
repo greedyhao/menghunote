@@ -749,8 +749,10 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   测试：editor **292** / app 默认 **577** / `--features dev-sync` **728** /
   `--no-default-features` **455**；新增 `headless_excalidraw` 9 个属性/分隔线用例。
   已知限制：属性很多时面板整体下推正文；只支持常用 YAML 子集；编辑会重写整段
-  frontmatter（注释/空行不保留）；无类型选择器/自动补全。详见
-  [`docs/notes/note-properties.md`](docs/notes/note-properties.md)。
+  frontmatter（注释/空行不保留）。**2026-11-23 起**支持属性类型（文本/数字/复选框/
+  日期/列表；**显式类型表**，默认 Text、手动切换、vault 级按 key 生效）、`tags`
+  系统固定类型、Text/Tags 历史值补全、属性右键菜单，所有属性输入框**失焦即保存**
+  （`property_input.rs` 统一），详见下方新条目。
 
 - **笔记顶部标题 / 路径 / 前进后退（2026-11-19）**：
   笔记主体顶部固定 header：`← →` 历史按钮 + `文件夹 / 子文件夹 / 标题` 路径面包屑 +
@@ -1192,3 +1194,70 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   [`docs/notes/bases-m2.md`](docs/notes/bases-m2.md)，M6 发布前并入 ADR §3.10 差异清单。
   **M3 起未做**：`.base` YAML/filters 解析、table/cards/list/kanban 渲染、
   summaries/groupBy/order/sort/limit、单元格编辑与写回、导入导出互操作。
+  **M3 动工前三项已裁定**（ADR §6.3，2026-11-23 15:35，**未开工**）：
+  kanban 用 table 等价渲染（按 `groupBy` 分组，**排在 M3 最后实现**）；
+  **视图调整持久化写回**（表头排序 `sort` / 筛选增删 `filters`，目标字段最小文本区间替换 +
+  `body_seq` 乐观校验，**覆盖原 C2「配置只读」裁决**；完整配置可视化编辑仍不做）；
+  filters `and`/`or`/`not` 并存**宽松**，按 `and` → `or` → `not` 顺序取第一个 + 警告。
+  列宽等无官方字段的调整不持久化（进差异清单）。
+
+- **日常体验修复（2026-11-23）**：
+  - **属性类型（显式）**：`PropertyType { Text, Number, Checkbox, Date, List, Tags }`；
+    类型**不再按值推断**，而是存在 vault `meta` 表键 `menghunote.property_types.v1`
+    （`property_types.rs`，纯文本 hex 格式，不新增 schema、不改同步 wire、本机不同步）。
+    所有属性默认 Text，面板类型图标/右键菜单手动切换；类型**按属性 key 全局生效**
+    （vault 内同名属性一起变）。`tags` 是系统保留 key，固定 Tags，不读/不写类型表、
+    不能切换。面板类型菜单做规范转换；复选框直接点击切换；日期选择器
+    （`property-date-picker`，切月/今天）；List/Tags 支持带引号项的 flow sequence。
+    新增 `property_input.rs` 统一所有属性输入框的**失焦即保存**（Enter 仍保存、Esc
+    取消，一次输入一条整篇替换/一个撤销组）。
+  - **属性补全 + 右键菜单**：Text/Tags 的 value 输入按前缀实时弹全库历史值
+    （`property_suggestions.rs` 读 `note_frontmatter_prop` 去重缓存，首次查询、提交
+    后补缓存；Tags 点选合并进逗号列表）。右键类型图标 = 属性类型/剪切/复制/粘贴/移除；
+    右键 key = 剪切/复制/粘贴（无属性类型）；`tags` 行没有属性类型项。菜单挂在面板根，
+    避免被后续行盖住；剪贴板项复制 `key: value`，剪切=复制+删除，粘贴可插入新属性
+    或替换当前 value。
+    已知限制：只支持 flow list（无块列表/嵌套）、类型表本机不参与多设备同步、
+    重写不保留注释、多行值不支持；补全只读已物化值，缓存不随外部同步自动失效。
+    详见 [`docs/notes/note-properties.md`](docs/notes/note-properties.md)。
+  - **正文输入一致性**：`Ctrl+A/X/C/V` 与标题输入框共用 `text_shortcuts` 语义
+    （Ctrl+A 有 frontmatter 时从正文起选，不选隐藏 `---`；Ctrl+X 复制+删除一次
+    撤销组）；右键菜单新增「剪切/复制/粘贴/全选」+ 分隔线 + 原「插入」；
+    正文双击按词选（`word_select.rs` 与标题共用 `word_range_at`）。
+  - **配对符号**：选区非空时输入 `( [ { < `` ` `` 在另一侧自动补齐（`editor/pair.rs`
+    纯规则 + `EditorController::wrap_selection` 一次 `EditRequest`，内层选区保持）；
+    折叠 caret 的反引号规则不变，代码块/表格/HTML 行不补。
+  - **图片复制**：选中图片对象 `Ctrl+C`/右键「复制」优先写图片二进制（同时带
+    Markdown 文本项，粘回本应用仍还原链接），字节缺失才退回 Markdown。
+  - **图片上下文**：列表续行/任务续行/引用/行首缩进的整行图片也投影成 Object
+    （对象行继承引用/列表缩进）；在文字行尾/行中粘贴图片时自动补换行使其独占一行，
+    不再留下行内 `![...](asset://…)` 源码。行内混排图片（文字与图片同一行）v1 仍
+    保持源码。
+  - **任务列表**：任务项隐藏态不再画列表圆点，只画自绘复选框（display 以
+    `TASK_BOX_DISPLAY` 开头）；`- [ ]` **后必须有空格/Tab** 才算任务框（行尾裸
+    `- [ ]` 按普通列表项保留字面 `[ ]`）。`- `、`[ ]` 和 `]` 后那一个空格作为整体
+    marker，caret/选区落在其中任意位置都整段显现源码；任务项回车继续创建
+    未勾选复选框（有序任务沿用下一个编号）。
+  - **wiki 链接补全**：正文输入未闭合 `[[query` 时弹全库笔记浮层（标题 + 目录），
+    `wiki_suggest.rs` 从侧栏树建共享索引，匹配 = 标题前缀 > 包含 > 模糊子序列 >
+    路径；↑/↓/Enter/点击插入 `[[标题]]`（一次 EditRequest），Esc 关闭且同 query
+    不自动弹回；代码块/表格编辑/对象源码编辑内不触发。未做 `#`/`^`/`|` 的
+    二级补全，详见 [`docs/notes/backlog-wiki-links-graph.md`](docs/notes/backlog-wiki-links-graph.md)。
+  - **回收站彻底删除 + 保留期限**：行内「彻底删除」二次确认后先
+    `StructureDoc::purge_node` 再 `purge_note_rows` 清本地投影（links/chunks/versions/
+    outbox/notes/正文 loro 文档）；设置新增「回收站」分类，保留 7/15/30 天/永不删除
+    （本机 `trash.json`，默认 7 天），打开回收站或启动时自动清理超期行。
+  - **弹层右键穿透**：回收站/设置/模板/日记/历史/搜索/图谱/图片放大/外链确认等
+    覆盖层根加 `occlude()` + 右键 `stop_propagation`，右键不再落到下面笔记。
+  - **IME 组合帧**：复选框与图片/表格对象的 display 区间都映射到
+    `composition_display()` 再绘制，输入时复选框不再消失、列表下方图片不再被画到
+    列表行上；代码块灰底同样继续绘制。
+  - **IME 代码块灰底**：组合期间按 `CompositionDisplay` 映射代码块 display 区间，
+    灰底不再消失（语法高亮仍按原规则在组合帧关闭）。
+  - **字体/空格**：正文、标题、侧栏、设置页改用比例字体 **Microsoft YaHei UI**；
+    代码块/行内代码仍用 Consolas。等宽字体导致的空格过宽问题消除。
+    详见 [`docs/notes/typography.md`](docs/notes/typography.md)。
+  - 测试：app 全量、editor、markdown、i18n 全绿；新增 `headless_properties`（11）、
+    `headless_clipboard`（6）、`headless_pairs`（3）、`headless_wiki_suggest`（3）、
+    图片上下文/任务/粘贴隔离用例；
+    fmt/clippy 干净。**Windows 真机观感（字体/复选框/图片/剪贴板）仍需用户验收。**

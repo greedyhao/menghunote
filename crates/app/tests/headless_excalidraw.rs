@@ -598,9 +598,11 @@ async fn editing_a_property_value_rewrites_the_yaml(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let source = source_of(&view, cx);
+    // `tags: []` 按类型推断是 List，Enter 提交仍按列表规范写成 flow sequence
+    // （本次改动新增的类型系统；Enter 保存语义不变，只是值格式规范化）。
     assert!(
-        source.contains("tags: rust"),
-        "属性值编辑必须写回 YAML，实际 {source:?}"
+        source.contains("tags: [rust]"),
+        "属性值编辑必须写回 YAML（列表规范写法），实际 {source:?}"
     );
     assert!(
         !source.starts_with("tags"),

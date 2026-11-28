@@ -745,6 +745,7 @@ impl Render for SearchOverlay {
             .justify_center()
             .pt(px(96.0))
             .bg(theme::overlay_scrim())
+            .occlude()
             .track_focus(&self.focus_handle)
             // 点空白（遮罩）= 关闭浮层；面板内部自己拦冒泡。
             .on_mouse_down(
@@ -754,6 +755,12 @@ impl Render for SearchOverlay {
                     move |_this, _event: &gpui::MouseDownEvent, window, cx| {
                         on_close(window, cx);
                     }
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|_this, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
                 }),
             )
             .on_key_down(

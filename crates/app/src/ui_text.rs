@@ -191,6 +191,30 @@ pub fn editor_menu_copy_markdown() -> String {
     t(msg::editor_menu::COPY_MARKDOWN)
 }
 
+/// 右键菜单「剪切」。
+#[must_use]
+pub fn editor_menu_cut() -> String {
+    t(msg::editor_menu::CUT)
+}
+
+/// 右键菜单「复制」。
+#[must_use]
+pub fn editor_menu_copy() -> String {
+    t(msg::editor_menu::COPY)
+}
+
+/// 右键菜单「粘贴」。
+#[must_use]
+pub fn editor_menu_paste() -> String {
+    t(msg::editor_menu::PASTE)
+}
+
+/// 右键菜单「全选」。
+#[must_use]
+pub fn editor_menu_select_all() -> String {
+    t(msg::editor_menu::SELECT_ALL)
+}
+
 // ---------------------------------------------------------------------------
 // 画布笔记（`.excalidraw`）+ Excalidraw 覆盖层
 // ---------------------------------------------------------------------------
@@ -1010,6 +1034,162 @@ pub fn properties_add() -> String {
 #[must_use]
 pub fn properties_no_value() -> String {
     t(msg::properties::NO_VALUE)
+}
+
+/// 属性类型「文本」。
+#[must_use]
+pub fn properties_type_text() -> String {
+    t(msg::properties::TYPE_TEXT)
+}
+
+/// 属性类型「数字」。
+#[must_use]
+pub fn properties_type_number() -> String {
+    t(msg::properties::TYPE_NUMBER)
+}
+
+/// 属性类型「复选框」。
+#[must_use]
+pub fn properties_type_checkbox() -> String {
+    t(msg::properties::TYPE_CHECKBOX)
+}
+
+/// 属性类型「日期」。
+#[must_use]
+pub fn properties_type_date() -> String {
+    t(msg::properties::TYPE_DATE)
+}
+
+/// 属性类型「列表」。
+#[must_use]
+pub fn properties_type_list() -> String {
+    t(msg::properties::TYPE_LIST)
+}
+
+/// 日期选择器「今天」。
+#[must_use]
+pub fn properties_today() -> String {
+    t(msg::properties::TODAY)
+}
+
+/// 列表属性输入提示。
+#[must_use]
+pub fn properties_list_hint() -> String {
+    t(msg::properties::LIST_HINT)
+}
+
+/// 日期属性输入提示。
+#[must_use]
+pub fn properties_date_hint() -> String {
+    t(msg::properties::DATE_HINT)
+}
+
+/// 属性右键菜单「移除」。
+#[must_use]
+pub fn properties_remove() -> String {
+    t(msg::properties::REMOVE)
+}
+
+/// 属性右键菜单「属性类型」。
+#[must_use]
+pub fn properties_type_menu() -> String {
+    t(msg::properties::TYPE_MENU)
+}
+
+/// `[[` 补全底部提示：`#` 链接标题。
+#[must_use]
+pub fn editor_wiki_heading_hint() -> String {
+    t(msg::editor_menu::WIKI_HEADING_HINT)
+}
+
+/// `[[` 补全底部提示：`^` 链接文本块。
+#[must_use]
+pub fn editor_wiki_block_hint() -> String {
+    t(msg::editor_menu::WIKI_BLOCK_HINT)
+}
+
+/// `[[` 补全底部提示：`|` 指定显示文本。
+#[must_use]
+pub fn editor_wiki_alias_hint() -> String {
+    t(msg::editor_menu::WIKI_ALIAS_HINT)
+}
+
+/// 设置页分类「回收站」。
+#[must_use]
+pub fn settings_nav_trash() -> String {
+    t(msg::settings::NAV_TRASH)
+}
+
+/// 回收站设置区标题。
+#[must_use]
+pub fn settings_trash_title() -> String {
+    t(msg::settings::TRASH_TITLE)
+}
+
+/// 回收站「保留时间」。
+#[must_use]
+pub fn settings_trash_retention() -> String {
+    t(msg::settings::TRASH_RETENTION)
+}
+
+/// 回收站保留策略说明。
+#[must_use]
+pub fn settings_trash_hint() -> String {
+    t(msg::settings::TRASH_HINT)
+}
+
+/// 保留 7 天。
+#[must_use]
+pub fn settings_trash_7d() -> String {
+    t(msg::settings::TRASH_7D)
+}
+
+/// 保留 15 天。
+#[must_use]
+pub fn settings_trash_15d() -> String {
+    t(msg::settings::TRASH_15D)
+}
+
+/// 保留 30 天。
+#[must_use]
+pub fn settings_trash_30d() -> String {
+    t(msg::settings::TRASH_30D)
+}
+
+/// 永不删除。
+#[must_use]
+pub fn settings_trash_never() -> String {
+    t(msg::settings::TRASH_NEVER)
+}
+
+/// 「当前：<策略>」。
+#[must_use]
+pub fn settings_trash_current(value: &str) -> String {
+    t_with(msg::settings::TRASH_CURRENT, &[("name", value)])
+}
+
+/// 回收站行「彻底删除」。
+#[must_use]
+pub fn trash_purge() -> String {
+    t(msg::trash::PURGE)
+}
+
+/// 回收站行「确认彻底删除」。
+#[must_use]
+pub fn trash_purge_confirm() -> String {
+    t(msg::trash::PURGE_CONFIRM)
+}
+
+/// 彻底删除成功提示。
+#[must_use]
+pub fn trash_purged() -> String {
+    t(msg::trash::PURGED)
+}
+
+/// 彻底删除失败提示。
+#[must_use]
+pub fn trash_purge_failed() -> String {
+    t(msg::trash::PURGE_FAILED)
 }
 
 #[cfg(test)]

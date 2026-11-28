@@ -880,8 +880,19 @@ impl ProjectionMap {
             }
             SegmentKind::Replace => {
                 if at <= segment.display_start().get() {
-                    // 选区在 marker 之前结束：不包含 marker。
-                    Some(segment.source.start())
+                    // 选区在 marker 之前结束：不包含 marker。注意 Replace 前面可能紧贴
+                    // 零宽隐藏段（任务项的 `- ` 被隐藏后，`[ ]` 才替换成占位符）：
+                    // 此时 display 边界对应的是**隐藏段之前**的 source 位置，不能取
+                    // 替换段自己的 source.start，否则「删上一行末尾换行」会连下一行
+                    // 的 `- ` 一起吞掉。取前一个可见 Copy 段末尾（没有则文档起点）。
+                    self.segments[..index]
+                        .iter()
+                        .rev()
+                        .find(|previous| previous.kind == SegmentKind::Copy)
+                        .map_or_else(
+                            || Some(SourceByte::new(0)),
+                            |previous| Some(previous.source.end()),
+                        )
                 } else {
                     Some(segment.source.end())
                 }

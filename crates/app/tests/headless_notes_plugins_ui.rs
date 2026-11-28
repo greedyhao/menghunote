@@ -538,3 +538,44 @@ async fn disabling_active_plugin_section_falls_back_to_plugins(cx: &mut TestAppC
     assert!(templates::preferences().enabled);
     bounds_of(cx, "settings-nav-templates");
 }
+
+#[gpui::test]
+async fn trash_settings_section_renders_and_right_click_stays_in_the_overlay(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, layout) = temp_layout("trash-settings");
+    let (root, cx) = open_root(cx, layout);
+    open_settings(&root, cx);
+
+    click_selector(cx, "settings-nav-trash");
+    bounds_of(cx, "settings-trash");
+    for selector in [
+        "settings-trash-retention-7",
+        "settings-trash-retention-15",
+        "settings-trash-retention-30",
+        "settings-trash-retention-never",
+        "settings-trash-current",
+    ] {
+        bounds_of(cx, selector);
+    }
+    assert!(
+        cx.debug_bounds("settings-theme-light").is_none(),
+        "只渲染当前分类：外观按钮不应同时存在"
+    );
+
+    let panel = bounds_of(cx, "dev-sync-settings");
+    cx.simulate_mouse_down(
+        panel.center(),
+        gpui::MouseButton::Right,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| root.read(app).settings_is_open()),
+        "右键覆盖层不能关闭设置页或穿透到底层"
+    );
+    assert!(
+        cx.debug_bounds("dev-sync-settings").is_some(),
+        "右键后设置页必须还在"
+    );
+}

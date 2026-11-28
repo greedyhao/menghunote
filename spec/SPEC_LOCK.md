@@ -19,8 +19,9 @@
 | 存档策略 | `spec/snapshot/` 只存筛选后关键片段 + URL + 日期；整页 HTML 与模型快照 `NOT_ARCHIVED`，见 `spec/snapshot/INDEX.md` |
 | 探针边界 | M0 唯一代码产出；零依赖、独立 workspace、不进根 workspace、不是 M2 引擎起点 |
 
-**硬约束（沿用 ADR，不重开）**：`.base` 是库内文档、行数据查物化、core 零 IO、配置只读、
-单元格只写目标笔记；凡未核实项走 `UNVERIFIED` 错误态，不猜。
+**硬约束（沿用 ADR，不重开）**：`.base` 是库内文档、行数据查物化、core 零 IO、
+**配置仅视图级写回（`sort` / `filters`，ADR §6.3-B）**、单元格只写目标笔记；
+凡未核实项走 `UNVERIFIED` 错误态，不猜。
 
 ## 1. 版本基线
 
@@ -230,7 +231,7 @@
 | `table` | 1.9 | https://obsidian.md/help/bases/views | v1 纳入（M3 实现）；summaries/groupOrder/order/sort/groupBy/limit | `views/table.base.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | `cards` | 1.9 | 同上 | v1 纳入（M4 实现） | `views/cards.base.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | `list` | 1.10 | 同上 | v1 纳入（M4 实现） | `views/list.base.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
-| `kanban` | **1.14（核心视图）** | 同上 | v1 纳入（M3 实现）；**渲染策略 `pending-§6-7`**（等 M3 拍板是否 table 等价渲染）；配置本质是 `groupBy` + `groupOrder` | `views/kanban.base.yaml`（含 `render_policy: pending-§6-7`） | P0_SIGNED | 寇豆码 / 2026-11-22 |
+| `kanban` | **1.14（核心视图）** | 同上 | v1 纳入（M3 实现）；**渲染策略已决（ADR §6.3-A）：table 等价渲染（按 `groupBy` 分组），排在 M3 最后实现**；不做看板拖拽；配置本质是 `groupBy` + `groupOrder` | `views/kanban.base.yaml`（含 `render_policy: table-equivalent`） | P0_SIGNED | 寇豆码 / 2026-11-22（2026-11-23 裁定） |
 | `map` | 1.10（需 Maps 插件） | 同上 | **`RECORDED_DEGRADATION`**：v1 不做，但保留配置、空态不崩（`availability: v1-not-planned`） | `views/map.base.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | 未知 / 未实现 type | — | 官方允许插件新增 layout（`views` 页） | **保留配置、空态、不崩**（高频触发）；不宣称「规范覆盖仅剩 map」 | `views/unknown.base.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
 
@@ -244,8 +245,8 @@
 | 递归 object（`and` / `or` / `not`） | "may contain one of `and`, `or`, or `not`"；异构列表；`not` = "None of the following are true" | S-01 / S-04 | v1 纳入；`not` 非常规形态另见 U-08 | `filters/and.yaml` `or.yaml` `not.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | 全局 + view AND 拼接 | "will be concatenated with an `AND`" | S-01 | v1 纳入 | `filters/global-plus-view.yaml` | P0_SIGNED | 寇豆码 / 2026-11-22 |
 | 顶层裸列表 | **官方未载明** | S-01（仅列两形态） | `sign: UNVERIFIED`：错误态或明确警告，**不静默按 and** | `filters/bare-list.yaml` | **UNVERIFIED** | 寇豆码 / 2026-11-22 |
-| `and`/`or`/`not` 并存 | 官方只写 "one of"，容忍度未核实 | S-01 | 按 ADR §3.5 默认「取其一 + 警告 + 源码位置提示」；标 `PENDING_§6-9`，**M0 不拍板改严格拒绝** | `filters/coexist.yaml` | PENDING_§6-9 | 寇豆码 / 2026-11-22 |
-| `not` 非常规形态 | 官方仅给「列表 of 条件」形态 | S-01 / S-04 | U-08 冻结：错误态，不猜 | `filters/not.yaml`（正规范例）+ §6 U-08 | **UNVERIFIED** | 寇豆码 / 2026-11-22 |
+| `and`/`or`/`not` 并存 | 官方只写 "one of"，容忍度未核实 | S-01 | **已决（ADR §6.3-C）：宽松，按 `and` → `or` → `not` 顺序取第一个存在的键，其余忽略 + 警告 + 源码位置提示** | `filters/coexist.yaml` | SIGNED（2026-11-23 裁定） | 寇豆码 / 2026-11-23 |
+| `not` 非常规形态 | 官方仅给「列表 of 条件」形态 | S-01 / S-04 | U-08 的 `not` 非常规形态仍冻结：错误态，不猜（并存部分已由 §6.3-C 解冻） | `filters/not.yaml`（正规范例）+ §6 U-08 | **UNVERIFIED** | 寇豆码 / 2026-11-22 |
 
 ## 6. UNVERIFIED 冻结清单
 
@@ -263,7 +264,7 @@
 | U-05 | `reduce` 的 `acc` 规则 | Functions 页现有签名 `reduce(expression: Any, acc: Any)` 且明载 `value/index/acc` 绑定与示例；未载空列表行为 | 2026-11-23 用户裁定依 Functions 页解冻：acc 累加器/value 元素/初值第二参数；空列表错误态 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-06 | `if()` 短路 | `if(condition, trueResult, falseResult?)` 明载返回值，未载是否惰性求值分支 | 2026-11-23 用户裁定惰性：只求值选中分支 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-07 | 顶层裸列表 filters | 官方只载「单 string」与「递归 object」两形态 | `sign: UNVERIFIED`；错误态或明确警告，不静默按 and | 寇豆码 | 官方补载或 team-lead 拍板 | FROZEN |
-| U-08 | `and`/`or`/`not` 并存 + `not` 非常规形态 | 官方 "may contain one of" 未载三者并存容忍度；`not` 仅给常规列表形态 | 并存按 ADR §3.5 宽松默认（取其一 + 警告 + 源码位置提示），标 `PENDING_§6-9`；`not` 非常规形态错误态 | 寇豆码 | ADR §6-9 由 team-lead 拍板宽松/严格后更新 | FROZEN（并存项 PENDING_§6-9） |
+| U-08 | `and`/`or`/`not` 并存 + `not` 非常规形态 | 官方 "may contain one of" 未载三者并存容忍度；`not` 仅给常规列表形态 | 2026-11-23 用户裁定：并存**宽松**，按 `and` → `or` → `not` 顺序取第一个 + 警告 + 源码位置提示；`not` 非常规形态仍错误态 | 寇豆码 | — | **UNFROZEN 2026-11-23（并存项，ADR §6.3-C）** |
 | U-09 | `/` 词法消歧与正则体边界 | `/` 既作除号又作正则定界符，官方未载完整消歧规则 | 2026-11-23 用户裁定解冻 ADR §3.4 启发式（前 token 位置）；M2 须 fuzz/proptest 收敛 | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
 | U-10 | `types.json` 官方路径 | `/help/properties` 与 `/help/plugins/properties` 均未载明文件路径 | 已知差异（ADR §3.10 属性类型注册表差异）；路径保持 UNVERIFIED，不阻塞 | 寇豆码 | 官方补载路径或 team-lead 决定随导入读取 | FROZEN |
 | U-11 | 嵌套 thunk 遮蔽（`value`/`index`/`acc`/`values`） | 官方载各绑定名，未载嵌套时的遮蔽/作用域优先级 | 2026-11-23 用户裁定内层遮蔽外层（词法作用域惯例） | 寇豆码 | — | **UNFROZEN 2026-11-23**（ADR §6.2） |
@@ -280,7 +281,7 @@
 | `.base` 正文纳入全文索引 | §3.2 | **按 ADR 现状记录：仍纳入索引**；"filter 文本会被搜到" 属已知差异，不擅改承诺 |
 | 属性类型注册表 / `types.json` | §3.10 / §6-10 | 官方未载路径（U-10）；`pages: "123"` 按注册表是 number、本应用推断 string 的差异保留 |
 | `file.backlinks` / rollup 刷新语义 | §3.8 / §3.10 | Formulas 页印证「只编辑被链接笔记可能要重开 base」；v1 按 ADR 依赖图即时失效，非对齐 |
-| 视图调整不持久化 / 配置只读 | §3.9 / §3.10 | ADR 承诺不变 |
+| 视图调整持久化范围 | §3.9 / §3.10 | **2026-11-23 裁定（§6.3-B）：表头排序 / 筛选增删写回 `.base`；列宽等无官方字段不持久化** |
 | flow-style frontmatter 只读 | §3.7 / §3.10 | Properties 页 JSON frontmatter 会被存为 YAML，支撑收窄 |
 | map / 插件视图缺失 | §3.9 / §3.10 | `map` 需 Maps 插件；6 行矩阵标 `RECORDED_DEGRADATION`；Kanban 是核心视图，不得说「仅剩 map」 |
 | `file.tags/links/embeds/backlinks/properties` | §3.10 | **全部记录签字并承诺纳入 v1**，不改 ADR §3.10；见 §2.9 |
@@ -319,9 +320,9 @@
 | 版本基线 1.15.1 / 2026-11-12（官方 changelog 现场核实） | 寇豆码 | 2026-11-22 | LOCKED |
 | 函数表 10 分组 + Global（名称/签名/返回类型/P0 边界） | 寇豆码 | 2026-11-22 | 默认 `P0_SIGNED`；`mean()` 与 `file.basename` 等 UNVERIFIED 项除外 |
 | 类型表 17 变体 + Error 错误态载体 | 寇豆码 | 2026-11-22 | Html/Image/Icon = UNVERIFIED（按 Unknown 错误态） |
-| 视图矩阵 6 行 | 寇豆码 | 2026-11-22 | map = `RECORDED_DEGRADATION`；kanban 渲染策略 `pending-§6-7` |
-| filters 组合矩阵 6 形态 | 寇豆码 | 2026-11-22 | 裸列表 UNVERIFIED；并存 `PENDING_§6-9` |
-| UNVERIFIED 冻结清单 U-01..U-12 | 寇豆码（冻结）/ team-lead（解冻批准） | 2026-11-22 | FROZEN；责任人非空 |
+| 视图矩阵 6 行 | 寇豆码 | 2026-11-22 | map = `RECORDED_DEGRADATION`；kanban 渲染策略已决（table 等价渲染，M3 最后实现，ADR §6.3-A） |
+| filters 组合矩阵 6 形态 | 寇豆码 | 2026-11-22 | 裸列表 UNVERIFIED；并存已决（宽松 + `and`→`or`→`not` 顺序，ADR §6.3-C） |
+| UNVERIFIED 冻结清单 U-01..U-12 | 寇豆码（冻结）/ team-lead（解冻批准） | 2026-11-22 | U-01/U-05/U-06/U-09/U-11 已解冻（§6.2）；U-08 并存项已解冻（§6.3-C）；其余 FROZEN |
 | 探针 8 例式门禁 | 寇豆码 | 2026-11-22 | 见 §8 与 `spec/probe/OUTPUT.txt` |
 | 已知差异引用 | 寇豆码 | 2026-11-22 | 指针 → ADR §3.10，未复制、未改承诺 |
 

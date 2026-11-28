@@ -1994,7 +1994,7 @@ async fn settings_nav_switches_sections_and_keeps_old_selectors(cx: &mut TestApp
     cx.simulate_click(entry.center(), Modifiers::default());
     cx.run_until_parked();
 
-    // 左侧导航固定、8 个固定分类 + 分界线 + 已启用的插件分类；默认选中「外观」。
+    // 左侧导航固定、9 个固定分类 + 分界线 + 已启用的插件分类；默认选中「外观」。
     // 「实例」分类已移除（创建 vault 改由 Main 左下角的「管理仓库」承担）。
     expect_bounds(cx, "settings-nav");
     for section in [

@@ -44,6 +44,8 @@ use gpui::{
 };
 
 use crate::editor::theme;
+// 双击选词规则与正文共用一份（`word_select` 是唯一实现，避免两边分词漂移）。
+use crate::word_select::word_range_at;
 
 /// 输入框对宿主（`AppShell`）的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1527,53 +1529,6 @@ fn paint_border(window: &mut Window, bounds: Bounds<Pixels>, color: gpui::Rgba) 
     }
 }
 
-/// 双击选词：返回 `byte` 所在连续词字符的字节区间。
-///
-/// 词字符 = Unicode alphanumeric 或 `_`；标点/空白/emoji 作为分隔符（emoji 不是
-/// alphanumeric，双击它只会选它自己的 grapheme 边界）。只用于标题栏双击，不改变
-/// 正文编辑器的分词规则。
-fn word_range_at(text: &str, byte: usize) -> (usize, usize) {
-    let byte = byte.min(text.len());
-    // 双击位置本身不是词字符（空白/标点/emoji）：只选这一个完整字符，
-    // 不要向左右吃掉相邻单词。
-    if let Some(current) = text[byte..].chars().next() {
-        if !is_word_char(current) {
-            return (byte, byte + current.len_utf8());
-        }
-    }
-    let mut start = byte;
-    while start > 0 {
-        let Some(prev) = text[..start].chars().next_back() else {
-            break;
-        };
-        if !is_word_char(prev) {
-            break;
-        }
-        start -= prev.len_utf8();
-    }
-    let mut end = byte;
-    while end < text.len() {
-        let Some(next) = text[end..].chars().next() else {
-            break;
-        };
-        if !is_word_char(next) {
-            break;
-        }
-        end += next.len_utf8();
-    }
-    if start == end {
-        // 空文本/文件末尾：至少给一个可见字符（或保持空）。
-        if let Some(prev) = text[..byte].chars().next_back() {
-            start = byte - prev.len_utf8();
-        }
-    }
-    (start, end)
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
 /// 闪烁半周期剩余时间（纯函数，便于单测；不读全局时钟）。
 ///
 /// 时钟回拨或已经到点都夹到 [`Duration::ZERO`]——`Duration` 减法溢出的代价是
@@ -1619,22 +1574,8 @@ mod tests {
         RenameState::selecting_all(text)
     }
 
-    #[test]
-    fn double_click_word_range_handles_cjk_ascii_and_punctuation() {
-        let text = "项目Alpha beta";
-        let start = text.find("Alpha").unwrap();
-        let (s, e) = super::word_range_at(text, start + 2);
-        assert_eq!(
-            &text[s..e],
-            "项目Alpha",
-            "CJK + ASCII 连续 alphanumeric 视为一个词"
-        );
-        let space = text.find(' ').unwrap();
-        let (s, e) = super::word_range_at(text, space);
-        assert_eq!(&text[s..e], " ", "空白双击至少选中一个字符");
-        let (s, e) = super::word_range_at("😀x", 0);
-        assert_eq!(&[s, e], &[0, 4], "emoji 不是词字符，双击只选自身");
-    }
+    // 双击选词的规则单测已随实现迁到 `crate::word_select::tests`
+    // （`double_click_word_range_handles_cjk_ascii_and_punctuation`）。
 
     #[test]
     fn prefill_at_end_has_no_selection() {

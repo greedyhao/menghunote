@@ -470,6 +470,49 @@ pub fn batch_markdown(items: &[PendingAttachment]) -> (String, Vec<u64>) {
     (markdown, starts)
 }
 
+/// 把一批图片的 Markdown 变成**独占整行的块**（ADR 0019 S2b 的粘贴体验修正）。
+///
+/// 只对图片批次生效：普通文本/附件链接保持原来的行内插入语义。
+///
+/// 背景：`Ctrl+V` 把图片插在文字行尾时，正文会得到
+/// `文字![图](asset://…)`——图片不是“整行独占”，投影层按约定保持源码，
+/// 用户看到的就是一串 Markdown 标记。这里在**插入前**按光标上下文补最少的换行：
+///
+/// - 插入点左侧同一行还有非空白文字 → 前面补一个 `\n`；
+/// - 插入点右侧同一行还有非空白文字 → 末尾补一个 `\n`（后续文字整行下移）；
+/// - 插入点已经在行首/行尾、或左右只有空白 → 不补（避免无意义空行）。
+///
+/// 只补一个换行而不是空行：前后都是普通段落时，图片行本来就独占一行即可投影。
+/// 是否图片由 Markdown 首字符 `!` 判断（图片语法 `![alt](dest)`）；调用方仍负责
+/// 校验锚点未移动、把结果当作**一次**编辑事务插入。
+#[must_use]
+pub fn isolate_block_image_markdown(source: &str, anchor: usize, markdown: &str) -> String {
+    if !markdown.starts_with("![") {
+        return markdown.to_owned();
+    }
+    let anchor = anchor.min(source.len());
+    if !source.is_char_boundary(anchor) {
+        return markdown.to_owned();
+    }
+    let line_start = source[..anchor]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let line_end = source[anchor..]
+        .find('\n')
+        .map_or(source.len(), |offset| anchor + offset);
+    let before = &source[line_start..anchor];
+    let after = &source[anchor..line_end];
+    let mut out = String::with_capacity(markdown.len() + 2);
+    if !before.trim().is_empty() {
+        out.push('\n');
+    }
+    out.push_str(markdown);
+    if !after.trim().is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 /// 把已读取的附件写进 `assets` / `asset_refs`（**不碰编辑器**）。
 ///
 /// `start_byte` 是链接在正文 source 坐标里的起点（调用方按光标计算），`body_seq` 是
@@ -1125,5 +1168,39 @@ mod tests {
             Some(ImportImageFormat::Png),
             "落库字节必须是 PNG（否则预览仍不认）"
         );
+    }
+
+    #[test]
+    fn block_image_markdown_gets_its_own_line_without_touching_other_attachments() {
+        let image = "![图.png](asset://abc)";
+        // 文字行尾：前面补一个换行，图片整行独占。
+        assert_eq!(
+            isolate_block_image_markdown("上一行文字", "上一行文字".len(), image),
+            format!("\n{image}")
+        );
+        // 光标在文字行尾（换行符之前）：仍要补一个换行，图片才能独占一行。
+        assert_eq!(
+            isolate_block_image_markdown("上一行文字\n", "上一行文字".len(), image),
+            format!("\n{image}")
+        );
+        // 光标已经在新行行首：不补。
+        assert_eq!(
+            isolate_block_image_markdown("上一行文字\n", "上一行文字\n".len(), image),
+            image
+        );
+        // 光标在行中：两侧都补，后面的文字下移，不被打进图片行。
+        let source = "前文 后文";
+        assert_eq!(
+            isolate_block_image_markdown(source, "前文 ".len(), image),
+            format!("\n{image}\n")
+        );
+        // 非图片附件（普通链接）保持行内语义。
+        let file = "[附件：a.pdf](asset://abc)";
+        assert_eq!(
+            isolate_block_image_markdown("文字", "文字".len(), file),
+            file
+        );
+        // 左侧只有空白也不补。
+        assert_eq!(isolate_block_image_markdown("   ", 3, image), image);
     }
 }

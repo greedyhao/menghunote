@@ -44,9 +44,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, point, px, size, svg, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle,
-    Entity, ExternalPaths, FocusHandle, Focusable, ImageSource, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, Pixels, Point, Render, SharedString, Window,
+    div, img, point, px, size, svg, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem,
+    ClipboardString, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, Image,
+    ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, Render,
+    SharedString, Window,
 };
 use menghunote_editor::model::frontmatter;
 use menghunote_editor::model::markdown::MarkdownDrawing;
@@ -73,10 +74,13 @@ use crate::drawing::drawing_asset_key;
 use crate::note_properties::NotePropertiesPanel;
 use crate::shortcuts::{self, CommandId};
 use crate::sidebar_rename::{RenameEvent, RenameInput};
+use crate::ui_text;
+use crate::word_select::word_range_at;
 
 use super::clipboard::{
-    choose_paste, AssetRefSummary, ImportPayload, ImportReport, ImportSource, ImportedSummary,
-    PasteAction, SharedImportWriter, MARKDOWN_METADATA_PREFIX,
+    choose_paste, clipboard_image_format, AssetRefSummary, ImportImageFormat, ImportPayload,
+    ImportReport, ImportSource, ImportedSummary, PasteAction, SharedImportWriter,
+    MARKDOWN_METADATA_PREFIX,
 };
 use super::code_highlight::{self, CodeHighlightClass};
 use super::element::EditorElement;
@@ -173,33 +177,55 @@ impl TableDeleteAxis {
     }
 }
 
-/// 正文右键菜单（ADR 0019 S3b4）：正文空白处是「插入 → 表格」，普通链接上是
-/// 「打开链接 / 复制链接 / 复制 Markdown」。
+/// 正文右键菜单（ADR 0019 S3b4）：普通位置是「剪切/复制/粘贴/全选 + 插入」，
+/// 普通链接上是「打开链接 / 复制链接 / 复制 Markdown」。
 ///
 /// 只存右键**落点**（窗口坐标）与菜单目标：渲染时按编辑器视口夹取，不改变正文
-/// caret/选区。插入位置始终是打开菜单时的正文 caret/选区（右键本身不落 caret）。
+/// caret/选区。编辑动作作用在打开菜单时的正文 caret/选区（右键本身不落 caret）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EditorContextMenu {
     /// 右键落点（窗口坐标；菜单面板左上角的锚点）。
     position: Point<Pixels>,
-    /// 菜单内容（普通链接 / 正文插入）。
+    /// 菜单内容（普通正文 / 普通链接）。
     target: EditorContextMenuTarget,
 }
 
 /// 正文右键菜单的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EditorContextMenuTarget {
-    /// 正文空白处：「插入 → 表格」/「插入 → 模板…」（模板插件启用时多一项）。
-    Insert,
+    /// 普通正文：「剪切/复制/粘贴/全选」+「插入 → 表格 / 模板…」。
+    Body,
     /// 普通链接：打开 / 复制链接 / 复制 Markdown。
     Link(ExternalLinkHit),
 }
 
-/// 正文右键菜单「插入 → 模板…」多一行时增加的高度（像素）。
+/// 正文右键菜单的编辑动作（与菜单项一一对应）。
 ///
-/// 既有 `theme::EDITOR_CONTEXT_MENU_HEIGHT` 是「表头 + 一行」的高度；模板插件启用时
-/// 多一行，菜单面板与命中矩形都要同步变高（位图/几何保持同源）。
-const INSERT_TEMPLATE_ROW_HEIGHT: f32 = 26.0;
+/// 全部复用键盘路径的同一套语义（[`EditorView::cut_to_clipboard`] /
+/// [`EditorView::copy_to_clipboard`] / [`EditorView::paste_from_clipboard`] /
+/// [`EditorView::select_all_body`]），不另写一份裸实现。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorMenuAction {
+    /// 剪切选区（写剪贴板 + 删除，一个撤销组）。
+    Cut,
+    /// 复制选区 / 对象（图片优先复制二进制）。
+    Copy,
+    /// 在 caret 处粘贴（与 `Ctrl+V` 同一路径，不做强制纯文本）。
+    Paste,
+    /// 全选正文（frontmatter 之后）。
+    SelectAll,
+}
+
+/// 右键菜单的面板行高（像素；与各 item 的 `.h(px(24.0))` 同源）。
+const CONTEXT_MENU_ROW_HEIGHT: f32 = 24.0;
+/// 右键菜单的分组标题行高（「插入」）。
+const CONTEXT_MENU_HEADER_HEIGHT: f32 = 18.0;
+/// 右键菜单分隔线高度（「剪切…全选」与「插入」之间）。
+const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 1.0;
+/// 右键菜单内边距（外层容器与内层面板各 4px）。
+const CONTEXT_MENU_PAD: f32 = 4.0;
+/// 右键菜单行间距。
+const CONTEXT_MENU_GAP: f32 = 2.0;
 
 /// 链接右键菜单的三个动作（与菜单项一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,6 +773,66 @@ pub(crate) struct CompositionDisplay {
     pub(crate) text: String,
 }
 
+impl CompositionDisplay {
+    /// 把**原 display** 的字节区间映射到组合期间的临时 display 坐标。
+    ///
+    /// 组合只在一处做「删除 `[start, start+removed)` + 插入 `len` 字节」：
+    /// - 完全在插入点之前 → 原样；
+    /// - 完全在替换区间之后 → 整体平移 `len - removed`；
+    /// - 与替换区间相交 → 起点夹到 `start`，终点按替换后位置平移；被删掉的
+    ///   尾部不会留下负长度。结果始终裁剪到 [`Self::text`] 的合法长度。
+    ///
+    /// 代码块灰底/其它按 display 区间绘制的块级装饰在组合帧用它继续绘制，
+    /// 不再整块消失（ADR 0019 代码高亮修订）。
+    pub(crate) fn map_display_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        let replace_end = self.start.saturating_add(self.removed);
+        let shift = |value: usize| -> usize {
+            if value <= replace_end {
+                self.start.saturating_add(self.len)
+            } else {
+                value.saturating_sub(self.removed).saturating_add(self.len)
+            }
+        };
+        let start = if range.start <= self.start {
+            range.start
+        } else if range.start >= replace_end {
+            shift(range.start)
+        } else {
+            self.start
+        };
+        let end = if range.end <= self.start {
+            range.end
+        } else if range.end <= replace_end {
+            self.start.saturating_add(self.len)
+        } else {
+            shift(range.end)
+        };
+        let end = end.max(start).min(self.text.len());
+        start.min(end)..end
+    }
+}
+
+/// `[[` 补全浮层尺寸（绝对定位，不参与布局）。
+const WIKI_POPUP_WIDTH: f32 = 520.0;
+const WIKI_POPUP_ITEM_HEIGHT: f32 = 40.0;
+const WIKI_POPUP_FOOTER_HEIGHT: f32 = 26.0;
+const WIKI_POPUP_PADDING: f32 = 6.0;
+
+/// 当前打开的 `[[` 补全浮层（只在正文折叠 caret 位于未闭合 `[[query` 内时存在）。
+struct WikiSuggestionState {
+    /// `[[` 中第一个 `[` 的 source 字节。
+    anchor: usize,
+    /// 用户已输入的前缀（`[[` 之后到 caret）。
+    query: String,
+    /// 当前高亮项（↑/↓ 移动）。
+    selected: usize,
+    /// 已匹配的笔记（渲染/回车共用；点击后按这里插入）。
+    items: Vec<crate::wiki_suggest::WikiNote>,
+}
+
 pub struct EditorView {
     controller: EditorController,
     driver: SessionDriver,
@@ -756,6 +842,16 @@ pub struct EditorView {
     scroll_y: f32,
     /// 笔记开头的属性面板（frontmatter 块）；由宿主创建并注入，面板只弱引用本视图。
     properties: Option<Entity<NotePropertiesPanel>>,
+    /// vault 级显式属性类型表（缺省 Text；`tags` 强制 Tags）。宿主注入。
+    property_types: Option<crate::property_types::SharedPropertyTypes>,
+    /// vault 级属性历史值补全缓存（Text/Tags）。宿主注入。
+    property_suggestions: Option<crate::property_suggestions::SharedPropertySuggestions>,
+    /// `[[` wiki 链接补全的笔记索引（宿主侧栏树的共享投影）。
+    wiki_notes: Option<crate::wiki_suggest::SharedWikiIndex>,
+    /// 当前 `[[` 补全浮层；没有上下文时为 `None`。
+    wiki_suggestions: Option<WikiSuggestionState>,
+    /// 用户按 Esc 关掉的 `([[` 字节, query)`：同一上下文里不再自动弹回。
+    wiki_suppressed: Option<(usize, String)>,
     /// 上下移动时保持的视觉列（相对行首的像素）；水平定位会清空。
     preferred_x: Option<Pixels>,
     /// 拖拽锚点（按下时的 scalar）；`None` = 当前没有拖拽。
@@ -883,6 +979,11 @@ impl EditorView {
             shared: EditorShared::new(),
             scroll_y: 0.0,
             properties: None,
+            property_types: None,
+            property_suggestions: None,
+            wiki_notes: None,
+            wiki_suggestions: None,
+            wiki_suppressed: None,
             preferred_x: None,
             drag_anchor: None,
             pending_pointer: None,
@@ -1691,12 +1792,23 @@ impl EditorView {
     ) -> Vec<ObjectPaint> {
         let projection = self.controller.projection();
         let highlighted = self.highlighted_object_lines();
+        // IME 组合期间 `frame` 用的是临时 display 文本；对象区间若不跟着映射，
+        // 组合串会把区间推到前一行的文字里，图片/表格就会画到列表行上（用户实测
+        // “列表下方有图片时遮挡列表”）。这里和代码块灰底用同一套映射。
+        let composition = self.composition_display();
         let mut objects = Vec::new();
         for object in self.controller.objects() {
             // 显式源码模式 / 当前投影没有对象段：这一帧不画。
             let Some(display_range) = projection.object_display_range(object.span()) else {
                 continue;
             };
+            let display_range = match &composition {
+                Some(composition) => composition.map_display_range(display_range),
+                None => display_range,
+            };
+            if display_range.is_empty() {
+                continue;
+            }
             let row = frame.row_of_byte(display_range.start);
             if row < visible.start || row >= visible.end {
                 continue;
@@ -3636,8 +3748,9 @@ impl EditorView {
     /// 在右键落点打开菜单；**不移动正文 caret/选区**。
     ///
     /// - 普通链接上 → 「打开链接 / 复制链接 / 复制 Markdown」；
-    /// - 其它位置 → 原有的「插入 → 表格」；
-    /// - 右键只决定菜单面板的位置，插入位置始终是打开菜单时编辑器里的 caret/选区；
+    /// - 其它位置 → 「剪切/复制/粘贴/全选」+「插入 → 表格 / 模板…」；
+    /// - 右键只决定菜单面板的位置，编辑/插入位置始终是打开菜单时编辑器里的
+    ///   caret/选区；
     /// - 单元格就地编辑 / 外部链接确认框期间不开菜单（模态浮层优先）；
     /// - 已在别处打开时直接挪到新落点（同一个菜单，不叠两个面板）。
     pub(crate) fn open_context_menu_at(
@@ -3656,10 +3769,10 @@ impl EditorView {
         }
         let target = match link {
             Some(hit) => EditorContextMenuTarget::Link(hit),
-            None => EditorContextMenuTarget::Insert,
+            None => EditorContextMenuTarget::Body,
         };
         let label = match &target {
-            EditorContextMenuTarget::Insert => "插入 → 表格/模板",
+            EditorContextMenuTarget::Body => "剪切/复制/粘贴/全选 + 插入",
             EditorContextMenuTarget::Link(_) => "链接动作",
         };
         self.context_menu = Some(EditorContextMenu { position, target });
@@ -3712,7 +3825,29 @@ impl EditorView {
         cx.notify();
     }
 
-    /// 吞掉同一次手势的 mouse-up（链接菜单/确认框动作后调用）。
+    /// 编辑区菜单动作（剪切/复制/粘贴/全选）：全部走键盘路径的同一套实现。
+    ///
+    /// 动作在菜单项的 **mouse-down** 上执行；菜单随即关闭，同一次手势的 mouse-up
+    /// 必须被吞掉（[`Self::take_swallow_mouse_up`]）。与链接菜单一致，**保留一帧
+    /// 命中矩形**：同一次 mouse-down 随后还会跑窗口级监听，矩形还在它才会把这次
+    /// 点击当成"菜单内"放行（否则会落到正文上、把 caret 挪走）。下一帧 render
+    /// 开头统一清空矩形。
+    fn run_edit_menu_action(&mut self, action: EditorMenuAction, cx: &mut Context<Self>) {
+        if self.context_menu.is_none() {
+            return;
+        }
+        self.context_menu = None;
+        self.swallow_mouse_up = true;
+        match action {
+            EditorMenuAction::Cut => self.cut_to_clipboard(cx),
+            EditorMenuAction::Copy => self.copy_to_clipboard(cx),
+            EditorMenuAction::Paste => self.paste_from_clipboard(false, cx),
+            EditorMenuAction::SelectAll => self.select_all_body(cx),
+        }
+        cx.notify();
+    }
+
+    /// 吞掉同一次手势的 mouse-up（链接菜单/确认框/编辑区菜单动作后调用）。
     pub(crate) fn take_swallow_mouse_up(&mut self) -> bool {
         std::mem::take(&mut self.swallow_mouse_up)
     }
@@ -4290,11 +4425,7 @@ impl EditorView {
         let Some(object) = self.controller.object_at_line(line) else {
             return;
         };
-        let source = self.controller.source_text();
-        let Some(markdown) = source
-            .get(object.span().start().get()..object.span().end().get())
-            .map(str::to_owned)
-        else {
+        let Some(markdown) = self.object_markdown_source(object) else {
             return;
         };
         eprintln!(
@@ -4326,6 +4457,162 @@ impl EditorView {
         let text = self.controller.source_text();
         text.get(source.start().get()..source.end().get())
             .map(str::to_owned)
+    }
+
+    /// 对象的完整 Markdown 源码（图片/表格/…通用；区间非法时为 `None`）。
+    fn object_markdown_source(&self, object: &menghunote_editor::ObjectBlock) -> Option<String> {
+        let source = self.controller.source_text();
+        source
+            .get(object.span().start().get()..object.span().end().get())
+            .map(str::to_owned)
+    }
+
+    // ---- 正文剪贴板 / 全选（与标题/单元格共用 `text_shortcuts` 语义）----
+
+    /// `Ctrl+C`（右键「复制」同路）：选中的图片对象优先复制**图片二进制**；
+    /// 否则复制对象 Markdown / 选区源码（保留既有语义）。
+    ///
+    /// 图片路径写两份剪贴板条目（图片 + 本应用 Markdown 文本）：其它应用拿图片；
+    /// 粘回本应用时文本项命中 `MARKDOWN_METADATA_PREFIX`，自动还原 Markdown。
+    /// 图片字节不可读/格式未知时退回纯 Markdown，绝不静默什么都不做。
+    fn copy_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.frozen_by_external_commit() {
+            eprintln!("[menghunote] 同步持闸中：忽略复制（不写剪贴板）");
+            return;
+        }
+        if let Some(line) = self.selected_object_line {
+            if self.copy_selected_image(cx) {
+                return;
+            }
+            self.copy_object_markdown(line, cx);
+            return;
+        }
+        if let Some(text) = self.selected_source_text() {
+            if !text.is_empty() {
+                eprintln!("[menghunote] 复制选区源码（{} 字节）", text.len());
+                cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+                    text,
+                    MARKDOWN_METADATA_PREFIX.to_owned(),
+                ));
+            }
+        }
+    }
+
+    /// `Ctrl+X`（右键「剪切」同路）：有选区才动；先写剪贴板，再**一次**
+    /// `compose_replace_selection("")` 删掉选区（一个撤销组）。无选区 no-op。
+    fn cut_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.frozen_by_external_commit() {
+            eprintln!("[menghunote] 同步持闸中：忽略剪切（不写剪贴板、不改正文）");
+            return;
+        }
+        let Some(text) = self.selected_source_text() else {
+            return;
+        };
+        if text.is_empty() {
+            eprintln!("[menghunote] 剪切：当前没有选区（no-op）");
+            return;
+        }
+        // 与 Ctrl+C 一致：带本应用元数据标记，粘回本应用优先按 Markdown 文本处理。
+        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+            text.clone(),
+            MARKDOWN_METADATA_PREFIX.to_owned(),
+        ));
+        match self.controller.compose_replace_selection("") {
+            Ok(request) => {
+                eprintln!("[menghunote] 剪切选区源码（{} 字节）", text.len());
+                // 选区变化会结束对象/单元格选中态：剪切后不应再挂着旧目标。
+                self.selected_object_line = None;
+                self.selected_table_cell = None;
+                self.table_axis_selection = None;
+                self.submit_request(request);
+                self.ensure_caret_visible(self.controller.selection().head());
+                cx.notify();
+            }
+            Err(error) => eprintln!("[menghunote] 剪切失败：{error}"),
+        }
+    }
+
+    /// `Ctrl+A`（右键「全选」同路）：全选**正文**。
+    ///
+    /// 有 frontmatter 时从 `body_start` 开始：隐藏的 `---`/属性行不能进选区，否则
+    /// 一打字就会把整段属性当普通文本重写（属性面板会跟着坏掉）。空文档 / 只有
+    /// frontmatter 时得到折叠选区，不 panic。
+    fn select_all_body(&mut self, cx: &mut Context<Self>) {
+        if self.frozen_by_external_commit() {
+            eprintln!("[menghunote] 同步持闸中：忽略全选");
+            return;
+        }
+        let source = self.controller.source_text();
+        let start_byte = frontmatter::parse(&source)
+            .map_or(0, |parsed| parsed.body_start)
+            .min(source.len());
+        let end_byte = source.len();
+        let (Some(anchor), Some(head)) = (
+            scalar_of_byte(&source, start_byte),
+            scalar_of_byte(&source, end_byte),
+        ) else {
+            return;
+        };
+        eprintln!(
+            "[menghunote] Ctrl+A：全选正文 {start_byte}..{end_byte}（scalar {}..{}）",
+            anchor.get(),
+            head.get()
+        );
+        self.preferred_x = None;
+        self.commit_selection(Selection::new(anchor, head), cx);
+    }
+
+    /// 选中图片对象时复制**图片二进制**（附带完整 Markdown 文本项）。
+    ///
+    /// 返回 `true` = 已写剪贴板；`false` = 不是图片 / 资产字节不可读 / 格式未知，
+    /// 调用方退回既有 Markdown 复制。成功时给一次性提示 [`Self::link_notice`]。
+    fn copy_selected_image(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(line) = self.selected_object_line else {
+            return false;
+        };
+        let Some(object) = self.controller.object_at_line(line) else {
+            return false;
+        };
+        if !object.kind().is_image() {
+            return false;
+        }
+        let Some(image) = self.controller.image_of(object) else {
+            return false;
+        };
+        let Some(hash) = parse_asset_hash(image.dest()) else {
+            return false;
+        };
+        let Some(bytes) = self.images.asset_bytes(hash) else {
+            eprintln!("[menghunote] 复制图片：资产字节不可读（{hash}），退回 Markdown");
+            return false;
+        };
+        // 剪贴板要的是**原始容器字节**：用魔数判格式（不信任扩展名/Markdown 声明）。
+        let Some(import_format) = ImportImageFormat::sniff(&bytes) else {
+            eprintln!("[menghunote] 复制图片：未知位图格式，退回 Markdown");
+            return false;
+        };
+        let Some(markdown) = self.object_markdown_source(object) else {
+            return false;
+        };
+        let format = clipboard_image_format(import_format);
+        let byte_len = bytes.len();
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::Image(Image::from_bytes(format, bytes)),
+                ClipboardEntry::String(ClipboardString {
+                    text: markdown,
+                    metadata: Some(MARKDOWN_METADATA_PREFIX.to_owned()),
+                }),
+            ],
+        });
+        // 日志只记格式与长度，不打印字节。
+        eprintln!(
+            "[menghunote] 复制图片对象（行 {line}，{}，{byte_len} 字节）",
+            import_format.extension()
+        );
+        self.link_notice = Some("已复制图片".to_owned());
+        cx.notify();
+        true
     }
 
     /// 逐**视觉行**的度量（字号/行高/是否等宽/缩进），来自块级语义 + 列表块树。
@@ -4386,60 +4673,8 @@ impl EditorView {
             .map(|(index, _display_byte)| {
                 let run = self.controller.block_runs().get(index);
                 let source_line = source_lines.get(index).copied().unwrap_or("");
-                // 整块 Object（且不在源码模式）：行高 = 图片/表格高度 + 内边距。
-                // 这是布局、绘制、命中三处**唯一**的高度来源（不在这里估字符宽度）。
-                if object_edit_line != Some(index) {
-                    if let Some(object) = self.controller.object_at_line(index) {
-                        // Mermaid 在光标/选区进入时**不投影**成 Object（源码可编辑）；
-                        // 此时布局必须回落到普通 fenced code 行高，否则 caret 会被
-                        // 撑成占位块的高度（用户实测的“大光标”）。
-                        if object.kind() == menghunote_editor::ObjectKind::Mermaid
-                            && projection.object_display_range(object.span()).is_none()
-                        {
-                            // 落到下面的普通行度量。
-                        } else {
-                            let line_height = match object.kind() {
-                                menghunote_editor::ObjectKind::Image => {
-                                    self.controller.image_of(object).map_or(
-                                        theme::OBJECT_PLACEHOLDER_HEIGHT
-                                            + theme::OBJECT_PADDING * 2.0,
-                                        |image| self.object_row_height(image, content_width),
-                                    )
-                                }
-                                menghunote_editor::ObjectKind::Table => {
-                                    self.controller.table_of(object).map_or(
-                                        theme::TABLE_HEADER_HEIGHT + theme::TABLE_PADDING * 2.0,
-                                        |table| self.table_row_height(table, content_width),
-                                    )
-                                }
-                                menghunote_editor::ObjectKind::Mermaid => {
-                                    self.controller.mermaid_of(object).map_or(
-                                        theme::MERMAID_PLACEHOLDER_HEIGHT
-                                            + theme::OBJECT_PADDING * 2.0,
-                                        |mermaid| self.mermaid_row_height(mermaid, content_width),
-                                    )
-                                }
-                                menghunote_editor::ObjectKind::Drawing => {
-                                    self.controller.drawing_of(object).map_or(
-                                        theme::OBJECT_PLACEHOLDER_HEIGHT
-                                            + theme::OBJECT_PADDING * 2.0,
-                                        |drawing| self.drawing_row_height(drawing, content_width),
-                                    )
-                                }
-                            };
-                            return super::layout::LineMetric {
-                                font_size: theme::FONT_SIZE,
-                                line_height,
-                                mono: false,
-                                indent: 0.0,
-                                wrap_indent: 0.0,
-                                quote_depth: 0,
-                            };
-                        }
-                    }
-                }
-                let quote_depth = super::layout::quote_depth(source_line);
-                let quote = super::layout::quote_indent(quote_depth);
+                let object_quote_depth = super::layout::quote_depth(source_line);
+                let quote = super::layout::quote_indent(object_quote_depth);
                 let line_info = line_infos.get(index);
 
                 let kind = run.map_or(BlockKind::Paragraph, |run| run.kind());
@@ -4562,6 +4797,55 @@ impl EditorView {
                         wrap_indent = indent;
                     }
                 }
+                // 整块 Object（且不在源码模式）：行高 = 图片/表格高度 + 内边距。
+                // 放在列表/引用缩进计算之后：图片行可能来自引用/列表续行，必须继承
+                // 同一缩进（否则图片贴左边距，引用条/悬挂缩进在对象行断开）。
+                if object_edit_line != Some(index) {
+                    if let Some(object) = self.controller.object_at_line(index) {
+                        let object_line_height = match object.kind() {
+                            menghunote_editor::ObjectKind::Image => {
+                                self.controller.image_of(object).map_or(
+                                    theme::OBJECT_PLACEHOLDER_HEIGHT + theme::OBJECT_PADDING * 2.0,
+                                    |image| self.object_row_height(image, content_width),
+                                )
+                            }
+                            menghunote_editor::ObjectKind::Table => {
+                                self.controller.table_of(object).map_or(
+                                    theme::TABLE_HEADER_HEIGHT + theme::TABLE_PADDING * 2.0,
+                                    |table| self.table_row_height(table, content_width),
+                                )
+                            }
+                            menghunote_editor::ObjectKind::Mermaid => {
+                                self.controller.mermaid_of(object).map_or(
+                                    theme::MERMAID_PLACEHOLDER_HEIGHT + theme::OBJECT_PADDING * 2.0,
+                                    |mermaid| self.mermaid_row_height(mermaid, content_width),
+                                )
+                            }
+                            menghunote_editor::ObjectKind::Drawing => {
+                                self.controller.drawing_of(object).map_or(
+                                    theme::OBJECT_PLACEHOLDER_HEIGHT + theme::OBJECT_PADDING * 2.0,
+                                    |drawing| self.drawing_row_height(drawing, content_width),
+                                )
+                            }
+                        };
+                        // Mermaid 在光标/选区进入时**不投影**成 Object（源码可编辑）；
+                        // 此时布局必须回落到普通 fenced code 行高，否则 caret 会被
+                        // 撑成占位块的高度（用户实测的“大光标”）。
+                        let mermaid_falls_back = object.kind()
+                            == menghunote_editor::ObjectKind::Mermaid
+                            && projection.object_display_range(object.span()).is_none();
+                        if !mermaid_falls_back {
+                            return super::layout::LineMetric {
+                                font_size: theme::FONT_SIZE,
+                                line_height: object_line_height,
+                                mono: false,
+                                indent,
+                                wrap_indent,
+                                quote_depth: object_quote_depth,
+                            };
+                        }
+                    }
+                }
                 // 标题字号只由 block_runs 决定；行高与之配套（逐行可变）。
                 if matches!(kind, BlockKind::Heading) {
                     font_size = font_size.max(theme::FONT_SIZE);
@@ -4573,7 +4857,7 @@ impl EditorView {
                     mono,
                     indent,
                     wrap_indent,
-                    quote_depth,
+                    quote_depth: object_quote_depth,
                 }
             })
             .collect();
@@ -5048,6 +5332,202 @@ impl EditorView {
         self.properties = Some(panel);
     }
 
+    /// 宿主注入 vault 级属性类型表与历史值补全（必须在属性面板创建前调用）。
+    pub fn set_property_context(
+        &mut self,
+        property_types: crate::property_types::SharedPropertyTypes,
+        property_suggestions: crate::property_suggestions::SharedPropertySuggestions,
+    ) {
+        self.property_types = Some(property_types);
+        self.property_suggestions = Some(property_suggestions);
+    }
+
+    /// 某个属性 key 的显式类型；没有注入上下文时按 Text（`tags` 仍是 Tags）。
+    #[must_use]
+    pub fn property_type(&self, key: &str) -> menghunote_editor::model::frontmatter::PropertyType {
+        self.property_types.as_ref().map_or_else(
+            || {
+                if key == crate::property_types::TAGS_KEY {
+                    menghunote_editor::model::frontmatter::PropertyType::Tags
+                } else {
+                    menghunote_editor::model::frontmatter::PropertyType::Text
+                }
+            },
+            |types| types.type_of(key),
+        )
+    }
+
+    /// 修改属性 key 的显式类型；返回是否真的改了（`tags`/未变化返回 false）。
+    pub(crate) fn set_property_type_for_key(
+        &self,
+        key: &str,
+        property_type: menghunote_editor::model::frontmatter::PropertyType,
+    ) -> bool {
+        self.property_types
+            .as_ref()
+            .is_some_and(|types| types.set(key, property_type))
+    }
+
+    /// 全库同名属性的历史值（Text/Tags；未注入上下文时为空）。
+    #[must_use]
+    pub(crate) fn property_suggestion_values(
+        &self,
+        key: &str,
+        property_type: menghunote_editor::model::frontmatter::PropertyType,
+    ) -> Vec<String> {
+        self.property_suggestions
+            .as_ref()
+            .map_or_else(Vec::new, |suggestions| {
+                suggestions.values(key, property_type)
+            })
+    }
+
+    /// 宿主注入 `[[` wiki 补全索引（必须在打开笔记后、用户输入前调用）。
+    pub fn set_wiki_notes(&mut self, wiki_notes: crate::wiki_suggest::SharedWikiIndex) {
+        self.wiki_notes = Some(wiki_notes);
+    }
+
+    /// 检测 caret 是否在未闭合的 `[[query` 里；返回 `(`[[` 的 source 字节, query)`。
+    fn wiki_suggestion_context(&self) -> Option<(usize, String)> {
+        let source = self.controller.source_text();
+        let head = self.controller.selection().head();
+        let byte = self.source_byte_of_scalar(head)?;
+        if byte > source.len() {
+            return None;
+        }
+        // 代码块里的 `[[` 不补全（与 wiki 链接解析一致，避免把示例代码改坏）。
+        if self
+            .controller
+            .code_blocks()
+            .iter()
+            .any(|block| block.span.start <= byte && byte <= block.span.end)
+        {
+            return None;
+        }
+        let line_start = source[..byte].rfind('\n').map_or(0, |index| index + 1);
+        let line = &source[line_start..byte];
+        let open = line.rfind("[[")?;
+        let query = &line[open + 2..];
+        // 已闭合 / 已进入 heading/alias/块引用语法时，本浮层不接管（后续可扩展）。
+        if query.contains("]]")
+            || query.contains('|')
+            || query.contains('#')
+            || query.contains('^')
+            || query.contains('\n')
+        {
+            return None;
+        }
+        Some((line_start + open, query.to_owned()))
+    }
+
+    /// 重新计算 `[[` 补全浮层（每次渲染/按键前调用；幂等、不写库）。
+    fn refresh_wiki_suggestions(&mut self) {
+        if self.is_composing() || self.controller.is_editing_object_source() {
+            self.wiki_suggestions = None;
+            return;
+        }
+        let Some((anchor, query)) = self.wiki_suggestion_context() else {
+            self.wiki_suggestions = None;
+            return;
+        };
+        // Esc 关掉的是“这一个 anchor + query”；继续输入/移动后自动恢复。
+        if self
+            .wiki_suppressed
+            .as_ref()
+            .is_some_and(|(suppressed_anchor, suppressed_query)| {
+                *suppressed_anchor == anchor && *suppressed_query == query
+            })
+        {
+            self.wiki_suggestions = None;
+            return;
+        }
+        self.wiki_suppressed = None;
+        let Some(index) = self.wiki_notes.as_ref() else {
+            self.wiki_suggestions = None;
+            return;
+        };
+        let notes = match index.read() {
+            Ok(notes) => notes.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let items = crate::wiki_suggest::match_notes(&notes, &query);
+        if items.is_empty() {
+            self.wiki_suggestions = None;
+            return;
+        }
+        let selected = self
+            .wiki_suggestions
+            .as_ref()
+            .filter(|state| state.anchor == anchor && state.query == query)
+            .map_or(0, |state| state.selected.min(items.len() - 1));
+        self.wiki_suggestions = Some(WikiSuggestionState {
+            anchor,
+            query,
+            selected,
+            items,
+        });
+    }
+
+    /// ↑/↓ 在补全列表内移动高亮（不移动正文 caret）。
+    fn move_wiki_suggestion(&mut self, delta: isize) {
+        let Some(state) = self.wiki_suggestions.as_mut() else {
+            return;
+        };
+        if state.items.is_empty() {
+            return;
+        }
+        let len = state.items.len();
+        state.selected = if delta < 0 {
+            (state.selected + len - 1) % len
+        } else {
+            (state.selected + 1) % len
+        };
+    }
+
+    /// 点选/回车插入 `[[标题]]`（替换已输入的 `[[query`，一个撤销组）。
+    fn insert_wiki_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.wiki_suggestions.as_ref() else {
+            return;
+        };
+        let Some(note) = state.items.get(index).cloned() else {
+            return;
+        };
+        let anchor = state.anchor;
+        let source = self.controller.source_text();
+        let caret = self.controller.selection().head();
+        let caret_byte = match self.source_byte_of_scalar(caret) {
+            Some(byte) => byte,
+            None => return,
+        };
+        if anchor > caret_byte || caret_byte > source.len() {
+            return;
+        }
+        let Some(anchor_scalar) = scalar_of_byte(&source, anchor) else {
+            return;
+        };
+        if self
+            .controller
+            .set_selection(Selection::new(anchor_scalar, caret))
+            .is_err()
+        {
+            return;
+        }
+        self.wiki_suggestions = None;
+        self.insert_text(&format!("[[{}]]", note.title), cx);
+    }
+
+    /// 属性提交成功后把新值补进补全缓存。
+    pub(crate) fn remember_property_value(
+        &self,
+        key: &str,
+        property_type: menghunote_editor::model::frontmatter::PropertyType,
+        raw_value: &str,
+    ) {
+        if let Some(suggestions) = &self.property_suggestions {
+            suggestions.remember(key, property_type, raw_value);
+        }
+    }
+
     /// 该 **display** 行首对应的源码行是否是分隔线（绘制层画横线）。
     #[must_use]
     pub fn is_thematic_display_row(&self, display_byte: usize) -> bool {
@@ -5379,6 +5859,58 @@ impl EditorView {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// 双击正文文本：按**词**选择（与标题栏/文件名输入框共用 `word_select` 规则）。
+    ///
+    /// 入参是**布局（display）字节**：词区间先在 display 上求出来，再用投影映射回
+    /// 源码区间——隐藏的 Markdown 标记不参与分词，也不能被选进来。选完**立即提交**
+    /// （不等 mouse-up）：双击选词是文字型选择，立刻可见才符合桌面习惯。
+    ///
+    /// 拖拽状态全部清空（`pending_pointer` / `drag_anchor` / `preferred_x`）：之后
+    /// 手指轻微移动既不会把词选区塌成 caret，也不会把按下点当成新拖选锚点。
+    pub fn begin_word_selection(
+        &mut self,
+        display_byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_enter_text_input = false;
+        self.pending_pointer = None;
+        // 正在编辑对象源码时点到块外：先退出源码模式（与单击同一条路径）。
+        if self.exit_object_source_edit_if_outside(display_byte, Bias::Right, window, cx) {
+            return;
+        }
+        let display = self.display_text();
+        let display_byte = self.snap_display_byte(display_byte);
+        let (start, end) = word_range_at(&display, display_byte);
+        let Some(source_range) = self
+            .controller
+            .projection()
+            .source_range_of_display_range(DisplayByte::new(start)..DisplayByte::new(end))
+        else {
+            return;
+        };
+        let source = self.controller.source_text();
+        let (Some(anchor), Some(head)) = (
+            scalar_of_byte(&source, source_range.start().get()),
+            scalar_of_byte(&source, source_range.end().get()),
+        ) else {
+            return;
+        };
+        eprintln!(
+            "[menghunote] 双击选词：display {start}..{end} → source {}..{}（scalar {}..{}）",
+            source_range.start().get(),
+            source_range.end().get(),
+            anchor.get(),
+            head.get()
+        );
+        self.drag_anchor = None;
+        self.preferred_x = None;
+        self.pending_pointer = None;
+        window.focus(&self.focus_handle, cx);
+        self.request_selection_dump();
+        self.commit_selection(Selection::new(anchor, head), cx);
+    }
+
     /// Shift+单击正文文本：保留**原选区 anchor**，mouse-up（未拖动）时把 head 扩到点击处。
     ///
     /// 必须由元素层在链接/对象分支**之前**调用：Shift+单击文本是扩选，不能打开
@@ -5605,6 +6137,50 @@ impl EditorView {
             self.cancel_table_drag(cx);
         }
 
+        // `[[` 补全：只在浮层存在且无 Ctrl/Alt/Platform 修饰键时接管
+        // Esc/↑/↓/Enter；其它按键（普通字符、退格）继续走正文输入。
+        self.refresh_wiki_suggestions();
+        if self.wiki_suggestions.is_some()
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+        {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.wiki_suppressed = self
+                        .wiki_suggestions
+                        .as_ref()
+                        .map(|state| (state.anchor, state.query.clone()));
+                    self.wiki_suggestions = None;
+                    window.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.move_wiki_suggestion(-1);
+                    window.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.move_wiki_suggestion(1);
+                    window.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    let selected = self
+                        .wiki_suggestions
+                        .as_ref()
+                        .map_or(0, |state| state.selected);
+                    window.prevent_default();
+                    self.insert_wiki_suggestion(selected, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // 正文右键菜单（ADR 0019 S3b4）：Esc 关闭；其它按键先关菜单再继续处理
         // （不吞用户输入，也不让菜单停在过期位置）。
         let context_menu_was_open = self.context_menu.is_some();
@@ -5784,39 +6360,51 @@ impl EditorView {
             }
         }
 
+        // 剪贴板与全选（`Ctrl+A/X/C/V`，macOS `Cmd` 同义）：判断统一走
+        // `text_shortcuts`（标题/表格单元格共用同一套），不再写一份裸修饰键。
+        //
+        // 组合态（IME 正在拼写）映射函数自己返回 false/None：这里不拦截、不
+        // `prevent_default`，按键继续交回输入法。持闸期间由各自的实现拒绝写剪贴板/
+        // 改正文（与既有粘贴闸一致）。
+        let composing = self.is_composing();
+        if crate::text_shortcuts::copy_shortcut(&event.keystroke, composing) {
+            window.prevent_default();
+            self.copy_to_clipboard(cx);
+            return;
+        }
+        if crate::text_shortcuts::cut_shortcut(&event.keystroke, composing) {
+            window.prevent_default();
+            self.cut_to_clipboard(cx);
+            return;
+        }
+        // `Ctrl+V` / `Ctrl+Shift+V`：剪贴板分流（ADR 0019 §2 / S2b）。
+        //
+        // `prevent_default`：不让平台把这次按键再当文本输入走一遍
+        // （Windows 后端不处理 Ctrl+V，但 web 等后端会派发 paste 事件）。
+        if crate::text_shortcuts::paste_shortcut(&event.keystroke, composing) {
+            window.prevent_default();
+            self.paste_from_clipboard(modifiers.shift, cx);
+            return;
+        }
+        match crate::text_shortcuts::shortcut_action(&event.keystroke, composing) {
+            crate::text_shortcuts::ShortcutAction::SelectAll => {
+                window.prevent_default();
+                self.select_all_body(cx);
+                return;
+            }
+            // C/X/V 已在上面按共享语义处理完；组合态映射层不会给出这个动作。
+            crate::text_shortcuts::ShortcutAction::ClipboardUnsupported => {
+                window.prevent_default();
+                return;
+            }
+            crate::text_shortcuts::ShortcutAction::None => {}
+        }
+
         // 撤销 / 重做：走会话唯一的 UndoManager（组合态下先取消组合）。
         if modifiers.control && !modifiers.alt && !modifiers.platform {
             match (event.keystroke.key.as_str(), modifiers.shift) {
                 ("z", false) => self.undo(cx),
                 ("z", true) => self.redo(cx),
-                // Ctrl+C：选中图片对象时复制完整 Markdown；否则复制选区的源码。
-                ("c", false) => {
-                    if let Some(line) = self.selected_object_line {
-                        self.copy_object_markdown(line, cx);
-                        return;
-                    }
-                    if let Some(text) = self.selected_source_text() {
-                        if !text.is_empty() {
-                            eprintln!("[menghunote] 复制选区源码（{} 字节）", text.len());
-                            cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
-                                text,
-                                MARKDOWN_METADATA_PREFIX.to_owned(),
-                            ));
-                        }
-                    }
-                }
-                // Ctrl+V / Ctrl+Shift+V：剪贴板分流（ADR 0019 §2 / S2b）。
-                //
-                // `prevent_default`：不让平台把这次按键再当文本输入走一遍
-                // （Windows 后端不处理 Ctrl+V，但 web 等后端会派发 paste 事件）。
-                ("v", false) => {
-                    window.prevent_default();
-                    self.paste_from_clipboard(false, cx);
-                }
-                ("v", true) => {
-                    window.prevent_default();
-                    self.paste_from_clipboard(true, cx);
-                }
                 // Ctrl+←/→：按 **display** 文本的单词边界移动（隐藏的 Markdown
                 // 标记不参与切分）；带 Shift 时保持 anchor 按词扩选。
                 ("left", shift) => self.move_word(GraphemeStep::Backward, shift, cx),
@@ -6273,6 +6861,12 @@ impl EditorView {
             // Held：打字/粘贴一律忽略（控制器镜像也不能先乐观改动，否则之后无法对齐）。
             return;
         }
+        // 选区上输入成对符号：一次按键把选区包起来（一个撤销组）。只作用于**平台
+        // 打字**（粘贴 `` ` `` 等不配对）；上下文过滤与反引号补全同一套（代码块/
+        // 表格/HTML 行不补）。
+        if allow_backtick && self.try_wrap_selection_with_pair(text, cx) {
+            return;
+        }
         // 反引号自动补全只作用于**平台打字**（粘贴走 `insert_text`，不配对）。
         // 规则在 editor 的纯函数里；这里只按行语义过滤（表格/代码块/Html 不自动补）。
         if allow_backtick && text == "`" && self.try_backtick_autocomplete(cx) {
@@ -6347,6 +6941,68 @@ impl EditorView {
                 cx.notify();
             }
             Err(error) => eprintln!("[menghunote] Ctrl+B/I 格式化失败：{error}"),
+        }
+    }
+
+    /// 选区上输入成对符号：返回 `true` 表示这次输入已被处理（不再走普通替换）。
+    ///
+    /// 规则是纯函数 [`super::pair::selection_pair_for_typed`]（只认恰好一个字符的
+    /// `(` `[` `{` `<` `` ` ``）；这里只做上下文过滤与执行：
+    ///
+    /// - IME 组合中不处理（组合上屏不走这里）；
+    /// - 折叠 caret 不处理（反引号配对交给既有反引号逻辑，其它符号保持普通输入）；
+    /// - 选区两端所在行是围栏代码/缩进代码/表格/HTML 时不处理（避免写坏结构）；
+    /// - 命中时走 [`EditorController::wrap_selection`]：一次按键一个 `EditRequest`，
+    ///   选区保留在内层文本上。
+    fn try_wrap_selection_with_pair(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.is_composing() {
+            return false;
+        }
+        let selection = self.controller.selection();
+        let Some(pair) = super::pair::selection_pair_for_typed(text, selection.is_empty()) else {
+            return false;
+        };
+        let source = self.controller.source_text();
+        let (Ok(start), Ok(end)) = (
+            selection.start().to_source_byte(&source),
+            selection.end().to_source_byte(&source),
+        ) else {
+            return false;
+        };
+        // 两端都要在普通文本行：跨围栏/表格的选区补符号会把结构写坏。
+        if !self.backtick_line_allows_autocomplete(&source, start.get())
+            || !self.backtick_line_allows_autocomplete(&source, end.get())
+        {
+            eprintln!("[menghunote] 成对符号：当前行不允许自动补齐（按普通输入处理）");
+            return false;
+        }
+        match self.controller.wrap_selection(pair.open, pair.close) {
+            Ok(Some(request)) => {
+                // 包裹后不应再挂着对象/单元格的临时选中态（与格式化快捷键一致）。
+                self.selected_object_line = None;
+                self.selected_table_cell = None;
+                self.table_axis_selection = None;
+                self.pending_enter_text_input = false;
+                let after = self.controller.selection();
+                eprintln!(
+                    "[menghunote] 成对符号 {}…{}：包裹选区（一次按键 = 一个 EditRequest，内层 {}..{}）",
+                    pair.open,
+                    pair.close,
+                    after.start().get(),
+                    after.end().get()
+                );
+                self.submit_request(Some(request));
+                self.preferred_x = None;
+                self.ensure_caret_visible(after.head());
+                self.log_caret(after);
+                cx.notify();
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("[menghunote] 成对符号自动补齐失败：{error}");
+                false
+            }
         }
     }
 
@@ -6597,7 +7253,14 @@ impl EditorView {
             return Err("插入点已变化，请重试".to_owned());
         }
         // 3) 一个编辑事务（整批 Markdown 一次替换 = 一个撤销组）。
-        let request = match self.controller.compose_replace_selection(&stored.markdown) {
+        //
+        // 图片批次若插在文字行尾/行中，先把 Markdown 补成独占整行（否则投影层按
+        // “混排/行内图片”保持源码，用户看到一串 `![...](asset://…)`）。只影响图片，
+        // 普通附件链接仍是行内插入；引用对账在提交后按整篇重算，不需要修正偏移。
+        let source = self.controller.source_text();
+        let markdown =
+            crate::attachment::isolate_block_image_markdown(&source, anchor, &stored.markdown);
+        let request = match self.controller.compose_replace_selection(&markdown) {
             Ok(request) => request,
             Err(error) => {
                 self.import_writer.rollback(&stored);
@@ -7591,6 +8254,105 @@ impl EditorView {
     /// 矩形来自 `table_cell_rects()`（与表格绘制/命中共用同一份几何）；表格本身仍是
     /// Object，所以其它行列在这一帧照常可见。cell 滚出视口时这一帧不画（`bounds=None`），
     /// 但编辑态不丢，滚回来继续。
+    /// `[[` wiki 链接补全浮层：贴 caret 下方，标题 + 目录两行；底部语法提示。
+    fn render_wiki_suggestions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.wiki_suggestions.as_ref()?;
+        let geometry = self.shared.geometry()?;
+        let head = self.controller.selection().head();
+        let byte = self.display_byte_of_scalar(head)?;
+        let row = geometry.frame.row_of_byte(byte);
+        let x = (geometry.text_left_for_row(row)
+            + self.caret_x_in_row(&geometry.frame, row, byte, window)
+            - geometry.origin.x)
+            .as_f32();
+        let y = (geometry.row_top(row) + geometry.row_height(row) - geometry.origin.y).as_f32();
+        let selected = state.selected;
+        let mut popup = div()
+            .id("wiki-suggestions")
+            .debug_selector(|| "wiki-suggestions".to_string())
+            .absolute()
+            .left(px(x.max(theme::PAD_X)))
+            .top(px(y + 4.0))
+            .w(px(WIKI_POPUP_WIDTH))
+            .p(px(WIKI_POPUP_PADDING))
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::input_border())
+            .bg(theme::menu_bg())
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+        for (index, note) in state.items.iter().enumerate() {
+            let selector = format!("wiki-suggestion-{index}");
+            let title = note.title.clone();
+            let folder = note.folder.clone();
+            let selected = index == selected;
+            popup = popup.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .h(px(WIKI_POPUP_ITEM_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .px_2()
+                    .rounded_sm()
+                    .when(selected, |this| this.bg(theme::sidebar_selected_bg()))
+                    .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_color())
+                            .child(SharedString::from(title)),
+                    )
+                    .when(!folder.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme::status_bar_text())
+                                .child(SharedString::from(folder)),
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.insert_wiki_suggestion(index, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        popup = popup.child(
+            div()
+                .id("wiki-suggestions-footer")
+                .debug_selector(|| "wiki-suggestions-footer".to_string())
+                .h(px(WIKI_POPUP_FOOTER_HEIGHT))
+                .mt(px(2.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_3()
+                .text_size(px(11.0))
+                .text_color(theme::status_bar_text())
+                .child(SharedString::from(ui_text::editor_wiki_heading_hint()))
+                .child(SharedString::from(ui_text::editor_wiki_block_hint()))
+                .child(SharedString::from(ui_text::editor_wiki_alias_hint())),
+        );
+        Some(popup.into_any_element())
+    }
+
     fn render_table_cell_editor(&mut self, _cx: &mut Context<Self>) -> Option<AnyElement> {
         let (line, row, column) = {
             let state = self.cell_edit.as_ref()?;
@@ -7659,6 +8421,12 @@ impl EditorView {
                 MouseButton::Left,
                 cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
                     view.close_object_zoom(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
                 }),
             )
             .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _window, cx| {
@@ -8296,7 +9064,22 @@ impl EditorView {
         Some(bar.into_any_element())
     }
 
-    /// 正文右键菜单面板（ADR 0019 S3b4）：「插入」分组 + 「表格」一项。
+    /// 正文右键菜单的面板高度（**按实际行数计算**，与绘制参数同源）。
+    ///
+    /// 行数变化（模板插件多一行、将来增删菜单项）时 `context_menu_rect` 与绘制
+    /// 高度自动一致，不再有"写死高度导致最后一行被裁掉/点不到"的问题。
+    fn context_menu_height(rows: usize, headers: usize, separators: usize) -> f32 {
+        let children = rows + headers + separators;
+        let content = rows as f32 * CONTEXT_MENU_ROW_HEIGHT
+            + headers as f32 * CONTEXT_MENU_HEADER_HEIGHT
+            + separators as f32 * CONTEXT_MENU_SEPARATOR_HEIGHT;
+        let gaps = children.saturating_sub(1) as f32 * CONTEXT_MENU_GAP;
+        // 外层容器与内层面板各有一圈内边距（与渲染时的 `.p(px(CONTEXT_MENU_PAD))` 一致）。
+        2.0 * CONTEXT_MENU_PAD + 2.0 * CONTEXT_MENU_PAD + content + gaps
+    }
+
+    /// 正文右键菜单面板（ADR 0019 S3b4）：编辑动作 + 「插入」分组（表格/模板），
+    /// 或普通链接的三个动作。
     ///
     /// 位置 = 右键落点（窗口坐标）按编辑器视口夹取；点菜单不移动正文 caret
     /// （命中矩形写进 `context_menu_rect`，元素层会放行这些点击）。
@@ -8305,19 +9088,15 @@ impl EditorView {
         let geometry = self.shared.geometry()?;
         let (viewport_width, viewport_height) = self.shared.viewport();
         let width = theme::EDITOR_CONTEXT_MENU_WIDTH;
-        // 「插入」菜单：模板插件启用时多一行「模板…」，面板与命中矩形同步变高。
-        let insert_template = matches!(menu.target, EditorContextMenuTarget::Insert)
+        // 模板插件启用时普通正文菜单多一行「模板…」：行数参与高度计算。
+        let insert_template = matches!(menu.target, EditorContextMenuTarget::Body)
             && crate::templates::preferences().enabled;
         let height = match menu.target {
-            EditorContextMenuTarget::Insert => {
-                theme::EDITOR_CONTEXT_MENU_HEIGHT
-                    + if insert_template {
-                        INSERT_TEMPLATE_ROW_HEIGHT
-                    } else {
-                        0.0
-                    }
+            EditorContextMenuTarget::Body => {
+                // 剪切/复制/粘贴/全选（4）+ 「插入」标题（1）+ 表格（1）+ 模板（0/1）。
+                Self::context_menu_height(5 + usize::from(insert_template), 1, 1)
             }
-            EditorContextMenuTarget::Link(_) => theme::EDITOR_CONTEXT_MENU_LINK_HEIGHT,
+            EditorContextMenuTarget::Link(_) => Self::context_menu_height(3, 0, 0),
         };
         let local_left = (menu.position.x - geometry.origin.x).as_f32().clamp(
             theme::PAD_X,
@@ -8336,13 +9115,36 @@ impl EditorView {
         ));
 
         let panel = match menu.target {
-            EditorContextMenuTarget::Insert => {
-                let item = div()
+            EditorContextMenuTarget::Body => {
+                // 编辑动作：全部在 mouse-down 上执行；动作后菜单关闭并吞掉同一次
+                // 手势的 mouse-up（不移动正文 caret）。
+                let edit_item =
+                    |selector: &'static str, label: String, action: EditorMenuAction| {
+                        div()
+                            .id(selector)
+                            .debug_selector(move || selector.to_string())
+                            .flex()
+                            .items_center()
+                            .h(px(CONTEXT_MENU_ROW_HEIGHT))
+                            .px(px(8.0))
+                            .rounded(px(4.0))
+                            .text_size(px(13.0))
+                            .text_color(theme::object_toolbar_text())
+                            .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                            .child(SharedString::from(label))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                                    view.run_edit_menu_action(action, cx);
+                                }),
+                            )
+                    };
+                let insert_item = div()
                     .id("editor-context-insert-table")
                     .debug_selector(|| "editor-context-insert-table".to_string())
                     .flex()
                     .items_center()
-                    .h(px(24.0))
+                    .h(px(CONTEXT_MENU_ROW_HEIGHT))
                     .px(px(8.0))
                     .rounded(px(4.0))
                     .text_size(px(13.0))
@@ -8362,7 +9164,7 @@ impl EditorView {
                         .debug_selector(|| "editor-context-insert-template".to_string())
                         .flex()
                         .items_center()
-                        .h(px(24.0))
+                        .h(px(CONTEXT_MENU_ROW_HEIGHT))
                         .px(px(8.0))
                         .rounded(px(4.0))
                         .text_size(px(13.0))
@@ -8376,25 +9178,50 @@ impl EditorView {
                             }),
                         )
                 });
+                // 分隔线：编辑区动作与「插入」菜单之间留一条细分隔 + 行间距。
+                let separator = div()
+                    .h(px(CONTEXT_MENU_SEPARATOR_HEIGHT))
+                    .mx(px(4.0))
+                    .bg(theme::object_toolbar_border());
 
                 div()
                     .flex()
                     .flex_col()
                     .w(px(width))
-                    .h(px(height))
-                    .p(px(4.0))
-                    .gap(px(2.0))
+                    .p(px(CONTEXT_MENU_PAD))
+                    .gap(px(CONTEXT_MENU_GAP))
+                    .child(edit_item(
+                        "editor-context-cut",
+                        crate::ui_text::editor_menu_cut(),
+                        EditorMenuAction::Cut,
+                    ))
+                    .child(edit_item(
+                        "editor-context-copy",
+                        crate::ui_text::editor_menu_copy(),
+                        EditorMenuAction::Copy,
+                    ))
+                    .child(edit_item(
+                        "editor-context-paste",
+                        crate::ui_text::editor_menu_paste(),
+                        EditorMenuAction::Paste,
+                    ))
+                    .child(edit_item(
+                        "editor-context-select-all",
+                        crate::ui_text::editor_menu_select_all(),
+                        EditorMenuAction::SelectAll,
+                    ))
+                    .child(separator)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .h(px(18.0))
+                            .h(px(CONTEXT_MENU_HEADER_HEIGHT))
                             .px(px(8.0))
                             .text_size(px(11.0))
                             .text_color(theme::table_actions_text_disabled())
                             .child(SharedString::from(crate::ui_text::editor_menu_insert())),
                     )
-                    .child(item)
+                    .child(insert_item)
                     .when_some(template_item, |this, item| this.child(item))
             }
             EditorContextMenuTarget::Link(_) => {
@@ -8406,7 +9233,7 @@ impl EditorView {
                         .debug_selector(move || selector.to_string())
                         .flex()
                         .items_center()
-                        .h(px(24.0))
+                        .h(px(CONTEXT_MENU_ROW_HEIGHT))
                         .px(px(8.0))
                         .rounded(px(4.0))
                         .text_size(px(13.0))
@@ -8425,9 +9252,8 @@ impl EditorView {
                     .flex()
                     .flex_col()
                     .w(px(width))
-                    .h(px(height))
-                    .p(px(4.0))
-                    .gap(px(2.0))
+                    .p(px(CONTEXT_MENU_PAD))
+                    .gap(px(CONTEXT_MENU_GAP))
                     .child(item(
                         "editor-context-open-link",
                         crate::ui_text::editor_menu_open_link(),
@@ -8456,9 +9282,10 @@ impl EditorView {
                 .flex()
                 .flex_col()
                 .w(px(width))
-                .h(px(height))
-                .p(px(4.0))
-                .gap(px(2.0))
+                // 高度不写死：由行数算出的 `height` 只用于视口夹取/命中矩形，
+                // 面板本身按内容自适应（二者同源，不会出现裁掉最后一行）。
+                .p(px(CONTEXT_MENU_PAD))
+                .gap(px(CONTEXT_MENU_GAP))
                 .bg(theme::object_toolbar_bg())
                 .border(px(1.0))
                 .border_color(theme::object_toolbar_border())
@@ -8468,6 +9295,7 @@ impl EditorView {
                 .into_any_element(),
         )
     }
+
     /// 外部链接确认框（`file:`/UNC 与未知自定义 scheme）。
     ///
     /// 最小 app 内浮层（不依赖系统级对话框）：遮罩 + 面板 + 「取消 / 打开」；
@@ -8616,6 +9444,12 @@ impl EditorView {
                         // 点遮罩 = 取消；吞掉这次点击，不落到正文。
                         cx.stop_propagation();
                         view.close_link_confirm(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
                     }),
                 )
                 .child(panel)
@@ -8819,6 +9653,8 @@ impl Render for EditorView {
 
         // 每帧请求加载当前文档的图片（幂等；解码完成由 pump 触发重绘）。
         self.request_object_images();
+        // `[[` 补全依赖当前 caret/源码：每帧重建（只在未闭合的 `[[query` 里存在）。
+        self.refresh_wiki_suggestions();
         // 工具条/表格边缘浮层/右键菜单/代码块复制按钮每帧重建：目标对象/几何变化时
         // 自动跟随，None 时清空命中矩形。
         self.toolbar_rect = None;
@@ -8845,6 +9681,7 @@ impl Render for EditorView {
         let axis_selection = self.render_table_axis_selection();
         let drag_ghost = self.render_table_drag_ghost();
         let element = EditorElement::new(cx.entity(), Rc::clone(&self.shared));
+        let wiki_suggestions = self.render_wiki_suggestions(window, cx);
         let properties_inset = self.properties_inset(cx);
         let properties = self.properties.as_ref().map(|panel| {
             let height = properties_inset;
@@ -8914,6 +9751,7 @@ impl Render for EditorView {
                         .debug_selector(|| "editor-sync-held".to_string()),
                 )
             })
+            .when_some(wiki_suggestions, |this, popup| this.child(popup))
             .when_some(link_notice, |this, notice| this.child(notice))
             .when_some(self.zoomed_image.clone(), |this, image| {
                 this.child(self.render_image_zoom(image, cx))
@@ -9291,7 +10129,7 @@ mod tests {
 
 #[cfg(test)]
 mod word_boundary_tests {
-    use super::{word_boundary_left, word_boundary_right};
+    use super::{word_boundary_left, word_boundary_right, CompositionDisplay};
 
     /// ASCII：`Ctrl+←` 到前一个词开头，`Ctrl+→` 到下一个词开头（跳过词后空白）。
     #[test]
@@ -9369,5 +10207,37 @@ mod word_boundary_tests {
         assert_eq!(word_boundary_right(text, 8), 13, "beta 之后是文件尾");
         assert_eq!(word_boundary_left(text, 13), 8);
         assert_eq!(word_boundary_left(text, 8), 0);
+    }
+
+    /// 组合帧的 display 区间映射：前后段平移、相交段裁剪，不产生倒序/越界。
+    #[test]
+    fn composition_display_maps_code_block_ranges() {
+        let caret = CompositionDisplay {
+            start: 5,
+            removed: 0,
+            len: 3,
+            text: "0123456789xyz".to_owned(),
+        };
+        // 插入点之前的块不受影响。
+        assert_eq!(caret.map_display_range(0..5), 0..5);
+        // 覆盖插入点的块终点右移（caret 落在块内时灰底跟着变长）。
+        assert_eq!(caret.map_display_range(0..10), 0..13);
+        // 完全在插入点之后的块整体平移。
+        assert_eq!(caret.map_display_range(7..10), 10..13);
+
+        let replace = CompositionDisplay {
+            start: 5,
+            removed: 4,
+            len: 2,
+            text: "01234567".to_owned(),
+        };
+        // 被替换区间覆盖的块裁剪到替换后的长度。
+        assert_eq!(replace.map_display_range(0..10), 0..8);
+        assert_eq!(replace.map_display_range(6..8), 5..7);
+        // 之后的块按 `len - removed` 平移，且裁剪到临时文本长度。
+        assert_eq!(replace.map_display_range(9..12), 7..8);
+        // 空区间/越界不产生 panic。
+        assert!(replace.map_display_range(0..0).is_empty());
+        assert_eq!(replace.map_display_range(100..200), 8..8);
     }
 }

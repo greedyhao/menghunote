@@ -21,7 +21,8 @@ use std::path::Path;
 
 use gpui::{
     div, point, px, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
-    ParentElement as _, Styled as _, TestAppContext, VisualTestContext,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, Styled as _, TestAppContext,
+    VisualTestContext,
 };
 use menghunote_app::editor::view::EditorView;
 use menghunote_app::shell::AppShell;
@@ -489,6 +490,123 @@ async fn ctrl_b_does_nothing_during_ime_composition(cx: &mut TestAppContext) {
         view.dev_sync_debug_commit_composition("中", cx);
     });
     cx.run_until_parked();
+
+    close_shell(&host, cx);
+}
+
+/// 模拟一次真实双击：`simulate_click` 的 `click_count` 固定是 1，双击必须自己
+/// 构造 `MouseDownEvent { click_count: 2, .. }`（与 headless_table_cell 同法）。
+fn double_click_at(view: &Entity<EditorView>, byte: usize, cx: &mut VisualTestContext) {
+    let position = point_at_byte(view, byte, cx);
+    cx.simulate_event(MouseDownEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn double_click_selects_ascii_cjk_words_and_punctuation_only(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("headless-double-click");
+    // 字节：alpha 0..5、空格 5、beta 6..10、逗号 10、空格 11、中文词语 12..24、空格 24、tail 25..29。
+    seed_note(&vault, "双击选词", "alpha beta, 中文词语 tail\n");
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+
+    // ASCII 词：双击 alpha 内部 → 整个 alpha。
+    double_click_at(&view, 2, cx);
+    assert_eq!(
+        selection_of(&view, cx),
+        (0, 5),
+        "双击 ASCII 词必须选中整个 alpha"
+    );
+
+    // 双击后**轻微拖动**不得把词选区塌成 caret（pending/drag_anchor 均为 None）。
+    let position = point_at_byte(&view, 2, cx);
+    cx.simulate_mouse_move(
+        point(position.x + px(1.0), position.y),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_mouse_up(
+        point(position.x + px(1.0), position.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        selection_of(&view, cx),
+        (0, 5),
+        "双击后的轻微拖动不得把词选区塌成 caret"
+    );
+
+    // CJK 连续字：整段（汉字都是 alphanumeric）算一个词。
+    double_click_at(&view, 13, cx);
+    assert_eq!(
+        selection_of(&view, cx),
+        (12, 16),
+        "双击中文必须选中连续的「中文词语」"
+    );
+
+    // 标点：只选它自己，不吃左右两边的词。
+    double_click_at(&view, 10, cx);
+    assert_eq!(selection_of(&view, cx), (10, 11), "双击逗号只选它自身");
+
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn double_click_on_a_link_still_opens_it(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("headless-double-click-link");
+    seed_note(
+        &vault,
+        "双击链接",
+        "前言 abc [链接](https://example.com/dbl) 后文",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+
+    let link_rect = cx
+        .update(|_window, app| {
+            view.read(app)
+                .external_link_rects()
+                .into_iter()
+                .next()
+                .map(|(_, _, _, rect)| rect)
+        })
+        .expect("必须画出普通链接矩形");
+
+    // 双击链接：链接分支优先（单击即打开），不得变成按词选择。
+    cx.simulate_event(MouseDownEvent {
+        position: link_rect.center(),
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    cx.simulate_event(MouseUpEvent {
+        position: link_rect.center(),
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/dbl"),
+        "双击链接仍应打开链接（链接优先于选词）"
+    );
 
     close_shell(&host, cx);
 }

@@ -2,7 +2,9 @@
 //!
 //! 覆盖：
 //! 1. 任务框 source 区间来自 `menghunote-markdown`，投影把它换成不可见占位
-//!    （`TASK_BOX_DISPLAY`），caret/选区进入任务框或 marker 时整段显现源码；
+//!    （`TASK_BOX_DISPLAY`）；任务项的列表 marker 不再投影成 bullet，caret/选区
+//!    落在 `- [ ]` + 尾随空格的整体 marker 上时整段显现源码；
+//!    `- [ ]` 没有尾随空格时不算任务框，按普通列表项保留字面 `[ ]`；
 //! 2. `ProjectionMap::replace_display_range` 给出占位的 display 区间（app 自绘/命中用）；
 //! 3. `EditorController::toggle_task_marker`：一次点击一个 `EditRequest`（单 ScalarEdit）、
 //!    只改 3 个字节、caret 不变、勾选统一小写 `x`、非任务项 no-op。
@@ -67,8 +69,8 @@ fn task_box_is_replaced_with_an_invisible_placeholder() {
     let map = project(&doc, caret_at_end(source));
     assert_eq!(
         map.display_text().as_ref(),
-        format!("• {TASK_BOX_DISPLAY} todo\n• {TASK_BOX_DISPLAY} done\n"),
-        "隐藏态下任务框应换成不可见占位（不是源码 `[ ]`）"
+        format!("{TASK_BOX_DISPLAY} todo\n{TASK_BOX_DISPLAY} done\n"),
+        "隐藏态下只显示复选框占位：任务项不再有列表 bullet，也不显示源码 `[ ]`"
     );
 
     // 占位是一个 Replace 段：source 正好等于任务框 3 字节。
@@ -133,11 +135,18 @@ fn caret_or_selection_inside_the_task_box_reveals_marker_and_box() {
         .replace_display_range(box_source(&doc, 0))
         .is_none());
 
-    // caret 在 `]` 之后（框外）不显现：仍显示勾选占位。
-    let outside = project(&doc, 5);
+    // caret 贴在 `]` 右侧（任务框与正文之间的那个空格）仍算整体 marker：显现源码；
+    // 再往右进入正文才恢复勾选占位。
+    let right_of_box = project(&doc, 5);
+    assert_eq!(
+        right_of_box.display_text().as_ref(),
+        source,
+        "caret 在 `]` 右侧的空格上时必须显现源码"
+    );
+    let outside = project(&doc, 6);
     assert!(
         outside.replace_display_range(box_source(&doc, 0)).is_some(),
-        "caret 在任务框之后不应显现源码"
+        "caret 进入正文后才恢复复选框占位"
     );
 }
 
@@ -237,12 +246,111 @@ fn toggled_box_stays_a_hidden_placeholder_when_caret_is_elsewhere() {
         .expect("切换失败")
         .expect("应产生请求");
     confirm(&mut controller, &request, 8);
-    // caret 在 marker 里（scalar 0）→ 源码显现；移到框外后恢复占位。
+    // caret 停在行首（`-` 上）：任务项把 `- ` 与 `[x]` 当整体，整段显示源码。
     assert_eq!(controller.display_text().as_ref(), "- [x] todo\n");
+    // 移进任务框（source 偏移 3 = `[x]` 内的 `x`）同样显示原始源码。
+    set_caret(&mut controller, 3);
+    assert_eq!(controller.display_text().as_ref(), "- [x] todo\n");
+    // 移到正文（source 偏移 8）后恢复复选框占位。
     set_caret(&mut controller, 8);
     assert_eq!(
         controller.display_text().as_ref(),
-        format!("• {TASK_BOX_DISPLAY} todo\n")
+        format!("{TASK_BOX_DISPLAY} todo\n")
     );
     assert_eq!(controller.list_items()[0].task, Some(true));
+}
+
+#[test]
+fn caret_anywhere_in_the_task_marker_reveals_the_whole_source() {
+    // 任务项隐藏态：没有 `•`、没有 `- [`，只有复选框占位 + 源里的一个空格 + 正文。
+    let source = "- [ ] 渲染有问题\n";
+    let doc = parse(source);
+    // `-`、`-` 与 `[` 之间的空格、`[`、`]`、`]` 后那个空格都算整体 marker。
+    for caret in 0..=5 {
+        let revealed = project(&doc, caret);
+        assert_eq!(
+            revealed.display_text().as_ref(),
+            source,
+            "caret={caret} 在 `- [ ]` 整体 marker 内必须显现完整源码"
+        );
+        assert!(
+            revealed
+                .replace_display_range(box_source(&doc, 0))
+                .is_none(),
+            "显现源码时不再有复选框 Replace"
+        );
+    }
+    // 正文内（source 偏移 6 = `渲`）恢复复选框占位，且不画列表圆点。
+    let hidden = project(&doc, 6);
+    assert_eq!(
+        hidden.display_text().as_ref(),
+        format!("{TASK_BOX_DISPLAY} 渲染有问题\n")
+    );
+    assert!(!hidden.display_text().contains('•'));
+    assert!(!hidden.display_text().contains("- ["));
+
+    // 非空选区只要与整体 marker（0..6）相交就显现；只选正文不显现。
+    let selected = ProjectionMap::from_markdown_with_lists(
+        &doc,
+        Selection::new(UnicodeScalar::new(2), UnicodeScalar::new(5)),
+    );
+    assert_eq!(selected.display_text().as_ref(), source);
+    let marker_only = ProjectionMap::from_markdown_with_lists(
+        &doc,
+        Selection::new(UnicodeScalar::new(0), UnicodeScalar::new(2)),
+    );
+    assert_eq!(marker_only.display_text().as_ref(), source);
+    let content_only = ProjectionMap::from_markdown_with_lists(
+        &doc,
+        Selection::new(UnicodeScalar::new(6), UnicodeScalar::new(8)),
+    );
+    assert_eq!(
+        content_only.display_text().as_ref(),
+        format!("{TASK_BOX_DISPLAY} 渲染有问题\n")
+    );
+}
+
+#[test]
+fn task_box_requires_a_trailing_space() {
+    // GFM 任务框后必须紧跟空格/Tab；`- [ ]` 在行尾没有空格时不是任务框。
+    assert!(
+        parse("- [ ]\n").list_items()[0].task_marker.is_none(),
+        "行尾 `- [ ]` 没有尾随空格，不能渲染成任务框"
+    );
+    assert!(
+        parse("- [ ]后面\n").list_items()[0].task_marker.is_none(),
+        "`- [ ]` 后没有空格时必须保持 Markdown 源码"
+    );
+    assert!(
+        parse("- [ ] \n").list_items()[0].task_marker.is_some(),
+        "`- [ ] ` 有尾随空格才是任务框"
+    );
+    assert!(parse("- [x] done\n").list_items()[0].task_marker.is_some(),);
+}
+
+#[test]
+fn deleting_the_newline_before_a_task_line_does_not_swallow_the_hidden_marker() {
+    let source = "上一行文字\n- [ ] 后面应该有空格\n";
+    let doc = parse(source);
+    let hidden = project(&doc, 12); // caret 在任务正文「后」= 隐藏态
+    let display = hidden.display_text();
+    assert_eq!(
+        display.as_ref(),
+        "上一行文字\n\u{a0}\u{a0} 后面应该有空格\n"
+    );
+    let newline = display.find('\n').expect("display 必须包含换行");
+    let map = project(&doc, 12);
+    let range = map
+        .source_range_of_display_range(DisplayByte::new(newline)..DisplayByte::new(newline + 1))
+        .expect("display 换行必须能映射回 source");
+    assert_eq!(
+        range.start().get(),
+        "上一行文字".len(),
+        "display 换行的起点必须落在 source 的换行字节"
+    );
+    assert_eq!(
+        range.end().get(),
+        "上一行文字\n".len(),
+        "display 换行的终点必须停在隐藏任务 marker 之前，不能吞掉 `- `"
+    );
 }

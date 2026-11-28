@@ -388,6 +388,8 @@ pub struct ImageService {
     inner: Arc<Mutex<Inner>>,
     wake: Arc<Condvar>,
     budget: usize,
+    /// 资产字节提供者（worker 与"复制图片"共用同一份只读能力面）。
+    provider: SharedAssetProvider,
 }
 
 impl std::fmt::Debug for ImageService {
@@ -415,9 +417,19 @@ impl ImageService {
         let worker_inner = Arc::clone(&inner);
         let worker_wake = Arc::clone(&wake);
         let worker_budget = budget;
+        // worker 用一份 `Arc` 克隆：主线程保留 provider 供"复制图片"只读取字节。
+        let worker_provider = Arc::clone(&provider);
         let handle = std::thread::Builder::new()
             .name("menghunote-image".to_owned())
-            .spawn(move || worker_loop(rx, provider, worker_inner, worker_wake, worker_budget))
+            .spawn(move || {
+                worker_loop(
+                    rx,
+                    worker_provider,
+                    worker_inner,
+                    worker_wake,
+                    worker_budget,
+                )
+            })
             .ok();
         Self {
             tx,
@@ -425,6 +437,7 @@ impl ImageService {
             inner,
             wake,
             budget,
+            provider,
         }
     }
 
@@ -453,6 +466,15 @@ impl ImageService {
     #[must_use]
     pub fn state(&self, hash: &str) -> ImageState {
         Inner::lock(&self.inner).state(hash)
+    }
+
+    /// 只读取资产**原始字节**（不解码、不进缓存、不跨线程）。
+    ///
+    /// 只给"复制图片到系统剪贴板"用：剪贴板要的是原始容器字节（PNG/JPEG…），
+    /// 不是已解码的 RGBA；`None` = 资产缺失（待同步 / 只有元数据占位）。
+    #[must_use]
+    pub(crate) fn asset_bytes(&self, hash: &str) -> Option<Vec<u8>> {
+        self.provider.read_asset(hash)
     }
 
     /// 已解码图片的显示尺寸：按内容宽度等比，最大不超过 `max_width`。

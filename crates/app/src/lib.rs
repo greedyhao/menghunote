@@ -49,6 +49,14 @@ pub mod mermaid;
 // 开关/设置项 UI；Sync 的编入事实跟随 `sync-ui`（默认开启）。
 pub mod modules;
 pub mod note_properties;
+// 属性面板行内输入框（所有属性类型共用的「失焦即保存」封装）。
+pub mod property_input;
+// vault 级属性类型表（显式类型；默认 Text、tags 系统保留）。
+pub mod property_types;
+// 回收站保留策略（本机设置 + 设置页分区）。
+pub mod trash_settings;
+// 属性值历史补全（按 key 扫全库去重缓存）。
+pub mod property_suggestions;
 // 笔记「历史记录…」时间线覆盖层（ADR 0024 H1，本机历史）：只读本地 versions 表，
 // 恢复=新建一篇新笔记（append-only）。默认构建也编进来，不依赖同步/dev-sync。
 pub mod note_history;
@@ -80,3 +88,7 @@ pub mod theme_settings;
 pub mod language_settings;
 // 首批迁移的固定 UI 文案（侧栏/状态栏/编辑器右键菜单/设置页）；渲染与测试共用。
 pub mod ui_text;
+// 正文/标题共用的按词选择规则（双击选词）。
+pub mod word_select;
+// `[[` wiki 链接补全的纯索引/匹配层。
+pub mod wiki_suggest;

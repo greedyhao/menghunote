@@ -20,8 +20,15 @@ use gpui::{Font, Rgba};
 
 use super::code_highlight::CodeHighlightClass;
 
-/// 等宽字体族（Windows 自带 Consolas；缺失时由 GPUI 的平台回退链接管）。
-pub const FONT_FAMILY: &str = "Consolas";
+/// 正文字体族（**比例字体**，不是等宽）。
+///
+/// 早期整篇用 Consolas 等宽字体，空格固定占约 1/2 em，中文混排时肉眼可见
+/// “空隙过大”（与 Obsidian 的比例字体对比尤其明显）。正文/标题/UI 改用系统
+/// 中文比例字体；代码块与行内代码仍用 [`MONO_FAMILY`]（Consolas），保证列对齐。
+///
+/// Windows 自带 Microsoft YaHei UI（拉丁与中文同一族，避免逐字回退导致的
+/// 基线/字宽漂移）；Linux/macOS 缺失时由 GPUI 的平台回退链接管。
+pub const FONT_FAMILY: &str = "Microsoft YaHei UI";
 /// 正文字号（像素）。
 pub const FONT_SIZE: f32 = 15.0;
 /// 行高（像素）：固定值，视觉行高度一律等于它，命中可以直接用 `y / 行高` 定位。

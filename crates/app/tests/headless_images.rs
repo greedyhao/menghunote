@@ -759,3 +759,266 @@ async fn image_zoom_overlay_wheel_scales_within_bounds_and_does_not_scroll_the_e
     );
     close_shell(&host, cx);
 }
+
+#[gpui::test]
+async fn paragraph_line_before_image_without_blank_line_still_projects_object(
+    cx: &mut TestAppContext,
+) {
+    // 防回归：上一行是普通文字（中间没有空行）时，图片行仍是独立段落 → Object。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let png = png_bytes();
+    let hash = asset_content_hash(&png);
+    insert_asset(&vault, &hash, png.len() as u64, Some("image/png"), &png).expect("写入资产失败");
+    let hash = hash_hex(&hash);
+    let text = format!("上一行普通文字\n![紧跟的图](asset://{hash})\n");
+    seed_note(&vault, "普通段落图片", &text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    settle_images(&view, cx);
+
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert_eq!(
+        display
+            .matches(menghunote_editor::OBJECT_PLACEHOLDER)
+            .count(),
+        1,
+        "普通文字下一行的图片必须投影成对象：{display:?}"
+    );
+    assert!(
+        !display.contains("![紧跟的图]"),
+        "对象行不得显示图片源码：{display:?}"
+    );
+    assert!(
+        display.contains("上一行普通文字"),
+        "上一行正文必须原样可见：{display:?}"
+    );
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert_eq!(snapshots.len(), 1, "必须有一个图片对象：{snapshots:?}");
+    let rects = cx.update(|_window, app| view.read(app).object_rects());
+    assert_eq!(rects.len(), 1, "图片对象必须有可见几何：{rects:?}");
+    assert_eq!(rects[0].0, 1, "对象在第二行（源码行 1）");
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn task_item_with_lazy_continuation_image_renders_checkbox_and_object(
+    cx: &mut TestAppContext,
+) {
+    // 真实失败场景：图片行是 task item 的 lazy continuation（没有缩进）。
+    // 隐藏态只显示复选框（不再有列表圆点），图片行投影成 Object。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let png = png_bytes();
+    let hash = asset_content_hash(&png);
+    insert_asset(&vault, &hash, png.len() as u64, Some("image/png"), &png).expect("写入资产失败");
+    let hash = hash_hex(&hash);
+    let text = format!("- [ ] 渲染有问题\n![任务里的图](asset://{hash})\n");
+    seed_note(&vault, "任务续行图片", &text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    settle_images(&view, cx);
+
+    // 1) 图片行：一个 Object，display 不出现源码。
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert!(
+        !display.contains("![任务里的图]"),
+        "任务项续行里的图片必须投影成对象：{display:?}"
+    );
+    assert_eq!(
+        display
+            .matches(menghunote_editor::OBJECT_PLACEHOLDER)
+            .count(),
+        1,
+        "必须有一个 Object 占位：{display:?}"
+    );
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert_eq!(snapshots.len(), 1, "必须有一个图片对象：{snapshots:?}");
+
+    // 打开时 caret 默认在 `-` 上：`- [ ]` 作为一个整体 marker 显现源码。
+    // 点进正文内容，才进入“只画复选框”的隐藏态。
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器正文必须画出来");
+    cx.simulate_click(
+        gpui::point(
+            pane.origin.x + gpui::px(theme::PAD_X + 70.0),
+            pane.origin.y + gpui::px(theme::PAD_Y + 10.0),
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    // 2) 任务行：display 以复选框占位开头（不是 bullet），且不显示 `[ ]` 源码。
+    // 注意必须在点击之后重新读 display（点击前的 caret=0 状态是完整源码）。
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    let task_box = menghunote_editor::TASK_BOX_DISPLAY;
+    assert!(
+        display.starts_with(&format!("{task_box} 渲染有问题")),
+        "任务项 display 必须以复选框占位开头：{display:?}"
+    );
+    assert!(
+        !display.contains('•'),
+        "任务项不得再画列表圆点：{display:?}"
+    );
+    assert!(
+        !display.contains("[ ]"),
+        "隐藏态不得显示任务框源码：{display:?}"
+    );
+    assert!(
+        !display.contains("- ["),
+        "隐藏态不得显示列表 marker：{display:?}"
+    );
+
+    // 3) 复选框真实可见（点击命中依赖它的 display 区间）。
+    let rects = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert_eq!(rects.len(), 1, "任务项必须有一个可见复选框：{rects:?}");
+    let (item, checked, rect) = rects[0];
+    assert_eq!(item, 0, "复选框属于第 0 个 item");
+    assert!(!checked, "种子是未勾选状态");
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器正文必须画出来");
+    let first_line_top = pane.origin.y + gpui::px(theme::PAD_Y);
+    assert!(
+        rect.origin.y >= first_line_top
+            && rect.origin.y < first_line_top + gpui::px(theme::LINE_HEIGHT),
+        "复选框必须画在第 0 行：rect={rect:?} line_top={first_line_top:?}"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn quoted_indented_and_list_continuation_images_project_objects(cx: &mut TestAppContext) {
+    // 三种“图片单独一行但前面有构造性前缀”的写法都必须是 Object：
+    // 引用续行 / 行首缩进 / 列表续行。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let png = png_bytes();
+    let hash = asset_content_hash(&png);
+    insert_asset(&vault, &hash, png.len() as u64, Some("image/png"), &png).expect("写入资产失败");
+    let hash = hash_hex(&hash);
+    let text = format!(
+        "> 引用文字\n> ![引用图](asset://{hash})\n\n文字\n  ![缩进图](asset://{hash})\n\n- 列表文字\n  ![列表图](asset://{hash})\n"
+    );
+    seed_note(&vault, "前缀图片", &text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    settle_images(&view, cx);
+
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert_eq!(
+        display
+            .matches(menghunote_editor::OBJECT_PLACEHOLDER)
+            .count(),
+        3,
+        "三张图都必须投影成对象：{display:?}"
+    );
+    for alt in ["![引用图]", "![缩进图]", "![列表图]"] {
+        assert!(
+            !display.contains(alt),
+            "对象行不得显示图片源码 {alt}：{display:?}"
+        );
+    }
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert_eq!(snapshots.len(), 3, "必须有三个图片对象：{snapshots:?}");
+    let lines: Vec<usize> = snapshots.iter().map(|snapshot| snapshot.line).collect();
+    assert_eq!(lines, vec![1, 4, 7], "对象行号来自源码行：{lines:?}");
+    // 三张图都必须有可见几何（display 行 → 布局行映射在三处前缀写法上都成立）。
+    let rects = cx.update(|_window, app| view.read(app).object_rects());
+    let rect_lines: Vec<usize> = rects.iter().map(|(line, _)| *line).collect();
+    assert_eq!(
+        rect_lines,
+        vec![1, 4, 7],
+        "对象几何必须落在自己的源码行：{rects:?}"
+    );
+    // 对象行必须继承引用/列表的缩进：quoted > list continuation > plain indent。
+    let xs: Vec<f32> = rects
+        .iter()
+        .map(|(_, rect)| rect.origin.x.as_f32())
+        .collect();
+    assert!(
+        xs[0] > xs[1],
+        "引用里的图片必须比普通行首缩进更靠右：xs={xs:?}"
+    );
+    assert!(
+        xs[2] > xs[0],
+        "列表续行里的图片必须落在内容列（比引用缩进更靠右）：xs={xs:?}"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn ime_composition_in_a_list_keeps_the_checkbox_and_does_not_overlap_the_image(
+    cx: &mut TestAppContext,
+) {
+    // 用户实测：在列表里输入时复选框消失；列表下方有图片时图片会被画到列表行上。
+    // 组合期间任务框坐标与对象行都必须映射到临时 display。
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let png = png_bytes();
+    let hash = asset_content_hash(&png);
+    insert_asset(&vault, &hash, png.len() as u64, Some("image/png"), &png).expect("写入资产失败");
+    let hash = hash_hex(&hash);
+    let text = format!("- [ ] 渲染有问题\n![图](asset://{hash})\n");
+    seed_note(&vault, "组合中的列表图片", &text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    settle_images(&view, cx);
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器正文必须画出来");
+    cx.simulate_click(
+        gpui::point(
+            pane.origin.x + gpui::px(theme::PAD_X + 70.0),
+            pane.origin.y + gpui::px(theme::PAD_Y + 10.0),
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    // 组合前：复选框在，图片在第二行。
+    let before_boxes = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert_eq!(before_boxes.len(), 1, "{before_boxes:?}");
+    let before_objects = cx.update(|_window, app| view.read(app).object_rects());
+    assert_eq!(before_objects.len(), 1, "{before_objects:?}");
+    let before_y = before_objects[0].1.origin.y;
+
+    // F8 = 真实 `update_preedit` 路径：在任务行正文里开始 IME 组合。
+    cx.simulate_keystrokes("f8");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).is_composing()),
+        "F8 必须进入组合态"
+    );
+    let composing_boxes = cx.update(|_window, app| view.read(app).task_checkbox_rects());
+    assert_eq!(
+        composing_boxes.len(),
+        1,
+        "IME 组合期间复选框不得消失：{composing_boxes:?}"
+    );
+    let composing_objects = cx.update(|_window, app| view.read(app).object_rects());
+    assert_eq!(composing_objects.len(), 1, "{composing_objects:?}");
+    let line_bottom = pane.origin.y + gpui::px(theme::PAD_Y + theme::LINE_HEIGHT);
+    assert!(
+        composing_objects[0].1.origin.y >= line_bottom - gpui::px(1.0),
+        "组合期间图片不得被画到列表行上：image_top={:?} line_bottom={line_bottom:?}",
+        composing_objects[0].1.origin.y
+    );
+    assert!(
+        (composing_objects[0].1.origin.y - before_y).as_f32().abs() < 1.0,
+        "组合串插在任务行时，图片行顶不应漂移"
+    );
+
+    cx.simulate_keystrokes("f10");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).is_composing()),
+        "F10 必须取消组合"
+    );
+    close_shell(&host, cx);
+}

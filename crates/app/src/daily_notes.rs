@@ -846,12 +846,19 @@ impl Render for DailyTemplatePicker {
             .items_center()
             .pt(px(72.0))
             .bg(theme::overlay_scrim())
+            .occlude()
             .track_focus(&focused)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_picker, _event, _window, cx| {
                     cx.emit(DailyTemplatePickerEvent::Closed);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_picker, _event, _window, cx| {
                     cx.stop_propagation();
                 }),
             )

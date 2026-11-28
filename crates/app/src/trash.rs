@@ -29,6 +29,12 @@
 //! | `trash-row-<N>` | 第 N 行（0 = `trashed_notes` 的第一条） |
 //! | `trash-restore-<N>` | 第 N 行的「恢复」按钮 |
 //!
+//! ## 彻底删除（2026-11-23）
+//!
+//! 行内「彻底删除」需要**二次确认**：第一次点击把按钮变成「确认彻底删除」，再点一次
+//! 才发 [`TrashEvent::PurgeRequested`]；宿主先删结构节点、再清 SQL 投影。超过保留
+//! 时间的行由宿主在打开回收站/启动时自动清理（见 `crate::trash_settings`）。
+//!
 //! ## 已知限制
 //!
 //! - 目录删除不在本切片范围（当前删除入口只对笔记开放）；
@@ -68,6 +74,14 @@ pub const RESTORE_SYNC_FROZEN_NOTICE: &str = "同步进行中，稍后再恢复"
 pub const RESTORE_LIST_FAILED_NOTICE: &str = "恢复失败：笔记没有出现在侧栏";
 /// 读取删除列表失败时的前置提示（错误详情跟在后面）。
 pub const LOAD_FAILED_NOTICE: &str = "回收站加载失败";
+/// 行内「彻底删除」。
+pub const PURGE_LABEL: &str = "彻底删除";
+/// 二次确认态。
+pub const PURGE_CONFIRM_LABEL: &str = "确认彻底删除";
+/// 彻底删除成功提示。
+pub const PURGED_NOTICE: &str = "已彻底删除";
+/// 彻底删除失败兜底提示。
+pub const PURGE_FAILED_NOTICE: &str = "彻底删除失败（详见 stderr）";
 
 /// 回收站里的一行（打开面板时由投影数据 + 树路径快照组成）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +110,13 @@ pub enum TrashEvent {
         /// 行的标题（日志/提示用）。
         title: String,
     },
+    /// 用户二次确认了「彻底删除」。
+    PurgeRequested {
+        /// 结构树节点 ID。
+        node_id: String,
+        /// 行的标题（日志/提示用）。
+        title: String,
+    },
 }
 
 /// 回收站覆盖层。
@@ -109,6 +130,8 @@ pub struct TrashPanel {
     focus: FocusHandle,
     /// 首帧是否已经主动抢过焦点（打开后 `Esc` 要立刻可用）。
     focused_once: bool,
+    /// 已点过一次「彻底删除」的行（二次确认态）。
+    armed_purge: Option<usize>,
 }
 
 impl TrashPanel {
@@ -128,6 +151,7 @@ impl TrashPanel {
             error,
             focus: cx.focus_handle(),
             focused_once: false,
+            armed_purge: None,
         }
     }
 
@@ -179,11 +203,47 @@ impl TrashPanel {
         }
     }
 
+    /// 重新读取删除列表（彻底删除/自动清理后由宿主调用）。
+    pub fn reload(&mut self, vault: Vault, cx: &mut Context<Self>) {
+        self.armed_purge = None;
+        match load_rows(&vault) {
+            Ok(rows) => {
+                self.rows = rows;
+                self.error = None;
+            }
+            Err(message) => {
+                eprintln!("[menghunote] 读取回收站失败：{message}");
+                self.rows.clear();
+                self.error = Some(format!("{LOAD_FAILED_NOTICE}：{message}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn request_restore(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
         cx.emit(TrashEvent::RestoreRequested {
+            node_id: row.node_id,
+            title: row.title,
+        });
+        cx.stop_propagation();
+    }
+
+    fn request_purge(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.armed_purge != Some(index) {
+            self.armed_purge = Some(index);
+            self.error = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        let Some(row) = self.rows.get(index).cloned() else {
+            return;
+        };
+        self.armed_purge = None;
+        cx.emit(TrashEvent::PurgeRequested {
             node_id: row.node_id,
             title: row.title,
         });
@@ -234,6 +294,7 @@ impl TrashPanel {
                     format_updated_at(row.updated_at),
                     row.parent_label
                 );
+                let armed_purge = self.armed_purge;
                 div()
                     .id(SharedString::from(format!("trash-row-{index}")))
                     .debug_selector(move || format!("trash-row-{index}"))
@@ -295,6 +356,39 @@ impl TrashPanel {
                                 MouseButton::Left,
                                 cx.listener(move |panel, _event, _window, cx| {
                                     panel.request_restore(index, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("trash-purge-{index}")))
+                            .debug_selector(move || format!("trash-purge-{index}"))
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(theme::sidebar_border())
+                            .text_size(px(11.0))
+                            .text_color(if armed_purge == Some(index) {
+                                theme::danger_text()
+                            } else {
+                                theme::text_color()
+                            })
+                            .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                            .child(SharedString::from(if armed_purge == Some(index) {
+                                PURGE_CONFIRM_LABEL
+                            } else {
+                                PURGE_LABEL
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |panel, _event, _window, cx| {
+                                    panel.request_purge(index, cx);
                                 }),
                             ),
                     )
@@ -405,12 +499,20 @@ impl Render for TrashPanel {
             .items_center()
             .justify_center()
             .bg(theme::overlay_scrim())
+            .occlude()
             .track_focus(&focused)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_panel, _event, _window, cx| {
                     cx.emit(TrashEvent::Closed);
+                    cx.stop_propagation();
+                }),
+            )
+            // 右键同样属于覆盖层：不能穿透到下面的正文（真机反馈：右键会点到底层笔记）。
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_panel, _event, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
@@ -430,7 +532,7 @@ struct TreePathRow {
 /// 为什么直接读 `tree` 表：`trashed_notes` 的 `NoteView` 只有 `note_id`，没有恢复所需的
 /// 结构树 `node_id`；而 `list_tree` 会过滤掉已删除节点（父级也可能已删除）。`tree` 是
 /// `projector` 的派生投影（ADR 0001），只读查询与 `list_tree` 是同一份事实来源。
-fn load_rows(vault: &Vault) -> Result<Vec<TrashRow>, String> {
+pub fn load_rows(vault: &Vault) -> Result<Vec<TrashRow>, String> {
     let notes = trashed_notes(vault).map_err(|error| error.to_string())?;
     // 读不到 `tree` 时整次加载失败：没有 `node_id` 的行无法恢复，宁可明确报错，
     // 也不要把"看起来能点、点了一定失败"的列表交给用户。

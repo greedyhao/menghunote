@@ -1805,6 +1805,51 @@ impl EditorController {
         Ok(Some(request))
     }
 
+    /// 用 `open` / `close` 把**非空选区**包起来（正文"选区上输入成对符号"用）。
+    ///
+    /// - 空选区 / 空串 / 非 ASCII 定界符 → `Ok(None)`：折叠 caret 的配对由各自的
+    ///   既有规则决定（反引号逻辑、Ctrl+B/I），这里**不**新增"在 caret 中间插一对"
+    ///   的语义，也不产生请求；
+    /// - 非空选区：**一次** [`Self::compose_edits`] 生成两条插入（open 在选区起点、
+    ///   close 在终点）。因此一个按键 = 一个 `EditRequest` = 一个撤销组，不复制
+    ///   第二套编辑/撤销路径；
+    /// - 生成后把选区设成**内层**文本（两端各右移 open 的 scalar 数，方向保持），
+    ///   便于用户继续输入或直接看到"包起来的还是原来那段"。
+    ///
+    /// 上下文（代码块/表格/HTML 行）由 app 在调用前过滤：模型只负责把选区包起来。
+    pub fn wrap_selection(
+        &mut self,
+        open: &str,
+        close: &str,
+    ) -> Result<Option<EditRequest>, EditorError> {
+        if open.is_empty() || close.is_empty() || !open.is_ascii() || !close.is_ascii() {
+            return Ok(None);
+        }
+        let selection = self.selection;
+        if selection.is_empty() {
+            return Ok(None);
+        }
+        // 两条插入都在原选区的**边界**上：open 在起点、close 在终点；选区内容原样保留。
+        let request = self.compose_edits(vec![
+            ScalarEdit {
+                start: selection.start(),
+                end: selection.start(),
+                replacement: open.to_owned(),
+            },
+            ScalarEdit {
+                start: selection.end(),
+                end: selection.end(),
+                replacement: close.to_owned(),
+            },
+        ])?;
+        // ASCII 定界符：字节数 = scalar 数。
+        let shift = units::scalar_len(open);
+        let anchor = UnicodeScalar::new(selection.anchor().get() + shift);
+        let head = UnicodeScalar::new(selection.head().get() + shift);
+        self.set_selection(Selection::new(anchor, head))?;
+        Ok(Some(request))
+    }
+
     /// 提交一组编辑：校验（排序 / 不重叠 / 不越界）→ 乐观写入镜像 → 生成请求。
     ///
     /// - `base_live_rev` 取当前已确认的 `live_rev`（S1 单飞行，因此它一定就是
@@ -2258,14 +2303,20 @@ impl EditorController {
 
 /// 列表 Enter 新 item 的源码 marker：无序沿用 bullet，有序 +1。
 fn next_marker(source: &str, item: &menghunote_markdown::ListItem) -> String {
-    if item.ordered {
+    let mut marker = if item.ordered {
         format!("{}{} ", item.number.saturating_add(1), item.delimiter)
     } else {
         source
             .get(item.marker.start..item.marker.end)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{} ", item.delimiter))
+    };
+    // 任务项回车续写仍应是任务项（新项未勾选）：用户在 `- [ ] a` 行尾按 Enter
+    // 期望继续记待办，而不是悄悄退化成普通列表。只补 `[ ] `，不复制勾选态。
+    if item.task_marker.is_some() {
+        marker.push_str("[ ] ");
     }
+    marker
 }
 
 /// 把 selection 两端按一次 splice 变换（ADR 0002 §8：远端变更必须被变换）。

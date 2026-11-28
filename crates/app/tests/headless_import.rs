@@ -297,6 +297,77 @@ async fn paste_png_from_clipboard_stores_asset_and_projects_image_object(cx: &mu
 }
 
 // ---------------------------------------------------------------------------
+// 1b) 文字行尾粘贴图片 → 自动独占一行（不能留成行内 Markdown）
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+async fn pasting_an_image_after_text_moves_it_onto_its_own_line(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir("after-text");
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let text = "上一行文字";
+    let doc_id = seed_note(&vault, "行尾粘贴图片", text);
+    let note_id = note_id_of_doc(&vault, &doc_id);
+
+    let (host, cx) = open_shell(cx, vault, "headless-import-after-text");
+    let view = active_view(&host, cx);
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+
+    let png = png_bytes(6, 3);
+    let hash = asset_content_hash(&png);
+    let uri = format!("asset://{}", hash_hex(&hash));
+    cx.write_to_clipboard(clipboard_image(&png));
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+
+    let source = source_of(&view, cx);
+    assert_eq!(
+        source,
+        format!("{text}\n![粘贴图片.png]({uri})"),
+        "图片必须从行尾挪到独立一行，否则不会投影成图片对象：{source:?}"
+    );
+    // 投影：display 不再包含图片 Markdown，而是一个对象占位符。
+    settle_images(&view, cx);
+    let display = cx.update(|_window, app| view.read(app).display_text());
+    assert!(display.contains(PLACEHOLDER), "{display:?}");
+    assert!(!display.contains("![粘贴图片.png]"), "{display:?}");
+    assert!(
+        display.starts_with(text),
+        "图片上方文字必须保留：{display:?}"
+    );
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert_eq!(snapshots.len(), 1, "{snapshots:?}");
+    assert_eq!(snapshots[0].state, ObjectImageState::Ready);
+    assert_eq!(snapshots[0].line, 1, "图片对象必须在第 2 行（0 起）");
+
+    // 引用对账仍然指向正文里的 asset:// 前缀。
+    let source_now = source_of(&view, cx);
+    let refs = list_asset_refs(
+        &Vault::open(dir.path().join("vault.sqlite3")).expect("重开 vault"),
+        &note_id,
+    )
+    .expect("列引用失败");
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert_eq!(
+        refs[0].start_byte,
+        (text.len() + 1 + "![粘贴图片.png](".len()) as u64
+    );
+    assert_eq!(
+        refs.into_iter()
+            .map(|entry| (entry.asset_hash, entry.start_byte))
+            .collect::<Vec<_>>(),
+        asset_refs_in_source(&source_now)
+    );
+
+    // 一次撤销：正文回到粘贴前，不留换行/对象。
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(source_of(&view, cx), text);
+
+    close_shell(&host, cx);
+}
+
+// ---------------------------------------------------------------------------
 // 2) 同图重复粘贴 → 单资产、两条引用
 // ---------------------------------------------------------------------------
 
@@ -317,12 +388,13 @@ async fn pasting_the_same_image_twice_keeps_one_asset_and_two_refs(cx: &mut Test
     cx.write_to_clipboard(clipboard_image(&png));
     cx.simulate_keystrokes("ctrl-v");
     cx.run_until_parked();
-    // 第二次：caret 已在第一段之后，插在同一行形成两张图（都是内联，不影响引用账本）。
+    // 第二次：caret 已在第一段之后，图片仍要独占一行，因此两段之间补一个换行
+    // （两张图片各自投影成 Object；同字节仍只写一个 asset）。
     cx.simulate_keystrokes("ctrl-v");
     cx.run_until_parked();
 
     let source = source_of(&view, cx);
-    assert_eq!(source, format!("{mark}{mark}"), "{source:?}");
+    assert_eq!(source, format!("{mark}\n{mark}"), "{source:?}");
     assert_eq!(
         list_assets(&probe).expect("列资产失败").len(),
         1,
@@ -332,7 +404,11 @@ async fn pasting_the_same_image_twice_keeps_one_asset_and_two_refs(cx: &mut Test
     assert_eq!(refs.len(), 2, "重复插入 = 多条引用：{refs:?}");
     let uri_offset = mark.find("asset://").expect("含 asset://") as u64;
     assert_eq!(refs[0].start_byte, uri_offset);
-    assert_eq!(refs[1].start_byte, uri_offset + mark.len() as u64);
+    assert_eq!(
+        refs[1].start_byte,
+        uri_offset + 1 + mark.len() as u64,
+        "第二张图前有一个隔离换行"
+    );
     assert!(refs.iter().all(|entry| entry.asset_hash == hash));
 
     close_shell(&host, cx);
