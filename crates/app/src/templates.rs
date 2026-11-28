@@ -933,7 +933,7 @@ impl TemplatePicker {
             }
             RenameEvent::Commit(_) => self.pick_selected(cx),
             RenameEvent::Cancel => cx.emit(TemplatePickerEvent::Closed),
-            RenameEvent::Blank | RenameEvent::Advance { .. } => {}
+            RenameEvent::Blank | RenameEvent::Blur | RenameEvent::Advance { .. } => {}
         }
     }
 
@@ -1324,7 +1324,10 @@ impl TemplatesSettingsPanel {
                 self.notice = Some(ui_text::templates_rejected());
                 cx.notify();
             }
-            RenameEvent::Cancel | RenameEvent::Changed | RenameEvent::Advance { .. } => {}
+            RenameEvent::Cancel
+            | RenameEvent::Changed
+            | RenameEvent::Blur
+            | RenameEvent::Advance { .. } => {}
         }
     }
 

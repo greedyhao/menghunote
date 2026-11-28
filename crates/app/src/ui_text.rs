@@ -34,6 +34,12 @@ pub fn sidebar_new_folder() -> String {
     t(msg::sidebar::NEW_FOLDER)
 }
 
+/// 侧栏「＋ 数据库」（新建 `.base` 表格文档）。
+#[must_use]
+pub fn sidebar_new_base() -> String {
+    t(msg::sidebar::NEW_BASE)
+}
+
 /// 侧栏「画布」（新建 `.excalidraw` 画布笔记）。
 #[must_use]
 pub fn sidebar_new_drawing() -> String {
@@ -1205,6 +1211,7 @@ mod tests {
         assert_eq!(sidebar_notes(), "笔记");
         assert_eq!(sidebar_new_note(), "＋ 笔记");
         assert_eq!(sidebar_new_folder(), "＋ 文件夹");
+        assert_eq!(sidebar_new_base(), "＋ 数据库");
         assert_eq!(sidebar_export(), "导出");
         assert_eq!(sidebar_exporting(), "导出中…");
         assert_eq!(sidebar_graph(), "图谱");
@@ -1220,6 +1227,7 @@ mod tests {
         assert_eq!(sidebar_notes(), "Notes");
         assert_eq!(sidebar_new_note(), "+ Note");
         assert_eq!(sidebar_new_folder(), "+ Folder");
+        assert_eq!(sidebar_new_base(), "+ Database");
         assert_eq!(sidebar_export(), "Export");
         assert_eq!(sidebar_exporting(), "Exporting…");
         assert_eq!(sidebar_graph(), "Graph");

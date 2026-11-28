@@ -40,10 +40,15 @@ const HEADER_HEIGHT: f32 = 28.0;
 const ROW_HEIGHT: f32 = 28.0;
 const ICON_WIDTH: f32 = 22.0;
 const KEY_WIDTH: f32 = 108.0;
-const EDIT_HEIGHT: f32 = 24.0;
-const VALUE_EDIT_WIDTH: f32 = 300.0;
-/// 历史值补全下拉：宽度/行高（`absolute`，不参与面板高度）。
-const SUGGESTION_WIDTH: f32 = 240.0;
+/// 行内编辑字段的高度（比行高少 2px，上下各留 1px 让边框不贴行边）。
+const EDIT_HEIGHT: f32 = ROW_HEIGHT - 2.0;
+/// 属性行内容的左右内边距（与 `render_row` 的 `px_2` 一致）。
+const ROW_PAD_X: f32 = 8.0;
+/// 行内编辑字段里 key 段的宽度：左内边距 + 类型图标 + 间距 + key 列 + 右内边距。
+const KEY_SEGMENT_WIDTH: f32 = ROW_PAD_X + ICON_WIDTH + 8.0 + KEY_WIDTH + ROW_PAD_X;
+/// 值输入 / 补全下拉的左边界（面板坐标）：行内边距 + key 段。
+const VALUE_COLUMN_LEFT: f32 = ROW_PAD_X + KEY_SEGMENT_WIDTH;
+/// 历史值补全下拉：行高（`absolute`，不参与面板高度；宽度由左右边界拉伸）。
 const SUGGESTION_ROW_HEIGHT: f32 = 24.0;
 /// 属性右键菜单：宽度 / 行高 / 内边距（绝对定位，不参与面板高度）。
 const MENU_WIDTH: f32 = 150.0;
@@ -1129,15 +1134,17 @@ impl NotePropertiesPanel {
             return None;
         }
         let edit_index = edit.index;
-        let left = px(ICON_WIDTH + KEY_WIDTH + 12.0);
-        let top = px(8.0 + HEADER_HEIGHT + edit_index as f32 * ROW_HEIGHT + EDIT_HEIGHT + 2.0);
+        // 贴在整行字段下面、与值输入同一条左边界，并拉伸到面板右内边距
+        // （Obsidian 的补全下拉就是这样对齐的；固定 240px 会在宽面板里显得突兀）。
+        let left = px(VALUE_COLUMN_LEFT);
+        let top = px(ROW_PAD_X + HEADER_HEIGHT + edit_index as f32 * ROW_HEIGHT + ROW_HEIGHT + 2.0);
         let mut list = div()
             .id("property-suggestions")
             .debug_selector(|| "property-suggestions".to_string())
             .absolute()
             .left(left)
+            .right(px(ROW_PAD_X))
             .top(top)
-            .w(px(SUGGESTION_WIDTH))
             .p(px(4.0))
             .flex()
             .flex_col()
@@ -1220,6 +1227,14 @@ impl NotePropertiesPanel {
         let property_type = self.view.upgrade().map_or(PropertyType::Text, |view| {
             view.read(cx).property_type(&property.key)
         });
+        // 值编辑 = 整行字段（Obsidian 式）；key 编辑仍是盖在 key 格上的小浮层。
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.index == index && edit.field == PropertyField::Value)
+        {
+            return self.render_value_edit_row(index, property, property_type, cx);
+        }
         div()
             .id(SharedString::from(format!("property-row-{index}")))
             .debug_selector(move || format!("property-row-{index}"))
@@ -1285,6 +1300,117 @@ impl NotePropertiesPanel {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 行内 value 编辑字段（Obsidian 式）：整行一个圆角字段，左边是类型图标 + key
+    /// （只读），右边是输入框（+ List/Tags 的「逗号分隔」提示）。
+    ///
+    /// 为什么不用固定宽度的浮层：属性面板横跨整个编辑器，300px 的浮层悬在行中间、
+    /// 比文字长出一大截（真机反馈）；整行字段与行对齐、随窗口伸缩、不再有"框中框"。
+    fn render_value_edit_row(
+        &self,
+        index: usize,
+        property: &FrontmatterProperty,
+        property_type: PropertyType,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(edit) = self
+            .edit
+            .as_ref()
+            .filter(|edit| edit.index == index && edit.field == PropertyField::Value)
+        else {
+            return div().into_any_element();
+        };
+        let input = edit.input.clone();
+        let hint = edit.hint.clone();
+        let key = property.key.clone();
+        div()
+            .id(SharedString::from(format!("property-row-{index}")))
+            .debug_selector(move || format!("property-row-{index}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .px(px(ROW_PAD_X))
+            .child(
+                div()
+                    .id("property-edit")
+                    .debug_selector(|| "property-edit".to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(px(EDIT_HEIGHT))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme::input_border())
+                    .bg(theme::input_bg())
+                    .overflow_hidden()
+                    // 编辑框吃掉非文本按键，避免 Enter/Backspace 冒泡回正文
+                    // （与 key 浮层同一套守卫）。
+                    .on_key_down(cx.listener(Self::swallow_edit_keys))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(ROW_PAD_X))
+                            .border_r(px(1.0))
+                            .border_color(theme::sidebar_border())
+                            .text_size(px(12.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(type_icon(property_type)))
+                            .child(
+                                div()
+                                    .w(px(KEY_WIDTH))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(theme::text_color())
+                                    .child(SharedString::from(key)),
+                            ),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).h_full().child(input))
+                    .when_some(hint, |this, hint| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(ROW_PAD_X))
+                                .text_size(px(10.0))
+                                .text_color(theme::status_bar_text())
+                                .child(SharedString::from(hint)),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// 编辑框吞掉非文本按键：`RenameInput` 提交后同一只 Enter 还会被正文的
+    /// `on_key_down` 再处理一次（把换行插进刚写回的正文）；Backspace/方向键同理。
+    ///
+    /// **普通字符必须放行**：GPUI 在 key down 的传播没被 stop 时才会把
+    /// `key_char` 交给输入法/输入框处理（`Window::dispatch_keystroke`）。
+    fn swallow_edit_keys(
+        _panel: &mut Self,
+        event: &gpui::KeyDownEvent,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let plain_text = keystroke
+            .key_char
+            .as_ref()
+            .is_some_and(|text| !text.chars().any(char::is_control))
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform;
+        if !plain_text {
+            cx.stop_propagation();
+        }
     }
 
     /// 类型菜单浮层：绝对定位在面板内（不改变面板高度）。
@@ -1522,47 +1648,25 @@ impl NotePropertiesPanel {
     }
 
     fn render_edit_overlay(&self, edit: &PropertyEdit, cx: &mut Context<Self>) -> AnyElement {
-        let (left, width) = match edit.field {
-            PropertyField::Key => (px(ICON_WIDTH + 8.0), px(KEY_WIDTH + 8.0)),
-            PropertyField::Value => (px(ICON_WIDTH + KEY_WIDTH + 12.0), px(VALUE_EDIT_WIDTH)),
-        };
-        let top = px(8.0 + HEADER_HEIGHT + edit.index as f32 * ROW_HEIGHT);
+        // 只有 key 用浮层：值编辑是整行字段（`render_value_edit_row`）。
+        debug_assert_eq!(edit.field, PropertyField::Key);
+        let left = px(ICON_WIDTH + ROW_PAD_X);
+        let top = px(ROW_PAD_X + HEADER_HEIGHT + edit.index as f32 * ROW_HEIGHT + 2.0);
         let input = edit.input.clone();
         div()
             .id("property-edit")
             .debug_selector(|| "property-edit".to_string())
-            // 属性输入框“吃掉”的按键不再冒泡到编辑器：`RenameInput` 提交后同一只
-            // Enter 还会被正文的 `on_key_down` 再处理一次（把换行插进刚写回的正文）；
-            // Backspace/方向键等也会被正文再处理。监听挂在面板上而不是输入框实体上：
-            // 提交那一刻输入框已释放，只有面板还活着能拦住冒泡。
-            //
-            // **普通字符必须放行**：GPUI 在 key down 的传播没被 stop 时才会把
-            // `key_char` 交给输入法/输入框处理（`Window::dispatch_keystroke`）；这里
-            // 一律 `stop_propagation` 会让输入框打不进字。
-            .on_key_down(
-                cx.listener(|_panel, event: &gpui::KeyDownEvent, _window, cx| {
-                    let keystroke = &event.keystroke;
-                    let plain_text = keystroke
-                        .key_char
-                        .as_ref()
-                        .is_some_and(|text| !text.chars().any(char::is_control))
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.alt
-                        && !keystroke.modifiers.platform;
-                    if !plain_text {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
+            // 属性输入框“吃掉”的按键不再冒泡到编辑器（提交那一刻输入框已释放，
+            // 只有面板还活着能拦住冒泡）。
+            .on_key_down(cx.listener(Self::swallow_edit_keys))
             .absolute()
             .left(left)
             .top(top)
-            .w(width)
+            .w(px(KEY_WIDTH + ROW_PAD_X))
             .h(px(EDIT_HEIGHT))
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
             .child(
                 div()
                     .flex_1()
@@ -1570,19 +1674,10 @@ impl NotePropertiesPanel {
                     .h_full()
                     .rounded_sm()
                     .border_1()
-                    .border_color(theme::selection_bg())
-                    .bg(theme::window_bg())
+                    .border_color(theme::input_border())
+                    .bg(theme::input_bg())
                     .child(input),
             )
-            .when_some(edit.hint.clone(), |this, hint| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(10.0))
-                        .text_color(theme::status_bar_text())
-                        .child(SharedString::from(hint)),
-                )
-            })
             .into_any_element()
     }
 }
@@ -1667,7 +1762,10 @@ impl Render for NotePropertiesPanel {
             }
         }
         if let Some(edit) = &self.edit {
-            panel = panel.child(self.render_edit_overlay(edit, cx));
+            // 值编辑字段由 `render_row` 画在行内；这里只补 key 的浮层与补全下拉。
+            if edit.field == PropertyField::Key {
+                panel = panel.child(self.render_edit_overlay(edit, cx));
+            }
             if let Some(suggestions) = self.render_suggestions(edit, cx) {
                 panel = panel.child(suggestions);
             }

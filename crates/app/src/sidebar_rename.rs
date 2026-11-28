@@ -10,12 +10,22 @@
 //! - [`RenameInput`]：GPUI 实体，负责键盘 / IME（`EntityInputHandler`）/ 绘制；
 //! - 平台给的 UTF-16 范围一律按"显示串"（= 原文在组合起点处插入 preedit）解释。
 //!
-//! ## IME 的两条约定
+//! ## IME 的三条约定
 //!
 //! 1. **preedit 只显示、不进标题**：组合串存在 `marked` 里，`text()` 永远是真实标题；
 //! 2. **`Esc` 优先交给 IME**：Windows 上 IME 自己在组合中吃掉 `Esc` 并回一个
 //!    `replace_and_mark_text_in_range(None, "", None)`；我们只在**没有组合**时把 `Esc`
 //!    当成"取消编辑"。这是平台的语义顺序，我们不去抢。
+//! 3. **caret / 候选窗跟着 preedit 内部光标**：组合可以发生在名字中间
+//!    （`任务|.base`），所以绘制与 `bounds_for_range` 都用"显示串"坐标
+//!    （[`RenameState::caret_display_byte`]），不能固定用 `display.len()` 或整个
+//!    `element_bounds`。
+//!
+//! ## 失焦即保存
+//!
+//! 点输入框**外面**（窗口级捕获阶段）发 [`RenameEvent::Blur`]：宿主据此提交当前文本，
+//! 不需要用户按 Enter 或切换文档。`Esc` 仍然只发 [`RenameEvent::Cancel`]（不保存）；
+//! 组合中不发出（半截拼音不能当标题写库）。
 //!
 //! ## 粘贴与鼠标落点
 //!
@@ -58,6 +68,15 @@ pub enum RenameEvent {
     Blank,
     /// 用户取消（`Esc`、外部点击等）。
     Cancel,
+    /// 用户点在了输入框**外面**（窗口级捕获阶段发出，先于目标元素的处理器）。
+    ///
+    /// 语义 = **失焦即保存**：宿主应提交当前文本；`Esc` 仍然走 [`Self::Cancel`]，
+    /// 不会保存。组合中（有 preedit）不发出：半截拼音不能当成标题提交。
+    ///
+    /// 为什么需要它：`.base` 表格 / 侧栏空白 / 状态栏这些区域点下去不会把焦点
+    /// 移给任何控件，`on_focus_out` 永远不会触发，标题编辑会一直挂着，直到
+    /// 用户切换笔记（真机反馈）。
+    Blur,
     /// [`RenameMode::Cell`] 下按了 `Tab` / `Shift+Tab`：提交这一格并跳到下一格/上一格。
     Advance {
         /// `true` = Tab（向后），`false` = Shift+Tab（向前）。
@@ -100,6 +119,11 @@ struct MarkedText {
     start: usize,
     end: usize,
     preedit: String,
+    /// 组合串内部的 caret（UTF-16 偏移，相对 `preedit` 起点）。
+    ///
+    /// Windows 的 `GCS_CURSORPOS` 允许在拼音串中间移动光标（`new_selected_range`）；
+    /// 候选窗与 caret 都要跟着它，而不是永远贴串尾。
+    cursor_utf16: usize,
 }
 
 impl RenameState {
@@ -350,6 +374,22 @@ impl RenameState {
         Some(start..start + marked.preedit.encode_utf16().count())
     }
 
+    /// caret 在**显示串**（[`Self::display`]）里的字节位置。
+    ///
+    /// - 非组合：等于 [`Self::caret`]（此时显示串就是正文）；
+    /// - 组合中：组合起点 + preedit 内部光标。**不能**用 `display.len()`：
+    ///   带后缀的名字（`任务|.base`）组合发生在中间时，那会把 caret 画到整个
+    ///   输入框末尾（真机反馈的"光标位置不对"）。
+    #[must_use]
+    pub fn caret_display_byte(&self) -> usize {
+        match &self.marked {
+            Some(marked) if !marked.preedit.is_empty() => {
+                marked.start + utf16_prefix_byte(&marked.preedit, marked.cursor_utf16)
+            }
+            _ => self.caret,
+        }
+    }
+
     /// trim 后的提交值；空/纯空白返回 `None`。
     #[must_use]
     pub fn trimmed_title(&self) -> Option<String> {
@@ -361,20 +401,34 @@ impl RenameState {
         }
     }
 
-    /// 开始/更新一次组合（`preedit` 为空 = 结束组合）。
+    /// 开始/更新一次组合（`preedit` 为空 = 结束组合）；光标默认贴组合串末尾。
     pub fn set_marked(&mut self, preedit: &str) {
+        self.set_marked_with_cursor(preedit, None);
+    }
+
+    /// [`Self::set_marked`] 带平台给的**组合串内部光标**（UTF-16，相对 preedit）。
+    ///
+    /// `cursor_utf16 = None`（或越界）按串尾处理：没有 `GCS_CURSORPOS` 的 IME
+    /// 组合期间的落点就是最后一个字符之后。
+    pub fn set_marked_with_cursor(&mut self, preedit: &str, cursor_utf16: Option<usize>) {
         if preedit.is_empty() {
             self.marked = None;
             return;
         }
+        let utf16_len = preedit.encode_utf16().count();
+        let cursor = cursor_utf16.map_or(utf16_len, |cursor| cursor.min(utf16_len));
         let range = self.selected_byte_range();
         match &mut self.marked {
-            Some(marked) => marked.preedit = preedit.to_owned(),
+            Some(marked) => {
+                marked.preedit = preedit.to_owned();
+                marked.cursor_utf16 = cursor;
+            }
             None => {
                 self.marked = Some(MarkedText {
                     start: range.start,
                     end: range.end,
                     preedit: preedit.to_owned(),
+                    cursor_utf16: cursor,
                 });
             }
         }
@@ -472,6 +526,24 @@ pub(crate) fn utf16_to_byte(text: &str, utf16: usize) -> Option<usize> {
     (seen == utf16).then_some(text.len())
 }
 
+/// UTF-16 偏移 → 它**前面**那段文本的字节长度（落在代理对中间时退到该字符起点）。
+///
+/// 绘制 caret / 候选窗时只需要"前缀宽度"，越界或半个代理对都不能 panic 或切出
+/// 半个字符；与 [`utf16_to_byte`] 的区别是这里永不返回 `None`。
+fn utf16_prefix_byte(text: &str, utf16: usize) -> usize {
+    let mut seen = 0;
+    for (index, ch) in text.char_indices() {
+        if seen == utf16 {
+            return index;
+        }
+        if seen + ch.len_utf16() > utf16 {
+            return index;
+        }
+        seen += ch.len_utf16();
+    }
+    text.len()
+}
+
 /// 拖选判定：指针按下后移动超过这个距离才算"拖"（否则仍按单击定位处理）。
 ///
 /// 用与侧栏行拖拽相同的 2px 口径：触控板/鼠标的轻微抖动不应该冒出一两个字符的选区。
@@ -496,6 +568,10 @@ struct RenameLayout {
     display: String,
     font_size: Pixels,
     pad_x: Pixels,
+    /// 文本相对元素顶部的内边距（大标题垂直居中、单元格在行高里居中）。
+    top_pad: Pixels,
+    /// 行高（caret / 候选窗矩形的高度）。
+    line_height: Pixels,
     font: gpui::Font,
 }
 
@@ -517,6 +593,8 @@ pub struct RenameInput {
     mode: RenameMode,
     /// 笔记顶部的大标题：标题语义不变，只放大字号并去掉侧栏输入框的白底/边框。
     large_title: bool,
+    /// 是否是"无框"行内输入：不画自己的白底/边框，由外层容器提供（属性面板的整行字段）。
+    frameless: bool,
     /// 待定位的点击（窗口坐标）：下一次 `paint` 按当前 `shape_line` 换算成光标位置。
     ///
     /// 只用于大标题的"点哪放哪"；`None` 表示没有待处理点击。paint 应用后清空，
@@ -536,6 +614,11 @@ pub struct RenameInput {
     caret_blink_epoch: Instant,
     /// 上一帧 `paint` 是否真的画了 caret（headless 回归用，不参与业务判断）。
     caret_painted_last_frame: bool,
+    /// 上一帧 caret 的窗口 x（headless 回归用；未绘制 = `None`）。
+    ///
+    /// IME 在名字中间组合（`任务|.base`）时，caret 必须落在 preedit 之后；
+    /// 只断言"画过 caret"看不出位置错误，所以把 x 也存下来供测试对照。
+    caret_x_last_frame: Option<Pixels>,
     /// 上一帧 `paint` 时本输入框是否持有焦点。
     ///
     /// 闪烁循环据此决定要不要 `cx.notify()`：失焦时光标本来就不画，再每 530ms
@@ -558,6 +641,15 @@ impl RenameInput {
     /// 便于直接覆盖属性值（Obsidian 属性面板的点击即替换）。
     pub fn new_cell_selected(initial: &str, cx: &mut Context<Self>) -> Self {
         Self::new_with_state(RenameMode::Cell, RenameState::selecting_all(initial), cx)
+    }
+
+    /// 属性面板的行内 value 输入：Cell 语义（全选、允许空串），但**不画**自己的
+    /// 白底/边框——外框由面板的整行字段提供，避免"框中框"和固定宽度的大盒子。
+    pub fn new_cell_selected_frameless(initial: &str, cx: &mut Context<Self>) -> Self {
+        let mut input =
+            Self::new_with_state(RenameMode::Cell, RenameState::selecting_all(initial), cx);
+        input.frameless = true;
+        input
     }
 
     /// 新建笔记顶部大标题输入框：标题语义（空标题拒绝、Enter 提交），
@@ -620,12 +712,14 @@ impl RenameInput {
             focus_handle: cx.focus_handle(),
             mode,
             large_title: false,
+            frameless: false,
             pending_click: None,
             last_layout: None,
             pointer_drag: None,
             caret_blink_visible: true,
             caret_blink_epoch: cx.background_executor().now(),
             caret_painted_last_frame: false,
+            caret_x_last_frame: None,
             focused_last_frame: false,
         };
         input.spawn_caret_blink(cx);
@@ -700,6 +794,12 @@ impl RenameInput {
     #[must_use]
     pub fn caret_painted_last_frame(&self) -> bool {
         self.caret_painted_last_frame
+    }
+
+    /// 上一帧 caret 的窗口 x（headless 回归用；没画 = `None`）。
+    #[must_use]
+    pub fn caret_x_last_frame(&self) -> Option<Pixels> {
+        self.caret_x_last_frame
     }
 
     /// 是否是笔记顶部大标题。
@@ -1135,17 +1235,19 @@ impl EntityInputHandler for RenameInput {
         self.state.marked_utf16()
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.clear_marked();
         // 组合被取消（Esc/点击别处）后光标要立刻回来，不能停在"组合中常亮"的残留状态。
         self.mark_caret_active(cx);
+        // 候选窗位置跟着 caret 回到非组合位（平台在下一帧取 `selected_bounds`）。
+        window.invalidate_character_coordinates();
     }
 
     fn replace_text_in_range(
         &mut self,
         _range: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         oneline_trace("上屏", text);
@@ -1158,6 +1260,7 @@ impl EntityInputHandler for RenameInput {
         }
         // IME 上屏 / 普通文本输入：光标回到可见并重新计时。
         self.mark_caret_active(cx);
+        window.invalidate_character_coordinates();
         cx.emit(RenameEvent::Changed);
     }
 
@@ -1165,25 +1268,49 @@ impl EntityInputHandler for RenameInput {
         &mut self,
         _range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         oneline_trace("组合", new_text);
-        self.state.set_marked(new_text);
+        // `new_selected_range` 是 **preedit 内部**的 UTF-16 光标；Windows 的
+        // `GCS_CURSORPOS` 会把它送进来。忽略它会让"在拼音串中间移光标"时 caret
+        // 与候选窗停在错误位置。
+        let cursor = new_selected_range.as_ref().map(|range| range.end);
+        self.state.set_marked_with_cursor(new_text, cursor);
         // 组合中 caret 本来就常亮（见 `paint`），复位只为"组合结束后仍亮满 530ms"。
         self.mark_caret_active(cx);
+        // 候选窗必须跟着组合起点/光标走：GPUI 在下一帧用 `selected_bounds` 重设 IME 位置。
+        window.invalidate_character_coordinates();
     }
 
+    /// 候选窗 / 组合窗的屏幕矩形（平台靠它定位 IME 窗口，Windows 走
+    /// `ImmSetCompositionWindow` / `ImmSetCandidateWindow`）。
+    ///
+    /// 必须返回**该 UTF-16 偏移处的 caret 矩形**，不能用整个输入框：大标题横跨整个
+    /// 内容区，组合发生在名字中间（`任务|.base`）时，整框矩形会把候选窗甩到最左边。
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // 单行：候选窗就放在这一行上（平台靠它定位 IME 窗口）。
-        Some(element_bounds)
+        let Some(layout) = self.last_layout.as_ref() else {
+            // 还没绘制过（输入框刚创建、首帧之前）：只能退化为整框。
+            return Some(element_bounds);
+        };
+        let display = self.state.display();
+        let byte = utf16_prefix_byte(&display, range_utf16.start);
+        let shaped = shape_display_line(&display, layout.font_size, &layout.font, window);
+        let x = shaped.x_for_index(byte);
+        Some(Bounds::new(
+            point(
+                layout.bounds.origin.x + layout.pad_x + x,
+                layout.bounds.origin.y + layout.top_pad,
+            ),
+            size(px(0.0), layout.line_height),
+        ))
     }
 
     fn character_index_for_point(
@@ -1295,6 +1422,7 @@ impl Element for RenameElement {
         let mut state = self.input.read(cx).state.clone();
         let mode = self.input.read(cx).mode();
         let large_title = self.input.read(cx).is_large_title();
+        let frameless = self.input.read(cx).frameless;
         let pending_click = self.input.read(cx).pending_click;
         let display = state.display();
         let mut font = theme::font();
@@ -1331,8 +1459,9 @@ impl Element for RenameElement {
 
         // 背景：**不透明白底** + 中性边框。输入框必须压住行的选中底色
         // （行可能是蓝色"当前打开"态），否则两层蓝叠在一起看不出哪段是选中。
-        // 笔记大标题是正文的一部分，不要白底/边框。
-        if !large_title {
+        // 笔记大标题是正文的一部分，不要白底/边框；属性面板的行内字段由外层
+        // 容器提供边框（`frameless`），否则会出现"框中框"。
+        if !large_title && !frameless {
             let inner = Bounds::new(
                 point(bounds.origin.x + px(1.0), bounds.origin.y + px(1.0)),
                 size(bounds.size.width - px(2.0), bounds.size.height - px(2.0)),
@@ -1351,6 +1480,8 @@ impl Element for RenameElement {
             display: display.clone(),
             font_size,
             pad_x,
+            top_pad,
+            line_height,
             font: font.clone(),
         };
         self.input
@@ -1410,7 +1541,7 @@ impl Element for RenameElement {
             eprintln!("[menghunote] 重命名文本绘制失败：{error}");
         }
 
-        // 光标（组合中画在 preedit 末尾）。与搜索框共用 `caret_visible` 判定：
+        // 光标（组合中画在 preedit 内部光标处）。与搜索框共用 `caret_visible` 判定：
         // 空文本聚焦也要画（此前搜索框因为多了一个"非空"守卫而漏掉，这里保持一致）。
         //
         // 闪烁规则：只有"聚焦 + 非组合"才受 530ms 相位约束；IME 组合串存在时**常亮**
@@ -1421,8 +1552,10 @@ impl Element for RenameElement {
             && (composing || blink_visible);
         if !show_caret {
             // 隐藏相位或失焦：这一帧不画 caret（但仍要把输入处理器注册上，见函数末尾）。
-            self.input
-                .update(cx, |input, _cx| input.caret_painted_last_frame = false);
+            self.input.update(cx, |input, _cx| {
+                input.caret_painted_last_frame = false;
+                input.caret_x_last_frame = None;
+            });
             let focus = self.input.read(cx).focus_handle.clone();
             window.handle_input(
                 &focus,
@@ -1431,11 +1564,10 @@ impl Element for RenameElement {
             );
             return;
         }
-        let caret_byte = match state.marked_utf16() {
-            Some(_) => display.len(),
-            None => state.caret(),
-        };
-        let caret_x = shaped.x_for_index(caret_byte.min(display.len()));
+        // 组合中 caret 在 preedit 内部光标处（不是显示串末尾）：名字带后缀时组合发生在
+        // 中间，`display.len()` 会把 caret 画到整个输入框末尾。
+        let caret_byte = state.caret_display_byte().min(display.len());
+        let caret_x = shaped.x_for_index(caret_byte);
         window.paint_quad(gpui::fill(
             Bounds::new(
                 point(origin.x + caret_x, origin.y),
@@ -1443,8 +1575,10 @@ impl Element for RenameElement {
             ),
             theme::input_caret(),
         ));
-        self.input
-            .update(cx, |input, _cx| input.caret_painted_last_frame = true);
+        self.input.update(cx, |input, _cx| {
+            input.caret_painted_last_frame = true;
+            input.caret_x_last_frame = Some(origin.x + caret_x);
+        });
 
         // 注册平台输入处理器（IME / 字符输入都走它）
         let focus = self.input.read(cx).focus_handle.clone();
@@ -1464,6 +1598,35 @@ impl RenameElement {
     /// 拖动改用窗口级监听，是因为元素级 `on_mouse_move` 依赖 hover 命中链：
     /// 指针拖出标题（甚至拖出窗口）后就收不到，选区会停在中途。
     fn register_pointer_handlers(&self, window: &mut Window) {
+        // 点击输入框**外面** = 焦点移开，捕获阶段先于任何目标处理器发出 `Blur`，
+        // 宿主据此"移开即保存"。必须用窗口级捕获而不是 `on_focus_out`：
+        // `.base` 表格 / 侧栏空白 / 状态栏点下去不聚焦任何控件，焦点不会离开输入框，
+        // 标题编辑会一直挂着，直到用户切换笔记（真机反馈）。
+        let blur_input = self.input.downgrade();
+        window.on_mouse_event(
+            move |event: &MouseDownEvent, phase, window: &mut Window, cx: &mut App| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let Some(input) = blur_input.upgrade() else {
+                    return;
+                };
+                let outside_click = {
+                    let input = input.read(cx);
+                    input.is_focused(window)
+                        // IME 组合中交给输入法先上屏/取消，不能让半截拼音被提交。
+                        && input.state.marked_utf16().is_none()
+                        && input
+                            .last_layout
+                            .as_ref()
+                            .is_some_and(|layout| !layout.bounds.contains(&event.position))
+                };
+                if outside_click {
+                    input.update(cx, |_input, cx| cx.emit(RenameEvent::Blur));
+                }
+            },
+        );
+
         let down_input = self.input.downgrade();
         window.on_mouse_event(
             move |event: &MouseDownEvent, phase: DispatchPhase, _: &mut Window, cx: &mut App| {
@@ -1706,6 +1869,36 @@ mod tests {
         assert_eq!(state.text(), "你好");
         assert_eq!(state.display(), "你好");
         assert!(state.marked_utf16().is_none());
+    }
+
+    #[test]
+    fn composition_in_the_middle_of_a_suffixed_name_keeps_caret_after_preedit() {
+        // 真机场景：`任务|.base`，组合串插在名字中间（后缀之前）。
+        let mut state = RenameState::at_end("任务.base");
+        state.set_caret("任务".len());
+        state.set_marked("gen'z");
+        assert_eq!(state.display(), "任务gen'z.base");
+        assert_eq!(
+            state.caret_display_byte(),
+            "任务gen'z".len(),
+            "组合中 caret 必须落在 preedit 之后，而不是整个名字末尾"
+        );
+        assert_ne!(
+            state.caret_display_byte(),
+            state.display().len(),
+            "带后缀的名字不能把 caret 画到末尾"
+        );
+
+        // 平台把组合串内部光标放在中间（GCS_CURSORPOS / new_selected_range）：
+        // caret 跟着它走，而不是永远贴串尾。
+        state.set_marked_with_cursor("gen'z", Some(3));
+        assert_eq!(state.caret_display_byte(), "任务gen".len());
+
+        // 上屏后回到真实标题坐标（后缀保留）。
+        state.commit_marked("跟踪");
+        assert_eq!(state.text(), "任务跟踪.base");
+        assert_eq!(state.caret(), "任务跟踪".len());
+        assert_eq!(state.caret_display_byte(), state.caret());
     }
 
     #[test]

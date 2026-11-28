@@ -81,6 +81,11 @@
 
 - **设置不在 ribbon 里**（用户明确要求）：设置入口仍然是侧栏底部（AppRoot 的
   `app-root-settings`；`AppRoot` 的绝对定位已按 `RIBBON_WIDTH` 右移，不压住 ribbon）。
+- **底部动作行占位**（2026-11-24）：`app-root-bottom-actions` 是绝对定位盖在侧栏底部的，
+  两个按钮之间的 6px 缝隙会透出 AppShell 侧栏的提示/导入错误文字（真机反馈
+  "按钮背后不应该有字"）。`AppRoot` 通过 `AppShell::set_host_bottom_overlay_top`
+  把动作行顶边（62px）告诉 AppShell，侧栏减去自己的 24px 状态栏后 `pb(38px)`，
+  内容提前收住；直接构造 AppShell（无宿主）时不留白。
 - 原第二行动作行的文字按钮「从模板新建…」「今日日记」**已移除**（避免两套同样入口）；
   旧 selector `sidebar-new-from-template` / `sidebar-daily-note` / `sidebar-graph` 作为
   **兼容别名**挂在外层包装上，指向同一个 ribbon 按钮（既有 headless 测试仍可点击）。

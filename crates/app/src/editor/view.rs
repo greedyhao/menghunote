@@ -1226,6 +1226,16 @@ impl EditorView {
         self.controller.source_text()
     }
 
+    /// 当前会话已 durable 的 head seq（ADR 0027 §6.3-B 写回乐观校验的基准）。
+    ///
+    /// `.base` 视图写回前比较「加载时快照」与当前值：不等 = 文档已被其它路径修改，
+    /// 必须重载而不是覆盖。与 `dev_sync_durable_head_seq` 同源，但**不受 feature
+    /// 门禁**（Bases 是产品功能，不依赖同步 UI）。
+    #[must_use]
+    pub fn durable_head_seq(&self) -> u64 {
+        self.driver.durable_head_seq()
+    }
+
     /// 关闭前可见的 flush 失败原因（不可恢复时含「需要重开文档」）。
     #[must_use]
     pub fn last_write_error(&self) -> Option<String> {
@@ -2778,8 +2788,9 @@ impl EditorView {
             RenameEvent::Cancel => {
                 self.cancel_table_cell_edit(cx);
             }
-            // Cell 模式不会发 Blank（空串是合法提交）。
-            RenameEvent::Blank => {}
+            // Cell 模式不会发 Blank（空串是合法提交）；点外面由表格自己的
+            // 命中/提交路径处理，这里不重复提交。
+            RenameEvent::Blank | RenameEvent::Blur => {}
             RenameEvent::Changed => {
                 let text = self
                     .cell_edit

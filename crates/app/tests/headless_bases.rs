@@ -1,0 +1,651 @@
+//! Bases M3e：`.base` 文档打开 / 表格视图 / 源码切换 / 视图写回（headless，真实 `AppShell`）。
+//!
+//! 覆盖 ADR 0027 §6.3-D 的用户可见行为：
+//! 1. `.base` 默认进 Table 视图（列 / 行 / 汇总），普通笔记不建 BaseView；
+//! 2. 表头点击循环排序（ASC → DESC → 无）→ 写回 `.base` 正文（只改目标字段区间）；
+//! 3. 筛选 chips 增删 → 写回 `filters`；
+//! 4. 「编辑源码」切到普通编辑器，再切回表格；
+//! 5. 解析失败 → 错误条 + 源码视图（不丢内容）；
+//! 6. kanban 暂不实现 → 空态（保留配置、不崩）；
+//! 7. 行点击打开目标笔记；
+//! 8. `body_seq` 乐观校验：文档已被其它路径修改时重载而不是覆盖；
+//! 9. 中文 / emoji 标题不 panic；map 视图空态；视图 tabs 切换。
+//!
+//! 纪律（AGENTS.md §6）：临时目录用 `CARGO_TARGET_TMPDIR`；收敛点只用
+//! `run_until_parked()`（不 sleep、不依赖系统时间/窗口焦点）。
+
+use std::path::Path;
+
+use gpui::{
+    div, AppContext as _, Entity, InteractiveElement as _, Modifiers, ParentElement as _, Render,
+    Styled as _, TestAppContext, VisualTestContext,
+};
+use menghunote_app::bases::view::{BasePanel, BaseSnapshot, FilterOperator};
+use menghunote_app::bases::BaseMode;
+use menghunote_app::shell::AppShell;
+use menghunote_bases_query::parse_base_config;
+use menghunote_storage::{append_updates, load_body_doc, StructureWriter, UpdateRecord, Vault};
+use tempfile::{Builder as TempDirBuilder, TempDir};
+
+/// 窗口根视图（给 `AppShell` 一个稳定 selector）。
+struct ShellHost {
+    shell: Entity<AppShell>,
+}
+
+impl Render for ShellHost {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        div()
+            .size_full()
+            .debug_selector(|| "app-shell-host".to_string())
+            .child(self.shell.clone())
+    }
+}
+
+fn temp_dir(prefix: &str) -> TempDir {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("headless-bases-{prefix}-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("创建 target/tmp 失败");
+    TempDirBuilder::new()
+        .prefix("case-")
+        .tempdir_in(&root)
+        .expect("创建临时目录失败")
+}
+
+fn temp_vault(prefix: &str) -> (TempDir, Vault) {
+    let dir = temp_dir(prefix);
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    (dir, vault)
+}
+
+/// 正文 A 事务：把 `text` 写进已存在的 body doc（与 `headless_note_title` 同一条路径）。
+fn write_body(vault: &Vault, body_doc_id: &str, text: &str) {
+    let (doc, head) = load_body_doc(vault, body_doc_id, 1, None).expect("加载正文失败");
+    doc.insert_scalars(0, text).expect("写入正文失败");
+    let base = head.version_vector().expect("解码 VV 失败");
+    let update = doc.pending_update(&base).expect("导出增量失败");
+    append_updates(
+        vault,
+        body_doc_id,
+        head.head_seq,
+        &[UpdateRecord::new("headless-bases", update)],
+    )
+    .expect("A 事务写入正文失败");
+}
+
+/// 建一篇笔记（标题 + 正文），返回 `(node_id, body_doc_id)`。
+fn seed_note(vault: &Vault, title: &str, text: &str) -> (String, String) {
+    let mut writer = StructureWriter::open(vault, 1).expect("打开结构写入口失败");
+    let seed = writer
+        .doc()
+        .create_note(title, 1)
+        .expect("结构 CRDT 新建笔记失败");
+    writer.commit("headless-bases-seed").expect("结构提交失败");
+    write_body(vault, &seed.body_doc_id, text);
+    (seed.node_id, seed.body_doc_id)
+}
+
+fn open_shell(
+    cx: &mut TestAppContext,
+    vault: Vault,
+) -> (Entity<ShellHost>, &mut VisualTestContext) {
+    let (host, cx) = cx.add_window_view(move |_, cx| {
+        let shell = cx.new(|cx| AppShell::new(vault, "headless-bases".to_owned(), cx));
+        ShellHost { shell }
+    });
+    cx.run_until_parked();
+    (host, cx)
+}
+
+fn shell_of(cx: &mut VisualTestContext, host: &Entity<ShellHost>) -> Entity<AppShell> {
+    cx.update(|_window, app| host.read(app).shell.clone())
+}
+
+fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("`{selector}` 必须可见"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn open_note(cx: &mut VisualTestContext, shell: &Entity<AppShell>, title: &str) {
+    let index = cx.update(|_window, app| {
+        let titles = shell.read(app).sidebar_titles();
+        titles
+            .iter()
+            .position(|candidate| *candidate == title)
+            .unwrap_or_else(|| panic!("侧栏必须有「{title}」：{titles:?}"))
+    });
+    cx.update(|_window, app| {
+        shell.update(app, |shell, cx| shell.open_note_by_index(index, cx));
+    });
+    cx.run_until_parked();
+}
+
+fn base_snapshot(cx: &mut VisualTestContext, shell: &Entity<AppShell>) -> BaseSnapshot {
+    cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_base_view()
+            .expect("`.base` 文档必须有 BaseView")
+            .read(app)
+            .snapshot()
+    })
+}
+
+fn editor_text(cx: &mut VisualTestContext, shell: &Entity<AppShell>) -> String {
+    cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("必须有编辑器视图")
+            .read(app)
+            .source_text()
+    })
+}
+
+fn click_base_header(cx: &mut VisualTestContext, shell: &Entity<AppShell>, property: &str) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.click_header(property, cx));
+    });
+    cx.run_until_parked();
+}
+
+fn click_base_source_toggle(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.click_source_toggle(cx));
+    });
+    cx.run_until_parked();
+}
+
+fn click_base_row(cx: &mut VisualTestContext, shell: &Entity<AppShell>, index: usize) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.click_row(index, cx));
+    });
+    cx.run_until_parked();
+}
+
+fn click_base_tab(cx: &mut VisualTestContext, shell: &Entity<AppShell>, index: usize) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.click_view_tab(index, cx));
+    });
+    cx.run_until_parked();
+}
+
+const TABLE_YAML: &str = "views:\n  - type: table\n    name: Books\n    order:\n      - file.name\n    summaries:\n      file.name: Count\n";
+
+/// 两篇普通笔记 + 一篇 `.base`（按标题打开）。
+fn seed_books(vault: &Vault) -> (String, String) {
+    let (alpha, _) = seed_note(vault, "Alpha", "Alpha 正文");
+    let (beta, _) = seed_note(vault, "Beta", "Beta 正文");
+    let _base = seed_note(vault, "Books.base", TABLE_YAML);
+    (alpha, beta)
+}
+
+#[gpui::test]
+fn base_document_opens_in_table_mode(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("table");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.mode, BaseMode::Table);
+    assert_eq!(snapshot.columns, vec!["name"]);
+    assert_eq!(snapshot.rows.len(), 2, "两篇普通笔记（.base 不进行源）");
+    assert_eq!(
+        snapshot.summaries,
+        vec![("file.name".to_owned(), "2".to_owned())]
+    );
+    assert!(snapshot.error.is_none());
+}
+
+#[gpui::test]
+fn header_click_cycles_sort_and_writes_back(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("sort");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    click_base_header(cx, &shell, "file.name");
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert_eq!(parsed.config.views[0].sort.len(), 1);
+    assert_eq!(parsed.config.views[0].sort[0].property, "file.name");
+    assert_eq!(
+        parsed.config.views[0].sort[0].direction,
+        menghunote_bases_query::SortDirection::Asc
+    );
+
+    click_base_header(cx, &shell, "file.name");
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert_eq!(
+        parsed.config.views[0].sort[0].direction,
+        menghunote_bases_query::SortDirection::Desc
+    );
+
+    click_base_header(cx, &shell, "file.name");
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert!(parsed.config.views[0].sort.is_empty(), "第三次点击移除排序");
+}
+
+#[gpui::test]
+fn filter_chips_add_and_remove_write_back(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("filter");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.add_filter("file.name == \"Alpha\"".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.filter_chips, vec!["file.name == \"Alpha\""]);
+    assert_eq!(snapshot.rows.len(), 1, "筛选后只剩 Alpha");
+
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert!(parsed.config.views[0].filters.is_some());
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.remove_filter(0, cx));
+    });
+    cx.run_until_parked();
+    let snapshot = base_snapshot(cx, &shell);
+    assert!(snapshot.filter_chips.is_empty());
+    assert_eq!(snapshot.rows.len(), 2);
+}
+
+#[gpui::test]
+fn filter_builder_condition_writes_back(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("filter-builder");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.add_filter_condition(cx);
+            view.set_filter_property(0, "file.name".to_owned(), cx);
+            view.set_filter_operator(0, FilterOperator::Is, cx);
+            view.set_filter_value(0, "Alpha".to_owned(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.filter_conditions.len(), 1);
+    assert_eq!(snapshot.result_count, 1, "筛选后只剩 Alpha");
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert!(parsed.config.views[0].filters.is_some());
+    assert!(
+        source.contains("file.name == \"Alpha\""),
+        "写回必须生成结构化条件表达式：{source}"
+    );
+}
+
+#[gpui::test]
+fn filter_property_option_click_selects(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("filter-picker");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx);
+            view.add_filter_condition(cx);
+        });
+    });
+    cx.run_until_parked();
+    // 添加条件时已自动展开属性弹层；真实点击「名称」选项。
+    click_selector(cx, "base-filter-property-option-file.name");
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(
+        snapshot.filter_conditions[0].property, "file.name",
+        "点击属性选项必须选中"
+    );
+}
+
+#[gpui::test]
+fn filter_value_picker_selects_name_and_filters_rows(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("filter-value-picker");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx);
+            view.add_filter_condition(cx);
+        });
+    });
+    cx.run_until_parked();
+    // 属性选「名称」→ 值按钮变成值选择器入口（候选来自笔记标题）。
+    click_selector(cx, "base-filter-property-option-file.name");
+    click_selector(cx, "base-filter-value-0");
+    assert!(
+        cx.debug_bounds("base-filter-value-picker").is_some(),
+        "有候选的属性必须打开值选择器"
+    );
+    assert!(
+        cx.debug_bounds("base-filter-value-option-Alpha").is_some(),
+        "值选择器必须列出笔记标题"
+    );
+    assert!(cx.debug_bounds("base-filter-value-option-Beta").is_some());
+    click_selector(cx, "base-filter-value-option-Alpha");
+
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.filter_conditions[0].value, "Alpha");
+    assert_eq!(snapshot.result_count, 1, "筛选后只剩 Alpha");
+    assert_eq!(snapshot.rows[0][0], "Alpha");
+    let source = editor_text(cx, &shell);
+    assert!(
+        source.contains("file.name == \"Alpha\""),
+        "写回必须生成结构化条件：{source}"
+    );
+}
+
+#[gpui::test]
+fn source_toggle_switches_rendering(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("source");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+    assert_eq!(base_snapshot(cx, &shell).mode, BaseMode::Table);
+
+    click_base_source_toggle(cx, &shell);
+    assert_eq!(base_snapshot(cx, &shell).mode, BaseMode::Source);
+    // 源码模式下编辑器可编辑（正文仍是 `.base` 原文）。
+    let editor =
+        cx.update(|_window, app| shell.read(app).active_editor_view().expect("编辑器视图"));
+    editor.update(cx, |view, cx| {
+        view.replace_source_text(
+            "views:\n  - type: table\n    order:\n      - file.name\n",
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(editor_text(cx, &shell).contains("type: table"));
+
+    click_base_source_toggle(cx, &shell);
+    assert_eq!(base_snapshot(cx, &shell).mode, BaseMode::Table);
+}
+
+#[gpui::test]
+fn parse_error_shows_error_bar_and_source(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("error");
+    seed_note(&vault, "Broken.base", "views: [\n");
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Broken.base");
+    let snapshot = base_snapshot(cx, &shell);
+    assert!(snapshot.error.is_some(), "解析失败必须有错误条");
+    assert!(snapshot.rows.is_empty());
+
+    click_base_source_toggle(cx, &shell);
+    assert_eq!(base_snapshot(cx, &shell).mode, BaseMode::Source);
+    assert!(editor_text(cx, &shell).contains("views: ["));
+}
+
+#[gpui::test]
+fn kanban_view_is_deferred(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("kanban");
+    seed_note(
+        &vault,
+        "Board.base",
+        "views:\n  - type: kanban\n    groupBy:\n      property: file.name\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Board.base");
+    let snapshot = base_snapshot(cx, &shell);
+    assert!(snapshot.kanban_deferred, "kanban 暂不实现 → 空态");
+    assert!(snapshot.rows.is_empty());
+}
+
+#[gpui::test]
+fn map_view_shows_unsupported_empty_state(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("map");
+    seed_note(&vault, "Map.base", "views:\n  - type: map\n");
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Map.base");
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.unsupported.as_deref(), Some("map"));
+    assert!(snapshot.rows.is_empty());
+}
+
+#[gpui::test]
+fn row_click_opens_target_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("row");
+    let (alpha, _beta) = seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+    click_base_row(cx, &shell, 0);
+    let _ = alpha;
+    assert_eq!(
+        cx.update(|_window, app| shell.read(app).active_note_title()),
+        Some("Alpha".to_owned())
+    );
+}
+
+#[gpui::test]
+fn body_seq_conflict_reloads_instead_of_overwriting(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("conflict");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    // 模拟其它路径修改正文：BaseView 仍持有旧 body_seq（0），当前 durable head = 1。
+    // 直接重建一个 stale 文档，避免依赖 headless 下 durable ack 的时序。
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        let document = base.read(app).document();
+        let stale = menghunote_app::bases::BaseDocument::load(
+            document.source().to_owned(),
+            document.notes().clone(),
+            document.this_note().cloned(),
+            0,
+            document.view_index(),
+            &menghunote_bases_query::SystemClock,
+            &mut menghunote_bases_query::fresh_rng(7),
+        );
+        base.update(app, |view, cx| view.replace_document(stale, cx));
+    });
+    let editor =
+        cx.update(|_window, app| shell.read(app).active_editor_view().expect("编辑器视图"));
+    cx.update(|_window, app| {
+        editor.update(app, |view, cx| {
+            view.replace_source_text("views:\n  - type: table\n", cx)
+        });
+    });
+    cx.run_until_parked();
+    let source_before = editor_text(cx, &shell);
+    click_base_header(cx, &shell, "file.name");
+    assert!(
+        cx.update(|_window, app| shell
+            .read(app)
+            .notice_text()
+            .is_some_and(|notice| notice.contains("文档已变化"))),
+        "body_seq 不一致必须提示重载"
+    );
+    assert_eq!(
+        editor_text(cx, &shell),
+        source_before,
+        "冲突时不得覆盖其它路径的修改"
+    );
+}
+
+#[gpui::test]
+fn search_filters_rows_and_clear_restores(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("search");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+    assert_eq!(base_snapshot(cx, &shell).result_count, 2);
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.set_search("Alpha".to_owned(), cx));
+    });
+    cx.run_until_parked();
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.result_count, 1);
+    assert_eq!(snapshot.rows.len(), 1);
+
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.clear_search(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(base_snapshot(cx, &shell).result_count, 2);
+}
+
+#[gpui::test]
+fn properties_panel_reorders_columns_and_writes_back(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("order");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.add_column("file.path".to_owned(), cx));
+    });
+    cx.run_until_parked();
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert_eq!(
+        parsed.config.views[0].order,
+        vec!["file.name".to_owned(), "file.path".to_owned()]
+    );
+    assert_eq!(base_snapshot(cx, &shell).columns, vec!["name", "path"]);
+
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.move_column(1, -1, cx));
+    });
+    cx.run_until_parked();
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    assert_eq!(
+        parsed.config.views[0].order,
+        vec!["file.path".to_owned(), "file.name".to_owned()]
+    );
+}
+
+#[gpui::test]
+fn new_note_button_creates_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("new-note");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+    let before = cx.update(|_window, app| shell.read(app).sidebar_titles().len());
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.click_new_note(cx));
+    });
+    cx.run_until_parked();
+    let after = cx.update(|_window, app| shell.read(app).sidebar_titles().len());
+    assert_eq!(after, before + 1, "「＋ 新建」必须创建一篇笔记");
+}
+
+#[gpui::test]
+fn sidebar_new_base_creates_and_opens_table(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("sidebar-new-base");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+
+    click_selector(cx, "sidebar-new-base");
+    let titles = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .sidebar_titles()
+            .iter()
+            .map(|title| (*title).to_owned())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        titles.contains(&"未命名.base".to_owned()),
+        "侧栏必须出现「未命名.base」：{titles:?}"
+    );
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.mode, BaseMode::Table);
+    assert_eq!(snapshot.columns, vec!["name"]);
+    assert_eq!(snapshot.rows.len(), 2, "`.base` 自身不进行源");
+    assert!(editor_text(cx, &shell).contains("type: table"));
+
+    // 第二次点击：后缀拼在 `.base` 之前（`未命名 2.base`）。
+    click_selector(cx, "sidebar-new-base");
+    let titles = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .sidebar_titles()
+            .iter()
+            .map(|title| (*title).to_owned())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        titles.contains(&"未命名 2.base".to_owned()),
+        "去重后缀必须保留 .base：{titles:?}"
+    );
+}
+
+#[gpui::test]
+fn view_tabs_switch_active_view(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("tabs");
+    seed_note(
+        &vault,
+        "Tabs.base",
+        "views:\n  - type: table\n    name: 第一个\n    order:\n      - file.name\n  - type: table\n    name: 第二个\n    order:\n      - file.name\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Tabs.base");
+    assert_eq!(base_snapshot(cx, &shell).active_view, 0);
+    click_base_tab(cx, &shell, 1);
+    assert_eq!(base_snapshot(cx, &shell).active_view, 1);
+}
+
+#[gpui::test]
+fn chinese_and_emoji_titles_render(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("unicode");
+    seed_note(&vault, "中文📚", "正文");
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "中文📚");
+    // 普通笔记不建 BaseView（doc_kind 只认 `.base` 后缀）。
+    assert!(cx.update(|_window, app| shell.read(app).active_base_view().is_none()));
+    assert!(cx.update(|_window, app| shell.read(app).active_note_id().is_some()));
+}

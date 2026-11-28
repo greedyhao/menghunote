@@ -28,6 +28,8 @@ use gpui::{
     FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
     Pixels, Point, Render, ScrollDelta, SharedString, Size, Window,
 };
+use menghunote_bases_core::context::NoteLookup;
+use menghunote_bases_query::{fresh_rng, SystemClock, ViewChange};
 use menghunote_editor::EditorController;
 use menghunote_storage::rename_links::{
     link_sources_for_note, rewrite_link_sources, RenameLinkOptions, DEFAULT_REWRITE_TIMEOUT,
@@ -39,9 +41,11 @@ use menghunote_storage::session::{
 };
 use menghunote_storage::session::{DriverOptions, SessionDriver};
 use menghunote_storage::{
-    list_backlinks, list_tree_sorted, Backlink, StructureWriter, SyncContext, TreeEntry, TreeSort,
-    Vault,
+    list_backlinks, list_tree_sorted, Backlink, StorageError, StructureWriter, SyncContext,
+    TreeEntry, TreeSort, Vault,
 };
+
+use crate::bases::{BaseDocument, BaseEvent, BaseMode, BaseView};
 #[cfg(feature = "sync-ui")]
 use menghunote_storage::{load_head, STRUCTURE_DOC_ID};
 
@@ -73,6 +77,11 @@ use self::trash::{TrashEvent, TrashPanel};
 
 /// 新建笔记的默认标题（与现有标题重名时自动加序号）。
 const DEFAULT_NOTE_TITLE: &str = "未命名笔记";
+/// 新建 `.base` 的标题主干（去重后拼 `.base` 后缀，见 [`unique_base_title`]）。
+const DEFAULT_BASE_TITLE_STEM: &str = "未命名";
+/// 新建 `.base` 的默认配置：一个 table 视图 + `file.name` 列（最小可用）。
+const DEFAULT_BASE_CONFIG: &str =
+    "views:\n  - type: table\n    name: 数据库\n    order:\n      - file.name\n";
 /// 新建目录的默认标题。
 const DEFAULT_FOLDER_TITLE: &str = "未命名文件夹";
 /// 新建画布笔记的默认标题（后缀由 [`drawing::DRAWING_SUFFIX`] 提供）。
@@ -130,6 +139,12 @@ use crate::editor::view::EditorView;
 
 /// 侧栏宽度（逻辑像素）。固定宽度：7b 不做可拖拽分栏。
 const SIDEBAR_WIDTH: f32 = 220.0;
+/// 底部状态栏高度（逻辑像素）。
+///
+/// `AppRoot` 的底部动作行（vault 切换器 + 设置）是绝对定位在侧栏底部的：
+/// 宿主用 [`AppShell::set_host_bottom_overlay_top`] 告诉本视图"动作行顶边距窗口
+/// 底部多少"，本视图减去这条状态栏高度后给侧栏留白。
+const STATUS_BAR_HEIGHT: f32 = 24.0;
 /// 最左侧图标栏（Obsidian ribbon 风格）宽度（逻辑像素）。
 ///
 /// `pub` 是因为 `AppRoot` 的「⚙ 设置」是**绝对定位**在侧栏底部：它要跳过这条
@@ -556,9 +571,16 @@ struct OpenNote {
     note_id: String,
     /// 真正渲染的编辑器视图。
     view: Entity<EditorView>,
+    /// `.base` 文档的表格视图（普通笔记为 `None`）。
+    ///
+    /// 与 `view` 并存：表格模式只渲染它，源码模式只渲染 `view`；两者共享同一份
+    /// 会话/正文，切换不会重开文档。
+    base: Option<Entity<BaseView>>,
     /// 编辑器事件的订阅（切换文档时 drop = 取消订阅）。
     /// 字段本身不读，靠 **Drop** 生效。
     _events: gpui::Subscription,
+    /// BaseView 事件订阅（普通笔记为 `None`）。
+    _base_events: Option<gpui::Subscription>,
 }
 
 /// 侧栏拖拽载荷（行 → 拖拽 ghost / drop 目标）。
@@ -708,6 +730,8 @@ pub struct AppShell {
     exporting: bool,
     /// 下一帧要打开搜索浮层（事件回调里没有 `&mut Window`）。
     pending_search: bool,
+    /// `.base` 工具条「＋ 新建」：事件回调拿不到 `&mut Window`，置标记下一帧创建。
+    pending_create_note: bool,
     /// `MENGHUNOTE_SEARCH_ON_START` 只用一次（关闭后不再自动开）。
     search_auto_used: bool,
     /// 搜索浮层（`None` = 关闭）。
@@ -792,6 +816,12 @@ pub struct AppShell {
     /// 分类——不再打开这张旧组合设置页，避免"同步下面混入其它设置"。
     #[cfg(feature = "sync-ui")]
     settings_host_managed: bool,
+    /// 宿主（`AppRoot`）底部动作行顶边距窗口底部的高度（逻辑像素；0 = 没有）。
+    ///
+    /// 那一行是**绝对定位**盖在侧栏底部的，AppShell 必须给侧栏留出这块空间：
+    /// 否则侧栏的提示/导入错误文字会从两个按钮的缝隙里透出来（真机反馈）。
+    #[cfg(feature = "sync-ui")]
+    host_bottom_overlay_top: f32,
     /// 是否允许 `AppShell` 根视图直接处理全局快捷键（新建笔记/图谱）。
     ///
     /// 默认 `true`（直接构造 `AppShell` 的入口，包括 `--no-default-features` 构建）；
@@ -1899,6 +1929,17 @@ impl AppShell {
         self.active.as_ref().map(|active| active.note_id.as_str())
     }
 
+    /// 按侧栏下标打开笔记（headless 测试/诊断用；等价于点击 `tree-row-<index>`）。
+    pub fn open_note_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.open_entry(index, cx);
+    }
+
+    /// 当前活动文档的 `.base` 表格视图（headless 断言用；普通笔记为 `None`）。
+    #[must_use]
+    pub fn active_base_view(&self) -> Option<Entity<BaseView>> {
+        self.active.as_ref().and_then(|active| active.base.clone())
+    }
+
     /// 侧栏当前**选中**的节点 ID（与「已打开」是两件事；headless 断言恢复后选中用）。
     #[must_use]
     pub fn selected_node(&self) -> Option<&str> {
@@ -2019,6 +2060,7 @@ impl AppShell {
             editing: None,
             exporting: false,
             pending_search: false,
+            pending_create_note: false,
             search_auto_used: false,
             search: None,
             graph: None,
@@ -2050,6 +2092,8 @@ impl AppShell {
             settings_open: false,
             #[cfg(feature = "sync-ui")]
             settings_host_managed: false,
+            #[cfg(feature = "sync-ui")]
+            host_bottom_overlay_top: 0.0,
             global_shortcut_direct: true,
             #[cfg(feature = "sync-ui")]
             settings_focus: cx.focus_handle(),
@@ -2393,6 +2437,44 @@ impl AppShell {
     ///
     /// 新建成功后**直接进入大标题编辑并聚焦**（默认名预选，键入即整体替换），
     /// 方便用户马上改名；打开已有笔记不会走这条路径，正文点击也不会被抢焦点。
+    /// 侧栏「＋ 表格」：新建一篇 `.base` 文档并直接以表格视图打开（ADR 0027 §6.3-D）。
+    ///
+    /// 默认配置 = 一个 table 视图 + `file.name` 列；写入走一次整篇替换（一个撤销组），
+    /// 随后重载 BaseView。标题去重保留 `.base` 后缀（`未命名.base` / `未命名 2.base`），
+    /// 否则 `doc_kind` 会把新文档当普通笔记。
+    fn create_base_note(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let title = unique_base_title(DEFAULT_BASE_TITLE_STEM, &self.tree);
+        let Some(node_id) = self.write_structure("新建表格", |writer| {
+            let seed = writer.doc().create_note(&title, now_millis())?;
+            Ok(seed.node_id)
+        }) else {
+            cx.notify();
+            return;
+        };
+        eprintln!("[menghunote] 新建表格「{title}」（node={node_id}），刷新后打开");
+        self.refresh_tree();
+        self.selected_node_id = Some(node_id.clone());
+        let mut opened = false;
+        if let Some(index) = self.tree.iter().position(|entry| entry.node_id == node_id) {
+            opened = self.open_entry_with_history(index, true, cx);
+        }
+        if !opened {
+            self.notice = Some("新建成功，但列表里暂时看不到（稍后刷新）".to_owned());
+            cx.notify();
+            return;
+        }
+        // 默认配置：一次整篇替换（一个撤销组），再重载 BaseView（空配置 → 有视图）。
+        if let Some(active) = &self.active {
+            let editor = active.view.clone();
+            editor.update(cx, |view, cx| {
+                view.replace_source_text(DEFAULT_BASE_CONFIG, cx);
+            });
+        }
+        self.reload_base_view(cx);
+        self.notice = Some(format!("已创建「{title}」"));
+        cx.notify();
+    }
+
     fn create_note(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let title = unique_title(DEFAULT_NOTE_TITLE, &self.tree);
         // `parent = None` → 根级；`Some(目录)` → 右键菜单指定的目录内。
@@ -3390,12 +3472,18 @@ impl AppShell {
         cx.subscribe(
             &input,
             |shell, _input, event: &RenameEvent, cx| match event {
-                RenameEvent::Commit(title) => shell.commit_rename(title.clone(), cx),
+                RenameEvent::Commit(title) => {
+                    shell.commit_rename(title.clone(), cx);
+                }
                 RenameEvent::Blank => {
                     shell.notice = Some("标题不能为空".to_owned());
                     cx.notify();
                 }
                 RenameEvent::Cancel => shell.cancel_rename(cx),
+                // 点输入框外面 = 失焦：按"确认"提交（与点其它行/正文同一条路径）。
+                RenameEvent::Blur => {
+                    shell.commit_editing_from_outside(cx);
+                }
                 // 标题输入框没有“跳格”语义（只有表格单元格会发）。
                 RenameEvent::Advance { .. } => {}
                 // 逐键变化只给表格浮层同步草稿用，侧栏不需要。
@@ -3421,15 +3509,31 @@ impl AppShell {
     ///
     /// **笔记**重命名成功后才联动改写正文里的 wiki 链接（目录改名不做路径改写）。
     /// 结构已提交、正文改写失败时**不回滚**结构：失败篇数写进提示，其余篇不受影响。
-    fn commit_rename(&mut self, title: String, cx: &mut Context<Self>) {
+    ///
+    /// 返回 `false` = 被拒绝（同文件夹重名），调用方应保留输入框让用户改名字。
+    fn commit_rename(&mut self, title: String, cx: &mut Context<Self>) -> bool {
         let Some(editing) = self.editing.take() else {
-            return;
+            return true;
         };
-        self.commit_rename_node(editing.node_id, title, cx);
+        if self.commit_rename_node(editing.node_id.clone(), title, cx) {
+            true
+        } else {
+            // 拒绝（同文件夹有同名笔记）：把输入框放回去，焦点本来就没离开它。
+            self.editing = Some(editing);
+            false
+        }
     }
 
     /// 重命名核心：侧栏行内编辑与顶部标题共用（只差输入框放在哪里）。
-    fn commit_rename_node(&mut self, node_id: String, title: String, cx: &mut Context<Self>) {
+    ///
+    /// 返回 `false` = **重名拒绝**，没有写结构、输入框应保持打开。
+    /// 其它失败（结构提交失败）沿用原语义：输入框关闭、`notice` 由 `write_structure` 写。
+    fn commit_rename_node(
+        &mut self,
+        node_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let entry = self
             .tree
             .iter()
@@ -3440,7 +3544,20 @@ impl AppShell {
             trace_menu!("[menghunote] 重命名未变化，直接退出 node={node_id}");
             self.notice = None;
             cx.notify();
-            return;
+            return true;
+        }
+        // 同一文件夹下笔记标题唯一（大小写/首尾空白不敏感）：重名直接拒绝，不写结构。
+        if let Some(entry) = entry.as_ref().filter(|entry| entry.is_note()) {
+            if let Some(duplicate) =
+                self.same_folder_note_title(&node_id, entry.parent_id.as_deref(), &title)
+            {
+                trace_menu!(
+                    "[menghunote] 拒绝重命名 node={node_id} → {title:?}：同文件夹已有「{duplicate}」"
+                );
+                self.notice = Some(format!("同一文件夹里已有笔记「{duplicate}」，请换个名字"));
+                cx.notify();
+                return false;
+            }
         }
         let done = self
             .write_structure("重命名", |writer| {
@@ -3476,6 +3593,34 @@ impl AppShell {
             }
         }
         cx.notify();
+        true
+    }
+
+    /// 同一文件夹里与 `title` 重名的**其他笔记**（大小写 / 首尾空白不敏感）。
+    ///
+    /// 口径（与重命名/移动共用，避免两个入口出现两套判断）：
+    /// - 只比笔记：目录与笔记同名仍允许（wiki 链接只解析笔记，`.base` / `.excalidraw`
+    ///   也是笔记）；
+    /// - `node_id` 自身排除（改成当前名字不算重名）；
+    /// - 只看**同一父级**：不同文件夹里的同名笔记合法（wiki 解析本来就有歧义消解）。
+    ///
+    /// 历史数据 / 同步合并可能已经存在同文件夹重名，这里只阻止**新增**，不回改旧数据。
+    fn same_folder_note_title(
+        &self,
+        node_id: &str,
+        parent_id: Option<&str>,
+        title: &str,
+    ) -> Option<String> {
+        let normalized = normalize_title(title);
+        self.tree
+            .iter()
+            .find(|entry| {
+                entry.node_id != node_id
+                    && entry.is_note()
+                    && entry.parent_id.as_deref() == parent_id
+                    && normalize_title(&entry.title) == normalized
+            })
+            .map(|entry| entry.title.clone())
     }
 
     /// 结构重命名成功后的 wiki 链接联动改写。
@@ -3587,8 +3732,8 @@ impl AppShell {
             cx.notify();
             return false;
         }
-        self.commit_rename(title, cx);
-        true
+        // 重名也按"点外部未提交"处理：保留输入框，让用户先把名字改掉。
+        self.commit_rename(title, cx)
     }
 
     /// 侧栏行被拖到**任意一行**上（drop 入口）：落点是该行**最近的祖先文件夹**。
@@ -3673,6 +3818,16 @@ impl AppShell {
             self.notice = Some(format!("「{}」已经在该位置", entry.title));
             cx.notify();
             return;
+        }
+        // 同文件夹下笔记标题唯一：拖进已有同名笔记的目录会制造歧义，直接拒绝（不写结构）。
+        if entry.is_note() {
+            if let Some(duplicate) =
+                self.same_folder_note_title(&node_id, parent.as_deref(), &entry.title)
+            {
+                self.notice = Some(format!("目标文件夹里已有同名笔记「{duplicate}」，不能移动"));
+                cx.notify();
+                return;
+            }
         }
         let moved_title = entry.title.clone();
         let done = self
@@ -4196,6 +4351,164 @@ impl AppShell {
         let _ = self.open_entry_with_history(index, true, cx);
     }
 
+    /// BaseView 事件入口（ADR 0027 §6.3-D）。
+    fn on_base_event(&mut self, event: BaseEvent, cx: &mut Context<Self>) {
+        match event {
+            BaseEvent::SetMode(mode) => {
+                if let Some(base) = self.active.as_ref().and_then(|active| active.base.clone()) {
+                    base.update(cx, |view, cx| view.set_mode(mode, cx));
+                    self.pending_focus_editor = mode == BaseMode::Source;
+                    cx.notify();
+                }
+            }
+            BaseEvent::SwitchView(index) => self.switch_base_view(index, cx),
+            BaseEvent::OpenNote { note_id } => {
+                if let Some(index) = self
+                    .tree
+                    .iter()
+                    .position(|entry| entry.note_id.as_deref() == Some(note_id.as_str()))
+                {
+                    self.open_entry_with_history(index, true, cx);
+                }
+            }
+            BaseEvent::WriteBack {
+                change,
+                expected_body_seq,
+            } => self.apply_base_writeback(change, expected_body_seq, cx),
+            BaseEvent::NewNote => {
+                // 事件回调拿不到 `&mut Window`：置标记，下一帧 render 里真正创建。
+                self.pending_create_note = true;
+                cx.notify();
+            }
+            BaseEvent::Refresh => self.reload_base_view(cx),
+        }
+    }
+
+    /// 切换 `.base` 视图（视图 tabs）；只重建表格，不重开文档。
+    fn switch_base_view(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(base) = self.active.as_ref().and_then(|active| active.base.clone()) else {
+            return;
+        };
+        let document = base.read(cx).document();
+        let new_document = BaseDocument::load(
+            document.source().to_owned(),
+            document.notes().clone(),
+            document.this_note().cloned(),
+            document.body_seq(),
+            index,
+            &SystemClock,
+            &mut fresh_rng(BASE_TABLE_RNG_SEED),
+        );
+        base.update(cx, |view, cx| view.replace_document(new_document, cx));
+        cx.notify();
+    }
+
+    /// 写回视图调整（表头排序 / 筛选增删，§6.3-B）。
+    ///
+    /// 乐观校验：加载时快照的 `body_seq` 与当前 durable head 不一致 = 文档已被其它
+    /// 路径修改，**重载而不是覆盖**；写回本身只替换目标字段区间，其余字节逐字节保留。
+    fn apply_base_writeback(
+        &mut self,
+        change: ViewChange,
+        expected_body_seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let editor = active.view.clone();
+        let Some(base) = active.base.clone() else {
+            return;
+        };
+        if editor.read(cx).durable_head_seq() != expected_body_seq {
+            self.notice = Some("文档已变化，已重新加载".to_owned());
+            self.reload_base_view(cx);
+            return;
+        }
+        let prepared = {
+            let document = base.read(cx).document();
+            let plan = match &change {
+                ViewChange::Sort(sort) => document.plan_sort(sort.clone()),
+                ViewChange::Filters(filters) => document.plan_filters(filters.clone()),
+                ViewChange::Order(order) => document.plan_order(order.clone()),
+            };
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            let new_source = match document.preview_writeback(&plan, &change) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            (
+                new_source,
+                document.view_index(),
+                document.notes().clone(),
+                document.this_note().cloned(),
+            )
+        };
+        let (new_source, view_index, notes, this_note) = prepared;
+        let applied = editor.update(cx, |view, cx| view.replace_source_text(&new_source, cx));
+        if !applied {
+            self.notice = Some("写回被拒绝（同步持闸 / 输入法组合中）".to_owned());
+            return;
+        }
+        let new_seq = editor.read(cx).durable_head_seq();
+        let new_document = BaseDocument::load(
+            new_source,
+            notes,
+            this_note,
+            new_seq,
+            view_index,
+            &SystemClock,
+            &mut fresh_rng(BASE_TABLE_RNG_SEED),
+        );
+        base.update(cx, |view, cx| view.replace_document(new_document, cx));
+        self.notice = Some("视图已保存".to_owned());
+        cx.notify();
+    }
+
+    /// 重新读取行源并重载当前 `.base` 视图（写回冲突 / 外部修改后）。
+    fn reload_base_view(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let editor = active.view.clone();
+        let note_id = active.note_id.clone();
+        let Some(base) = active.base.clone() else {
+            return;
+        };
+        let source = editor.read(cx).source_text();
+        let body_seq = editor.read(cx).durable_head_seq();
+        let view_index = base.read(cx).document().view_index();
+        let notes = match load_notes_view(&self.vault) {
+            Ok(notes) => notes,
+            Err(error) => {
+                eprintln!("[menghunote] 重载 Bases 行源失败：{error}");
+                self.notice = Some("读取笔记失败，稍后重试".to_owned());
+                return;
+            }
+        };
+        let this_note = notes.note_by_id(&note_id);
+        let document = BaseDocument::load(
+            source,
+            notes,
+            this_note,
+            body_seq,
+            view_index,
+            &SystemClock,
+            &mut fresh_rng(BASE_TABLE_RNG_SEED),
+        );
+        base.update(cx, |view, cx| view.replace_document(document, cx));
+        cx.notify();
+    }
+
     /// 打开笔记；`record_history = false` 用于前进/后退（不重复入栈）。
     ///
     /// 返回是否**已经处于**目标笔记（成功打开或本来就是当前笔记）；失败/被同步闸门
@@ -4402,6 +4715,18 @@ impl AppShell {
         view.update(cx, |view, _| view.set_properties_panel(properties));
         let node_id = entry.node_id.clone();
         let note_id = entry.note_id.clone().expect("已打开笔记必须有 note_id");
+        // ADR 0027 §6.3-D：`.base` 文档默认进表格视图；普通笔记不建 BaseView。
+        // 表格与源码共享同一个 EditorView 会话，切换只改渲染分支。
+        let base = if menghunote_markdown::doc_kind(&entry.title).is_base() {
+            build_base_view(&self.vault, &view, &note_id, cx)
+        } else {
+            None
+        };
+        let base_events = base.as_ref().map(|base| {
+            cx.subscribe(base, |shell, _view, event: &BaseEvent, cx| {
+                shell.on_base_event(event.clone(), cx);
+            })
+        });
         // ADR 0024：首次打开**不立刻写版本**——把当前源文设为捕获基线，之后只有
         // 源文变化才会被 2s timer / 切换 / 关窗写入。
         self.history_last_source = Some((note_id.clone(), view.read(cx).source_text()));
@@ -4409,7 +4734,9 @@ impl AppShell {
             node_id: node_id.clone(),
             note_id,
             view,
+            base,
             _events: events,
+            _base_events: base_events,
         });
         // 画布笔记（`.excalidraw`）：切换成功后丢弃旧覆盖层，再按新标题决定是否打开。
         // 放在切换成功之后：切换被中止（保存未完成）时旧画布保持原样。
@@ -4566,7 +4893,9 @@ impl AppShell {
         cx.subscribe(
             &input,
             |shell, _input, event: &RenameEvent, cx| match event {
-                RenameEvent::Commit(title) => shell.commit_title_rename(title.clone(), cx),
+                RenameEvent::Commit(title) => {
+                    shell.commit_title_rename(title.clone(), cx);
+                }
                 RenameEvent::Blank => {
                     shell.notice = Some("标题不能为空".to_owned());
                     cx.notify();
@@ -4575,6 +4904,10 @@ impl AppShell {
                     shell.title_edit = None;
                     shell.pending_focus_editor = true;
                     cx.notify();
+                }
+                // 点标题外面 = 失焦即保存；`Esc` 仍走上面的 Cancel（不保存）。
+                RenameEvent::Blur => {
+                    shell.commit_title_edit(cx);
                 }
                 RenameEvent::Advance { .. } | RenameEvent::Changed => {}
             },
@@ -4591,6 +4924,8 @@ impl AppShell {
     }
 
     /// 提交顶部标题；没有标题输入框时直接 `true`（不阻拦后续动作）。
+    ///
+    /// 返回 `false` = 被拒绝（空标题 / 同文件夹重名），调用方不应继续切换文档。
     fn commit_title_edit(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(input) = self.title_edit.as_ref() else {
             return true;
@@ -4601,19 +4936,26 @@ impl AppShell {
             cx.notify();
             return false;
         }
-        self.commit_title_rename(title, cx);
-        true
+        self.commit_title_rename(title, cx)
     }
 
-    fn commit_title_rename(&mut self, title: String, cx: &mut Context<Self>) {
+    /// 返回 `false` = 重名被拒绝：输入框保持打开，焦点不还给正文。
+    fn commit_title_rename(&mut self, title: String, cx: &mut Context<Self>) -> bool {
+        let Some(node_id) = self.active.as_ref().map(|active| active.node_id.clone()) else {
+            self.title_edit = None;
+            self.pending_focus_editor = true;
+            cx.notify();
+            return true;
+        };
+        if !self.commit_rename_node(node_id, title, cx) {
+            // 拒绝时 `commit_rename_node` 已写好提示；输入框继续留在标题上。
+            return false;
+        }
         self.title_edit = None;
         // 标题编辑结束后键盘输入要回到正文（尤其"新建笔记 → 改标题 → Enter"）。
         self.pending_focus_editor = true;
-        let Some(node_id) = self.active.as_ref().map(|active| active.node_id.clone()) else {
-            cx.notify();
-            return;
-        };
-        self.commit_rename_node(node_id, title, cx);
+        cx.notify();
+        true
     }
 
     /// 粘贴/拖放导入的结果 → 侧栏提示行（`import-error` / `import-notice`）。
@@ -4789,6 +5131,16 @@ impl AppShell {
     #[cfg(feature = "sync-ui")]
     pub fn set_settings_host_managed(&mut self, managed: bool) {
         self.settings_host_managed = managed;
+    }
+
+    /// 宿主底部动作行的顶边距窗口底部高度（逻辑像素）；0 = 没有（直接构造 AppShell）。
+    ///
+    /// `AppRoot` 的 Main 把 vault 切换器 + 设置绝对定位在侧栏底部；本视图据此给
+    /// 侧栏内容留白，保证提示文字不会从按钮缝隙里透出来。
+    #[cfg(feature = "sync-ui")]
+    pub fn set_host_bottom_overlay_top(&mut self, top: f32, cx: &mut Context<Self>) {
+        self.host_bottom_overlay_top = top.max(0.0);
+        cx.notify();
     }
 
     /// 是否允许本视图根上直接处理全局快捷键（新建笔记/图谱）。
@@ -5295,12 +5647,25 @@ impl AppShell {
             })
             .collect();
 
+        // 宿主动作行占用高度 = 动作行顶边 - 本视图自己的状态栏高度（夹到合理范围，
+        // 防止宿主传错值把侧栏压没）。
+        #[cfg(feature = "sync-ui")]
+        let host_bottom_inset =
+            (self.host_bottom_overlay_top - STATUS_BAR_HEIGHT).clamp(0.0, 120.0);
+        #[cfg(not(feature = "sync-ui"))]
+        let host_bottom_inset = 0.0;
+
         div()
             .flex()
             .flex_col()
             .h_full()
             .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
+            // 宿主（`AppRoot`）的底部动作行绝对定位盖在侧栏底部：给侧栏内容留出
+            // 这块高度，否则提示/导入错误文字会从两个按钮的缝隙里透出来（真机反馈）。
+            .when(host_bottom_inset > 0.0, |this| {
+                this.pb(px(host_bottom_inset))
+            })
             // 测试元数据（只读断言用）：侧栏容器。
             .debug_selector(|| "sidebar".to_string())
             .bg(theme::sidebar_bg())
@@ -5403,6 +5768,26 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
                                     shell.create_folder(None, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-new-base")
+                            // 测试元数据：headless 断言「＋ 表格」创建并打开 `.base`。
+                            .debug_selector(|| "sidebar-new-base".to_string())
+                            .flex_1()
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(crate::ui_text::sidebar_new_base()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _event: &gpui::MouseDownEvent, window, cx| {
+                                    shell.create_base_note(window, cx);
                                 }),
                             ),
                     )
@@ -6526,7 +6911,7 @@ impl AppShell {
         div()
             .id("status-bar")
             .debug_selector(|| "status-bar".to_string())
-            .h(px(24.0))
+            .h(px(STATUS_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -6892,6 +7277,8 @@ impl AppShell {
 
     fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.active.as_ref().map(|active| active.view.clone());
+        let base = self.active.as_ref().and_then(|active| active.base.clone());
+        let base_mode = base.as_ref().map(|base| base.read(cx).document().mode());
         let header = self.render_note_header(cx);
         // 画布笔记的正文是 JSON：**永远不把源码铺到编辑区**。
         // 覆盖层实际渲染时它盖住整窗；关闭/让位时这里用占位页盖住 EditorView。
@@ -6907,9 +7294,20 @@ impl AppShell {
             // 测试元数据（只读断言用）：右侧编辑器面板（空态也存在）。
             .debug_selector(|| "editor-pane".to_string())
             .when_some(header, |this, header| this.child(header))
-            .when_some(view, |this, view| {
-                this.child(div().flex_1().min_h(px(0.0)).w_full().child(view))
-            })
+            // `.base` 表格模式：BaseView 占满正文区，EditorView 不渲染（实体/会话保留）。
+            .when_some(
+                base.clone().filter(|_| base_mode == Some(BaseMode::Table)),
+                |this, base| this.child(div().flex_1().min_h(px(0.0)).w_full().child(base)),
+            )
+            // 源码模式：BaseView 只渲染工具条（高度自适应），下面叠 EditorView。
+            .when_some(
+                base.filter(|_| base_mode == Some(BaseMode::Source)),
+                |this, base| this.child(base),
+            )
+            .when_some(
+                view.filter(|_| base_mode != Some(BaseMode::Table)),
+                |this, view| this.child(div().flex_1().min_h(px(0.0)).w_full().child(view)),
+            )
             .when(canvas_placeholder, |this| {
                 this.child(self.render_drawing_placeholder(cx))
             })
@@ -10000,6 +10398,61 @@ impl AppShell {
     }
 }
 
+/// `.base` 表格里 `random()` 的固定种子：同一视图多次打开结果一致（可测试），
+/// 与 Obsidian「每次刷新重算随机值」的差异进 §3.10 已知差异。
+const BASE_TABLE_RNG_SEED: u64 = 0xBA5E_5EED;
+
+/// 构建 `.base` 的表格视图（§6.3-D）。
+///
+/// 行源 = 全量 `NoteRecord`（`load_notes_view`）；`this` = `.base` 文档自身（主视图
+/// 上下文，§3.8）；`body_seq` 取编辑器当前 durable head，写回时做乐观校验。
+fn build_base_view(
+    vault: &Vault,
+    editor: &Entity<EditorView>,
+    note_id: &str,
+    cx: &mut Context<AppShell>,
+) -> Option<Entity<BaseView>> {
+    let notes = match load_notes_view(vault) {
+        Ok(notes) => notes,
+        Err(error) => {
+            eprintln!("[menghunote] 读取 Bases 行源失败：{error}");
+            return None;
+        }
+    };
+    let this_note = notes.note_by_id(note_id);
+    let source = editor.read(cx).source_text();
+    let body_seq = editor.read(cx).durable_head_seq();
+    let document = BaseDocument::load(
+        source,
+        notes,
+        this_note,
+        body_seq,
+        0,
+        &SystemClock,
+        &mut fresh_rng(BASE_TABLE_RNG_SEED),
+    );
+    Some(cx.new(|cx| BaseView::new(document, cx)))
+}
+
+/// 构建全量 typed 笔记视图（ADR 0027 §3.8：Bases 行源 = 全量 `NoteRecord` 随机访问）。
+///
+/// 走 storage 的只读 API：`list_notes` 拿结构顺序的笔记列表，逐篇 `note_by_id` 读
+/// raw 记录（frontmatter/tags/links/embeds/backlinks 已物化）。v1 每次打开 `.base`
+/// 重建一次；大库（万篇）下这是 O(n) 次查询，M6 性能 smoke 再决定是否加缓存/批量读。
+fn load_notes_view(vault: &Vault) -> Result<menghunote_bases_query::NotesView, StorageError> {
+    let entries = menghunote_storage::list_notes(vault)?;
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(note_id) = entry.note_id.as_deref() else {
+            continue;
+        };
+        if let Some(raw) = menghunote_storage::note_by_id(vault, note_id)? {
+            records.push(raw);
+        }
+    }
+    Ok(menghunote_bases_query::NotesView::from_raw(records))
+}
+
 /// ADR 0019 S2a：给 `EditorView` 的图片预览注入“按 hash 读 asset 字节”的能力。
 ///
 /// 依赖方向：app → storage 的**只读** API（`asset_bytes`）；EditorView 只认
@@ -10413,12 +10866,21 @@ impl Render for AppShell {
             }
         }
         // 选择器关闭后把焦点还给编辑器（下一帧，等实体真正卸下）。
+        if std::mem::take(&mut self.pending_create_note) {
+            self.shortcut_create_note(window, cx);
+        }
         if std::mem::take(&mut self.pending_focus_editor) {
             if let Some(active) = &self.active {
-                let view = active.view.clone();
-                window.defer(cx, move |window, cx| {
-                    view.update(cx, |_view, cx| cx.focus_self(window));
-                });
+                let editor_visible = active
+                    .base
+                    .as_ref()
+                    .is_none_or(|base| base.read(cx).document().mode() == BaseMode::Source);
+                if editor_visible {
+                    let view = active.view.clone();
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |_view, cx| cx.focus_self(window));
+                    });
+                }
             }
         }
 
@@ -10726,22 +11188,65 @@ fn clamp_menu_position(
     }
 }
 
+/// 标题查重口径：trim + Unicode 小写。
+///
+/// 为什么大小写不敏感：Windows 文件系统与 wiki 链接解析（`[[Note]]`）都按大小写
+/// 不敏感处理；同目录里 `Note` / `note` 会让 `[[note]]` 直接歧义。不做 NFC/NFD
+/// 归一（不引第三方依赖；组合字符少见，出现时按不同名字处理）。
+#[must_use]
+fn normalize_title(title: &str) -> String {
+    title.trim().to_lowercase()
+}
+
 /// 生成与现有标题不冲突的默认名：`未命名笔记`、`未命名笔记 2`、`未命名笔记 3`……
 ///
-/// storage 不限制标题唯一（同名笔记是合法的），这里只为**侧栏可辨认**去重；
-/// 全是内存里的树快照，不查库、不加锁。
+/// storage 不限制标题唯一（历史数据/同步合并可能有同名），这里按
+/// [`normalize_title`] 的口径（大小写不敏感）去重；全是内存里的树快照，
+/// 不查库、不加锁。
 #[must_use]
 fn unique_title(base: &str, tree: &[TreeEntry]) -> String {
-    if !tree.iter().any(|entry| entry.title == base) {
+    let taken = |candidate: &str| {
+        let normalized = normalize_title(candidate);
+        tree.iter()
+            .any(|entry| normalize_title(&entry.title) == normalized)
+    };
+    if !taken(base) {
         return base.to_owned();
     }
     for suffix in 2..1000 {
         let candidate = format!("{base} {suffix}");
-        if !tree.iter().any(|entry| entry.title == candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
     base.to_owned()
+}
+
+/// `.base` 文档的去重标题：后缀拼在 `.base` **之前**（`未命名.base`、`未命名 2.base`）。
+///
+/// 不能复用 [`unique_title`]：它会把后缀拼到末尾（`未命名.base 2`），`doc_kind` 只认
+/// 以 `.base` 结尾的标题，新文档会被当成普通笔记。
+#[must_use]
+fn unique_base_title(stem: &str, tree: &[TreeEntry]) -> String {
+    let candidate = |suffix: Option<usize>| match suffix {
+        None => format!("{stem}.base"),
+        Some(suffix) => format!("{stem} {suffix}.base"),
+    };
+    let taken = |candidate: &str| {
+        let normalized = normalize_title(candidate);
+        tree.iter()
+            .any(|entry| normalize_title(&entry.title) == normalized)
+    };
+    if !taken(&candidate(None)) {
+        return candidate(None);
+    }
+    for suffix in 2..1000 {
+        let candidate = candidate(Some(suffix));
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    candidate(None)
 }
 
 /// 根级笔记的去重标题（`X`、`X 2`、`X 3`……）。
@@ -10751,8 +11256,12 @@ fn unique_title(base: &str, tree: &[TreeEntry]) -> String {
 #[must_use]
 fn unique_root_title(base: &str, tree: &[TreeEntry]) -> String {
     let exists = |candidate: &str| {
-        tree.iter()
-            .any(|entry| entry.is_note() && entry.parent_id.is_none() && entry.title == candidate)
+        let normalized = normalize_title(candidate);
+        tree.iter().any(|entry| {
+            entry.is_note()
+                && entry.parent_id.is_none()
+                && normalize_title(&entry.title) == normalized
+        })
     };
     if !exists(base) {
         return base.to_owned();
@@ -10774,7 +11283,12 @@ fn unique_root_title(base: &str, tree: &[TreeEntry]) -> String {
 #[must_use]
 fn unique_drawing_title(tree: &[TreeEntry]) -> String {
     let base = format!("{DEFAULT_DRAWING_TITLE}{}", drawing::DRAWING_SUFFIX);
-    if !tree.iter().any(|entry| entry.title == base) {
+    let taken = |candidate: &str| {
+        let normalized = normalize_title(candidate);
+        tree.iter()
+            .any(|entry| normalize_title(&entry.title) == normalized)
+    };
+    if !taken(&base) {
         return base;
     }
     for suffix in 2..1000 {
@@ -10782,7 +11296,7 @@ fn unique_drawing_title(tree: &[TreeEntry]) -> String {
             "{DEFAULT_DRAWING_TITLE} {suffix}{}",
             drawing::DRAWING_SUFFIX
         );
-        if !tree.iter().any(|entry| entry.title == candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -10955,6 +11469,32 @@ mod tests {
         // 其它标题不影响
         let tree = vec![entry("A", "别的笔记", 0, false)];
         assert_eq!(super::unique_title("未命名笔记", &tree), "未命名笔记");
+    }
+
+    #[test]
+    fn title_comparison_ignores_case_and_surrounding_whitespace() {
+        assert_eq!(super::normalize_title("  Note "), "note");
+        assert_eq!(super::normalize_title("任务"), "任务");
+        // 大小写不同的同名也要避开：wiki 链接解析不区分大小写，同目录 `Note`/`note`
+        // 会让 `[[note]]` 直接歧义。
+        let tree = vec![entry("A", "Note", 0, false)];
+        assert_eq!(super::unique_title("note", &tree), "note 2");
+    }
+
+    #[test]
+    fn unique_base_title_keeps_suffix_before_extension() {
+        assert_eq!(super::unique_base_title("未命名", &[]), "未命名.base");
+        let tree = vec![
+            entry("A", "未命名.base", 0, false),
+            entry("B", "未命名 2.base", 0, false),
+        ];
+        assert_eq!(
+            super::unique_base_title("未命名", &tree),
+            "未命名 3.base",
+            "后缀必须拼在 .base 之前"
+        );
+        let tree = vec![entry("A", "未命名.base", 0, false)];
+        assert_eq!(super::unique_base_title("未命名", &tree), "未命名 2.base");
     }
 
     #[test]

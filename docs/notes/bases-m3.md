@@ -13,8 +13,8 @@
 | M3b | filters 求值（`bases-query::filters`） | **已完成** |
 | M3c | table 查询模型（`bases-query::table`） | **已完成** |
 | M3d | 视图写回计划（`bases-query::writeback`） | **已完成** |
-| M3e | app 内 table 视图渲染 + `.base` 文档打开/源码切换 | 未开工 |
-| M3f | kanban 等价渲染（UI 最后实现，§6.3-A） | 未开工 |
+| M3e | app 内 table 视图渲染 + `.base` 文档打开/源码切换 | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** |
+| M3f | kanban 等价渲染（UI 最后实现，§6.3-A） | 未开工（用户裁定后置） |
 
 依赖方向不变：`bases-query → bases-core + storage + markdown`（新增 `markdown` 仅用于
 `doc_kind` 唯一判定入口）；不依赖 UI / gpui / 文件系统。
@@ -129,11 +129,40 @@ ADR §7 轨道映射：① 规范一致性（fixtures 全解析）；③ `.base`
 - `feat(bases): table 查询模型（M3c）`
 - `feat(bases): 视图写回计划（M3d）`
 
-## 6. 未做（M3e / M3f 起）
+## 6. M3e 实施记录（app 内 table 视图）
 
-- **M3e app 内 table 视图渲染**：`.base` 文档打开 → 表格 UI（列头排序/筛选 UI、分组、
-  汇总行、降级空态）、源码模式切换、视图调整写回接线（`body_seq` + 撤销组）；
-- **M3f kanban 等价渲染**：按 `groupBy` 分组的 table 呈现（§6.3-A，最后实现）；
+- 模型：`crates/app/src/bases/model.rs`（`BaseDocument`：config/table/视图切换/排序循环/
+  筛选语句/写回计划与提交；纯 Rust 可单测，20 测试）；
+- 视图：`crates/app/src/bases/view.rs`（Obsidian 风格工具条：视图选择器 + 结果计数 +
+  排序/分组/筛选/属性/搜索/新建；表头 `ⓘ` + 列名 + 排序箭头；分组段 + 汇总行；
+  错误条 / 空态；**34 测试**）。写回范围：`sort` / `filters` / `order` 持久化；
+  `groupBy` 只读（提示源码模式）；搜索为客户端临时过滤；「新建」走现有笔记创建；
+- 接线：`AppShell` 打开 `.base` 时建 BaseView（行源 = 全量 `NoteRecord`，`this` = base 自身，
+  `body_seq` 快照）；表格/源码共享同一 EditorView 会话；写回走 `writeback` 计划 →
+  `replace_source_text`（一次 EditRequest/撤销组）→ `body_seq` 乐观校验（冲突重载）；
+- 侧栏「＋ 数据库」快捷创建：新建 `.base` 并直接打开表格视图（默认 table + `file.name` 列；
+  标题去重保留 `.base` 后缀）；headless 覆盖创建/去重/行源排除；
+- **筛选器结构化构建**：组合器（满足所有/任一/均不成立）+ 条件行「属性选择器（带搜索，
+  文件属性 15 项 / 笔记属性 / 公式分组）→ 操作符（12 种）→ 值」+「＋ 添加筛选器」；
+  不手写条件；现有手写条件可解析时转条件行，不可解析时只读 chips + 源码提示；
+- **筛选器修复（2026-11-24）**：属性/操作符列表改为有界滚动容器（可滚、靠后选项可命中）；
+  值字段按属性提供**值选择器**（笔记标题 / 路径 / 文件夹 / 扩展名 / 标签 / 链接目标，
+  带搜索 + 「手动输入…」兜底）；
+- i18n：`bases.*` 中英文案；
+- 测试：`cargo test -p menghunote-app --lib bases` = **71 passed**（model 20 + view 51）；
+  `cargo test -p menghunote-app --test headless_bases` = **18 passed**（打开/排序/筛选构建器/
+  值选择器/列顺序/搜索/新建/源码切换/错误/kanban/map/行点击/body_seq 冲突/中文 emoji/视图 tabs）；
+  `cargo test -p menghunote-app --lib` = 515 passed；`cargo test -p menghunote-i18n` = 16 passed；
+  fmt/clippy 干净。
+- 真机（Windows）：表格视图已由用户确认可见（2026-11-23）；筛选器构建器（属性/操作符/值
+  选择器 + 组合器）仍在开发，未验证前提交用 `wip:` 前缀。
+
+## 7. 未做（M3f 起）
+
+- **M3f kanban 等价渲染**：按 `groupBy` 分组的 table 呈现（§6.3-A，用户裁定后置，
+  等 bases 其它功能做完再开发）；
+- 分组（`groupBy`）编辑：写回 API 未覆盖，v1 只读 + 源码模式提示；
+- 列宽持久化、完整配置可视化编辑（`formulas` / `properties` / `views` 结构）；
 - M4：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
 - M5：导入/导出互操作、`doc_kind` UI、真实社区 `.base` 差分；
 - M6：用户文档、差异清单定稿、性能 smoke。

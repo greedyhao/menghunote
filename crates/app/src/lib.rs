@@ -16,6 +16,10 @@
 // 因此用 `deny` + 该模块级别的 `allow`（其余代码仍不得出现 unsafe）。
 #![deny(unsafe_code)]
 
+// Bases（`.base` 文档，ADR 0027 M3e）：`bases::model` 是纯 Rust 文档状态机
+// （配置解析 / table 构建 / 视图切换 / 排序 / 筛选 / 写回计划），**不依赖 GPUI**；
+// 渲染由 `bases::view` 消费该模型。默认构建也编进来：Bases 不依赖同步/dev-sync。
+pub mod bases;
 pub mod dev_vault;
 // 应用统一资产源（`with_assets`）：gpui-excalidraw 手绘图标 + GPUI Kit 默认资产。
 // 默认构建也编进来：画布笔记不依赖同步/dev-sync。

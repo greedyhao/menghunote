@@ -1,7 +1,8 @@
 # ADR 0027 — Bases 适配：数据真源与表达式引擎（v1 基线）
 
 - 状态：**已决**；**M0 / M1 / M2 已实现**，**M3 引擎层（M3a–M3d）已完成**（2026-11-23），
-  M3e（app table 渲染）/ M3f（kanban 呈现）/ M4–M6 待实现（实施记录见 §10）；
+  M3e（app table 渲染）已完成（headless，真机待验）/ M3f（kanban 呈现）与 M4–M6 待实现
+  （实施记录见 §10）；
   M3 动工前三项裁定见 §6.3（kanban 等价渲染 / 视图调整写回 / filters 并存宽松）
 - 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
 - 关联：[ADR 0001](0001-storage-format.md)（SQLite 单库真源 / Markdown 单向导出）、
@@ -347,7 +348,10 @@ postfix 链 + thunk 在动工前对齐真实规范，避免 M0 探针即返工�
 1. M0 现场核实版本号/发布日期/快照，写入 `spec/SPEC_LOCK.md` 与 `spec/snapshot/`；查 license。
 2. `obsidian-help` 是否能拿到 commit（拿不到不阻塞）。
 3. `file.tags/links/embeds/backlinks/properties` 是否全部进 v1；若砍，同步改承诺与差异清单。
-4. `.base` 源码模式切换的 UI 入口与错误态文案。
+4. ~~`.base` 源码模式切换的 UI 入口与错误态文案。~~
+   **已决 2026-11-23（§6.3-D）**：默认 Table 视图 + 顶部工具条（视图切换 / 「编辑源码」/
+   筛选 chips）；解析失败或含锚点 → 源码视图 + 顶部错误条（消息 + 字节区间），不丢内容；
+   kanban **暂不实现**（用户裁定：等 bases 其它功能都做完再开发），显示空态、保留配置。
 5. `UNVERIFIED` 清单的冻结方式与责任人。
 6. rollup 刷新语义：按依赖图即时失效，还是复刻 Obsidian「仅重开才刷新」。
 7. ~~kanban 是否用 table 等价渲染（配置本质是 `groupBy` + `groupOrder`）。~~
@@ -486,7 +490,8 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M1 数据层 | **已完成** | `crates/storage` Bases 物化（schema v5：frontmatter 原文+span、tags、links/embeds、依赖边、`bases_seq` 守卫、`.base` 门控） |
 | M2 表达式引擎 | **已完成** | `crates/bases-core`（零 IO 语义层）+ `crates/bases-query`（只读查询层） |
 | M3 引擎层（M3a–M3d） | **已完成** | `crates/bases-query::{config,filters,table,writeback}`（`.base` 配置 + span、filters、table 查询模型、视图写回计划） |
-| M3e / M3f | 未开工 | app 内 table 渲染与 `.base` 文档打开；kanban 等价呈现（§6.3-A，最后实现） |
+| M3e | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** | `crates/app/src/bases/{model,view}.rs` + `AppShell` 接线（Obsidian 风格工具条 / 结构化筛选器 / 写回 / 源码切换 / 错误态）；66 lib + 16 headless 测试 |
+| M3f | 未开工（用户裁定后置） | kanban 等价呈现（§6.3-A，等 bases 其它功能做完再开发） |
 | M4–M6 | 未开始 | 按 §8 |
 
 **M2 交付对照 §8**：词法（`/` 消歧）、postfix AST + `Arg::Thunk`、thunk 求值与作用域、17 变体
@@ -539,6 +544,35 @@ cargo test  -p menghunote-bases-core -p menghunote-bases-query   # 137 passed / 
 M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影响**，无返工；
 `docs/notes/bases-m2.md` §6「未做」清单中的 M3 项按上述口径执行。
 
+### 6.3-D `.base` 视图入口（2026-11-23，用户接受提案）
+
+- **默认 Table 视图**：打开 `.base` 文档时渲染表格（列头 / 行 / 分组 / 汇总行），
+  顶部工具条含：视图切换 tabs（`views[].name` 或 `type`）、当前排序指示、筛选 chips、
+  「编辑源码」；
+- **源码模式**：普通编辑器 + 顶部「表格视图」返回；源码保存逐字节保留原 YAML
+  （只读打开不重写；写回只走 §6.3-B 的目标字段最小替换）；
+- **错误态**：配置解析失败 / 含 YAML 锚点别名 → **源码视图 + 顶部错误条**
+  （消息 + 字节区间定位），不丢内容、不静默按空配置渲染；
+- **写回交互**：表头点击排序（`ASC → DESC → 无` 循环）、筛选 chips 增删 →
+  `writeback::plan_view_change` → 一次 `EditRequest`（一个撤销组）+
+  `body_seq` 乐观校验；校验失败提示「文档已变化」并重载，不覆盖他人修改；
+- **kanban 暂不实现**（用户 2026-11-23 裁定：等 bases 其它功能都做完再开发）：
+  显示「看板视图暂未实现」空态，保留配置、不崩，**M3f 后置**；
+- **工具条参考 Obsidian Bases 表格界面**（2026-11-23 用户截图）：视图选择器 + 结果计数 +
+  「排序 / 分组 / 筛选 / 属性 / 搜索 / 新建」动作行；表头 `ⓘ` + 列名 + 排序箭头；底部汇总行；
+- **侧栏「＋ 数据库」快捷创建**（2026-11-23 用户追加）：新建 `.base` 文档并直接以表格视图打开，
+  默认配置 = 一个 table 视图 + `file.name` 列；标题去重后缀拼在 `.base` **之前**
+  （`未命名.base` / `未命名 2.base`），保证 `doc_kind` 仍判定为 Base；
+- **筛选器结构化构建**（2026-11-23 用户追加）：组合器（满足所有/任一/均不成立）+
+  条件行「属性选择器（带搜索，文件属性 / 笔记属性 / 公式分组）→ 操作符 → 值」+
+  「＋ 添加筛选器」；不手写条件；现有手写条件可解析时转成条件行，不可解析时保持只读
+  chips + 「编辑源码」提示（不丢内容）；属性/操作符列表有界可滚动；值字段按属性提供
+  值选择器（标题/路径/文件夹/扩展名/标签/链接目标 + 手动输入兜底）；
+- **写回范围**：排序（`sort`）、筛选（`filters`）、列顺序（`order`）持久化；**分组（`groupBy`）
+  v1 只读**（写回 API 未覆盖 `groupBy`，面板提示「编辑源码」）；**搜索是客户端临时过滤**
+  （不持久化）；「新建」走现有笔记创建路径；
+- 列宽不持久化；完整配置可视化编辑（`formulas` / `properties` / `views` 结构）仍不做。
+
 **M3 引擎层交付（2026-11-23）**：`bases-query` 新增四个模块，完整记录见
 [`docs/notes/bases-m3.md`](../notes/bases-m3.md)：
 
@@ -557,4 +591,11 @@ M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影
    flow-style 视图等无法安全替换的形态明确报错。
 
 **验证**：`cargo test -p menghunote-bases-core -p menghunote-bases-query` = **219 passed**
-（core 47+31+5+5；query lib 126 + 集成 5）；fmt/clippy 干净。M3e/M3f 未开工，M3 尚未整体关闭。
+（core 47+31+5+5；query lib 126 + 集成 5）；fmt/clippy 干净。
+
+**M3e 交付（2026-11-23，headless 已验证、真机待验）**：`crates/app/src/bases/{model,view}.rs` +
+`AppShell` 接线（Obsidian 风格工具条：视图选择器 / 结果计数 / 排序 / 分组 / 筛选 / 属性 /
+搜索 / 新建；表头 `ⓘ` + 列名 + 排序箭头；分组段 + 汇总行；错误条 / 空态；源码模式与
+EditorView 共享会话；写回 `sort`/`filters`/`order` + `body_seq` 乐观校验）。测试：
+app `bases` lib **54 passed**（model 20 + view 34）、`headless_bases` **14 passed**、
+i18n 16 passed；fmt/clippy 干净。M3f（kanban）按用户裁定后置，M3 尚未整体关闭。

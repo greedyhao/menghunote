@@ -1,0 +1,5342 @@
+//! `.base` 视图渲染（ADR 0027 §6.3-D / §6.3-B）。
+//!
+//! # 职责
+//!
+//! 把 [`BaseDocument`]（纯 Rust 状态机）投影成 Obsidian Bases 风格的 GPUI 视图：
+//!
+//! - **工具条第一行**（`base-toolbar`）：视图选择器（`base-view-selector`，`视图 N ⌄` /
+//!   当前视图名）、结果计数（`base-result-count`，`N 个结果`）、右侧动作
+//!   （排序 / 分组 / 筛选 / 属性 / 搜索 / 新建）；
+//! - **内联面板**（工具条下方，同一时间只开一个）：View（视图列表 + 「编辑源码」）、
+//!   Sort（当前排序：属性 + 方向切换 + 删除；添加输入；清除）、Group（`groupBy` 只读 +
+//!   「分组编辑请用源码模式」）、Filter（**结构化构建器**：组合器 + 条件行
+//!   「属性 → 操作符 → 值」+ 「＋ 添加筛选器」；属性弹层带搜索与文件/笔记属性/公式分组，
+//!   列表有界可滚动；值按属性给候选（笔记标题/路径/文件夹/扩展名/标签/链接）的选择器，
+//!   无候选或选「手动输入…」时走 `RenameInput`；
+//!   现有手写筛选全部可解析时转成条件行，否则保持只读 chips + 「编辑源码」提示）、
+//!   Properties（列顺序 ↑/↓/× + 添加属性输入）、Search（输入框 + 清除，客户端过滤）；
+//! - **表格**：表头（`ⓘ` 信息图标 + 列展示名 + 排序箭头 `↑`/`↓`/`⌄`，点击
+//!   `cycle_sort`）、分组段（`groupBy` 键 + 行）、行（文件名强调色）、汇总行；
+//! - **错误条**（`base-error`）：配置解析失败时显示消息 + `span.start..end` 字节区间定位，
+//!   并提供「编辑源码」入口（源码视图 + 错误条，不丢内容）；
+//! - **空态**（`base-empty`）：无 views / kanban 暂未实现 / 不支持的视图类型 / 无匹配行 /
+//!   搜索无命中；
+//! - **警告条**（`base-warnings`）：配置警告（U-08 并存等）逐条展示。
+//!
+//! # 与 shell 的分工（§6.3-B）
+//!
+//! 本视图**只发事件、不写库**：表头排序 / 排序面板 / 筛选增删 / 列顺序 / 视图切换 /
+//! 打开笔记 / 模式切换 / 新建笔记全部通过 [`BaseEvent`] 交给宿主（`AppShell`）。
+//! 写回的 `body_seq` 乐观校验、最小文本区间替换（`writeback::plan_view_change`）与一次
+//! 撤销组都在宿主完成；视图只提供 `expected_body_seq` 与目标变更，**不自己拼 YAML、
+//! 不直接改正文**。
+//!
+//! 搜索是**客户端临时过滤**（`set_search` 只改视图状态，不发写回事件）；分组（`groupBy`）
+//! v1 只读（写回 API 未覆盖该字段），面板提示「编辑源码」。
+//!
+//! # 源码模式
+//!
+//! [`BaseMode::Source`] 下**只渲染工具条**（表格不渲染，由 shell 在下面叠普通
+//! `EditorView`）；解析失败同样不渲染表格（错误条 + 源码编辑器），保证「不丢内容、
+//! 不静默按空配置渲染」。
+//!
+//! # 主题与 i18n
+//!
+//! 颜色一律从 [`crate::theme`] 的语义 token 取（禁止硬编码）；固定文案走
+//! `menghunote_i18n::t(msg::bases::...)`，动态数据（视图名 / 列名 / 错误原文 /
+//! 视图 type 原文）**不翻译**。
+//!
+//! # 测试 selector（headless 断言用）
+//!
+//! `base-view` / `base-toolbar` / `base-view-selector` / `base-result-count` /
+//! `base-action-{sort,group,filter,properties,search,new-note}` /
+//! `base-panel-{view,sort,group,filter,properties,search}` / `base-tab-{i}` /
+//! `base-sort-row-{property}` / `base-sort-direction-{property}` /
+//! `base-sort-remove-{property}` / `base-sort-add` / `base-sort-input` / `base-sort-clear` /
+//! `base-order-row-{index}` / `base-order-up-{index}` / `base-order-down-{index}` /
+//! `base-order-remove-{index}` / `base-order-add` / `base-order-input` /
+//! `base-search-input` / `base-search-clear` / `base-header-row` / `base-header-{expr}` /
+//! `base-header-info-{expr}` / `base-row-{i}` / `base-group-{key}` / `base-summary-row` /
+//! `base-summary-{column}` / `base-source-toggle` / `base-error` / `base-warnings` /
+//! `base-warning-{i}` / `base-empty` / `base-filter-chip-{i}` /
+//! `base-filter-chip-remove-{i}` / `base-filter-add` / `base-filters-read-only` /
+//! `base-filter-combinator` / `base-filter-condition-{i}` /
+//! `base-filter-property-{i}` / `base-filter-operator-{i}` / `base-filter-value-{i}` /
+//! `base-filter-remove-{i}` / `base-filter-property-picker` /
+//! `base-filter-property-search` / `base-filter-property-option-{expr}` /
+//! `base-filter-operator-option-{op}` / `base-filter-value-picker` /
+//! `base-filter-value-search` / `base-filter-value-option-{value}` /
+//! `base-filter-value-manual`。
+
+use gpui::prelude::*;
+use gpui::{
+    div, px, AnyElement, Context, Entity, EventEmitter, IntoElement, MouseButton, MouseDownEvent,
+    Render, SharedString, Subscription, Window,
+};
+use menghunote_bases_query::{
+    ByteSpan, Column, FilterNode, SortDirection, SortSpec, TableResult, ViewChange,
+};
+use menghunote_i18n::{msg, t, t_with};
+
+use super::model::{BaseDocument, BaseMode};
+use crate::sidebar_rename::{RenameEvent, RenameInput};
+
+/// 工具条展开的内联面板（同一时间只开一个；再点同一动作收起）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasePanel {
+    /// 视图选择（视图列表 + 「编辑源码」）。
+    View,
+    /// 排序（当前排序列表 + 添加输入 + 清除）。
+    Sort,
+    /// 分组（`groupBy` 只读展示 + 「编辑源码」提示）。
+    Group,
+    /// 筛选（结构化构建器：属性 / 操作符 / 值选择器 + 添加条件；只读形态显示提示）。
+    Filter,
+    /// 属性（列顺序 ↑/↓/× + 添加属性输入）。
+    Properties,
+    /// 搜索（客户端临时过滤，不写回）。
+    Search,
+}
+
+/// 视图事件（宿主 `AppShell` 消费；视图本身不写库）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseEvent {
+    /// 切换表格 / 源码模式（`SetMode(Source)` 后由 shell 叠编辑器）。
+    SetMode(BaseMode),
+    /// 切换视图 tab（越界不发事件）。
+    SwitchView(usize),
+    /// 点击行：打开对应笔记（宿主负责历史栈）。
+    OpenNote {
+        /// 目标笔记 ID。
+        note_id: String,
+    },
+    /// 视图调整写回（§6.3-B）：`sort` / `filters` / `order` 的最小文本区间替换。
+    WriteBack {
+        /// 目标字段变更。
+        change: ViewChange,
+        /// 发起写回时的正文版本号（宿主做乐观校验；漂移则重载而不是覆盖）。
+        expected_body_seq: u64,
+    },
+    /// 「＋ 新建」：走宿主的笔记创建路径（视图不建库）。
+    NewNote,
+    /// 重新读取行源并重载（外部修改 / 写回冲突后）。
+    Refresh,
+}
+
+/// 筛选操作符（Obsidian Bases 风格，12 种）。
+///
+/// 与 [`FilterCondition`] 一起构成**结构化构建器**：操作符决定生成的表达式形态，
+/// [`FilterOperator::IsEmpty`] / [`FilterOperator::IsNotEmpty`] 不需要值（隐藏值输入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterOperator {
+    /// 等于（`prop == v`）。
+    Is,
+    /// 不等于（`prop != v`）。
+    IsNot,
+    /// 包含子串（`prop.contains(v)`）。
+    Contains,
+    /// 不包含子串（`!prop.contains(v)`）。
+    DoesNotContain,
+    /// 以值开头（`prop.startsWith(v)`）。
+    StartsWith,
+    /// 以值结尾（`prop.endsWith(v)`）。
+    EndsWith,
+    /// 大于（`prop > v`）。
+    Greater,
+    /// 小于（`prop < v`）。
+    Less,
+    /// 大于或等于（`prop >= v`）。
+    GreaterOrEqual,
+    /// 小于或等于（`prop <= v`）。
+    LessOrEqual,
+    /// 为空（`prop == null`）。
+    IsEmpty,
+    /// 不为空（`prop != null`）。
+    IsNotEmpty,
+}
+
+impl FilterOperator {
+    /// 全部操作符（操作符弹层顺序）。
+    pub const ALL: [Self; 12] = [
+        Self::Is,
+        Self::IsNot,
+        Self::Contains,
+        Self::DoesNotContain,
+        Self::StartsWith,
+        Self::EndsWith,
+        Self::Greater,
+        Self::Less,
+        Self::GreaterOrEqual,
+        Self::LessOrEqual,
+        Self::IsEmpty,
+        Self::IsNotEmpty,
+    ];
+
+    /// 稳定标识（`base-filter-operator-option-{id}` 的后缀；不随语言变化）。
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Is => "is",
+            Self::IsNot => "is_not",
+            Self::Contains => "contains",
+            Self::DoesNotContain => "does_not_contain",
+            Self::StartsWith => "starts_with",
+            Self::EndsWith => "ends_with",
+            Self::Greater => "greater",
+            Self::Less => "less",
+            Self::GreaterOrEqual => "greater_or_equal",
+            Self::LessOrEqual => "less_or_equal",
+            Self::IsEmpty => "is_empty",
+            Self::IsNotEmpty => "is_not_empty",
+        }
+    }
+
+    /// 是否需要值输入（空值判定两个操作符不需要）。
+    #[must_use]
+    pub const fn needs_value(self) -> bool {
+        !matches!(self, Self::IsEmpty | Self::IsNotEmpty)
+    }
+
+    /// 当前语言的操作符标签。
+    #[must_use]
+    pub fn label(self) -> String {
+        t(match self {
+            Self::Is => msg::bases::OPERATOR_IS,
+            Self::IsNot => msg::bases::OPERATOR_IS_NOT,
+            Self::Contains => msg::bases::OPERATOR_CONTAINS,
+            Self::DoesNotContain => msg::bases::OPERATOR_DOES_NOT_CONTAIN,
+            Self::StartsWith => msg::bases::OPERATOR_STARTS_WITH,
+            Self::EndsWith => msg::bases::OPERATOR_ENDS_WITH,
+            Self::Greater => msg::bases::OPERATOR_GREATER,
+            Self::Less => msg::bases::OPERATOR_LESS,
+            Self::GreaterOrEqual => msg::bases::OPERATOR_GREATER_OR_EQUAL,
+            Self::LessOrEqual => msg::bases::OPERATOR_LESS_OR_EQUAL,
+            Self::IsEmpty => msg::bases::OPERATOR_IS_EMPTY,
+            Self::IsNotEmpty => msg::bases::OPERATOR_IS_NOT_EMPTY,
+        })
+    }
+}
+
+/// 筛选条件组合器（Obsidian Bases「满足以下所有/任一/均不成立」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterCombinator {
+    /// 全部为真（`and`）。
+    #[default]
+    All,
+    /// 任一为真（`or`）。
+    Any,
+    /// 全部为假（`not`）。
+    None,
+}
+
+impl FilterCombinator {
+    /// 下一个组合器（`All → Any → None → All`，组合器行点击循环）。
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Any,
+            Self::Any => Self::None,
+            Self::None => Self::All,
+        }
+    }
+
+    /// 当前语言的组合器标签。
+    #[must_use]
+    pub fn label(self) -> String {
+        t(match self {
+            Self::All => msg::bases::COMBINATOR_ALL,
+            Self::Any => msg::bases::COMBINATOR_ANY,
+            Self::None => msg::bases::COMBINATOR_NONE,
+        })
+    }
+}
+
+/// 一条结构化筛选条件：`属性 操作符 值`。
+///
+/// 表达式由 [`FilterCondition::expression`] 生成（值按需加引号 / 转义），写回时作为
+/// `FilterNode::Stmt` 的源码；只读形态（现有筛选不可解析）不使用本类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterCondition {
+    /// 属性表达式（`file.name` / `note.价格` / `formula.总价` 等）。
+    pub property: String,
+    /// 操作符。
+    pub operator: FilterOperator,
+    /// 值（空值判定操作符不使用）。
+    pub value: String,
+}
+
+impl FilterCondition {
+    /// 生成写回用的筛选语句（`FilterNode::Stmt` 源码）。
+    ///
+    /// 值按需加引号：空串 `""`、`true` / `false` / `null` 原样、数字原样、其余用双引号并
+    /// 转义 `"` / `\` / 控制字符；空值判定操作符统一生成 `== null` / `!= null`。
+    #[must_use]
+    pub fn expression(&self) -> String {
+        let property = self.property.trim();
+        let value = format_filter_value(&self.value);
+        match self.operator {
+            FilterOperator::Is => format!("{property} == {value}"),
+            FilterOperator::IsNot => format!("{property} != {value}"),
+            FilterOperator::Contains => format!("{property}.contains({value})"),
+            FilterOperator::DoesNotContain => format!("!{property}.contains({value})"),
+            FilterOperator::StartsWith => format!("{property}.startsWith({value})"),
+            FilterOperator::EndsWith => format!("{property}.endsWith({value})"),
+            FilterOperator::Greater => format!("{property} > {value}"),
+            FilterOperator::Less => format!("{property} < {value}"),
+            FilterOperator::GreaterOrEqual => format!("{property} >= {value}"),
+            FilterOperator::LessOrEqual => format!("{property} <= {value}"),
+            FilterOperator::IsEmpty => format!("{property} == null"),
+            FilterOperator::IsNotEmpty => format!("{property} != null"),
+        }
+    }
+}
+
+/// 文件属性固定目录（表达式, i18n 文案 id），顺序即属性弹层顺序。
+const FILE_PROPERTIES: [(&str, &str); 15] = [
+    ("file.file", msg::bases::PROPERTY_FILE),
+    ("file.name", msg::bases::PROPERTY_NAME),
+    ("file.basename", msg::bases::PROPERTY_BASENAME),
+    ("file.fullname", msg::bases::PROPERTY_FULLNAME),
+    ("file.path", msg::bases::PROPERTY_PATH),
+    ("file.folder", msg::bases::PROPERTY_FOLDER),
+    ("file.ext", msg::bases::PROPERTY_EXT),
+    ("file.size", msg::bases::PROPERTY_SIZE),
+    ("file.ctime", msg::bases::PROPERTY_CTIME),
+    ("file.mtime", msg::bases::PROPERTY_MTIME),
+    ("file.tags", msg::bases::PROPERTY_TAGS),
+    ("file.links", msg::bases::PROPERTY_LINKS),
+    ("file.embeds", msg::bases::PROPERTY_EMBEDS),
+    ("file.backlinks", msg::bases::PROPERTY_BACKLINKS),
+    ("file.properties", msg::bases::PROPERTY_PROPERTIES),
+];
+
+/// 新条件行的默认属性（首个文件属性；保证生成的表达式合法）。
+const DEFAULT_FILTER_PROPERTY: &str = "file.name";
+
+/// 值 → 表达式字面量（空串 / 布尔 / null / 数字原样，其余加引号并转义）。
+fn format_filter_value(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if matches!(trimmed, "true" | "false" | "null") || looks_like_number(trimmed) {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    out.push('"');
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 是否写成裸数字（严格：只允许数字/符号/小数点/指数，排除 `NaN` / `inf` 之类）。
+fn looks_like_number(value: &str) -> bool {
+    if value.is_empty() || !value.chars().any(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    if !value
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | 'e' | 'E'))
+    {
+        return false;
+    }
+    value.parse::<f64>().is_ok()
+}
+
+/// 反转义 [`format_filter_value`] 写出的双引号字面量内部文本。
+fn unescape_filter_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// 属性表达式是否是可安全解析的简单形态（字母数字 / `_` / `.` / `-` / `$`）。
+fn is_plain_property(property: &str) -> bool {
+    !property.is_empty()
+        && property
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '$'))
+}
+
+/// 解析字面量值：双引号字符串（反转义）/ `true` / `false` / `null` / 裸数字。
+///
+/// 裸标识符（例如 `note.other`）**不**当字符串解析——那在 Bases 里是属性引用，
+/// 语义不同，宁可退回只读形态也不猜。
+fn parse_filter_value(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(inner) = raw.strip_prefix('"') {
+        return inner.strip_suffix('"').map(unescape_filter_value);
+    }
+    if matches!(raw, "true" | "false" | "null") || looks_like_number(raw) {
+        return Some(raw.to_owned());
+    }
+    None
+}
+
+/// 在顶层（不在双引号字符串内）查找 `token`，返回 `(左值, 右值)`。
+fn split_top_level(source: &str, token: &str) -> Option<(String, String)> {
+    let bytes = source.as_bytes();
+    let token_bytes = token.as_bytes();
+    let mut index = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with(token_bytes) {
+            let property = source[..index].trim();
+            let value = source[index + token_bytes.len()..].trim();
+            if !is_plain_property(property) || value.is_empty() {
+                return None;
+            }
+            return Some((property.to_owned(), value.to_owned()));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// 解析 `prop.method(value)` 形态（属性必须是简单表达式，值必须是字面量）。
+fn parse_method_call(source: &str, method: &str) -> Option<(String, String)> {
+    let source = source.trim();
+    let head = source.strip_suffix(')')?;
+    let marker = format!(".{method}(");
+    let index = head.find(&marker)?;
+    let property = head[..index].trim();
+    if !is_plain_property(property) {
+        return None;
+    }
+    let value = parse_filter_value(&head[index + marker.len()..])?;
+    Some((property.to_owned(), value))
+}
+
+/// 把一条手写筛选语句解析成 [`FilterCondition`]（解析不了返回 `None` → 只读形态）。
+///
+/// 只接受本模块能**逐字节重新生成**的形态：覆盖 12 种操作符对应的表达式，
+/// `== null` / `!= null` 归入空值判定；裸标识符值、嵌套表达式、其它方法调用一律
+/// 视为不可解析（不猜语义，也不丢用户内容）。
+fn parse_filter_condition(source: &str) -> Option<FilterCondition> {
+    let source = source.trim();
+    if source.is_empty() {
+        return None;
+    }
+    if let Some(rest) = source.strip_prefix('!') {
+        let (property, value) = parse_method_call(rest.trim(), "contains")?;
+        return Some(FilterCondition {
+            property,
+            operator: FilterOperator::DoesNotContain,
+            value,
+        });
+    }
+    for (method, operator) in [
+        ("contains", FilterOperator::Contains),
+        ("startsWith", FilterOperator::StartsWith),
+        ("endsWith", FilterOperator::EndsWith),
+    ] {
+        if let Some((property, value)) = parse_method_call(source, method) {
+            return Some(FilterCondition {
+                property,
+                operator,
+                value,
+            });
+        }
+    }
+    for (token, operator) in [
+        (">=", FilterOperator::GreaterOrEqual),
+        ("<=", FilterOperator::LessOrEqual),
+        ("==", FilterOperator::Is),
+        ("!=", FilterOperator::IsNot),
+        (">", FilterOperator::Greater),
+        ("<", FilterOperator::Less),
+    ] {
+        let Some((property, raw_value)) = split_top_level(source, token) else {
+            continue;
+        };
+        let operator = match (operator, raw_value.as_str()) {
+            (FilterOperator::Is, "null") => FilterOperator::IsEmpty,
+            (FilterOperator::IsNot, "null") => FilterOperator::IsNotEmpty,
+            (operator, _) => operator,
+        };
+        let value = if operator.needs_value() {
+            parse_filter_value(&raw_value)?
+        } else {
+            String::new()
+        };
+        return Some(FilterCondition {
+            property,
+            operator,
+            value,
+        });
+    }
+    None
+}
+
+/// 从文档解析结构化筛选状态：`(组合器, 条件列表, 是否可编辑)`。
+///
+/// 组合器取 `config.filters` 的 `and` / `or` / `not`（缺失 → `All`）；任一条语句
+/// （或嵌套节点）不可解析时返回只读（`editable = false`），保留原有 chips 路径。
+fn parse_filter_state(document: &BaseDocument) -> (FilterCombinator, Vec<FilterCondition>, bool) {
+    let Some(view) = document.view() else {
+        return (FilterCombinator::All, Vec::new(), false);
+    };
+    let Some(node) = view.filters.as_ref() else {
+        return (FilterCombinator::All, Vec::new(), true);
+    };
+    if let FilterNode::Stmt { source, .. } = node {
+        return match parse_filter_condition(source) {
+            Some(condition) => (FilterCombinator::All, vec![condition], true),
+            None => (FilterCombinator::All, Vec::new(), false),
+        };
+    }
+    let (combinator, items) = match node {
+        FilterNode::And { items, .. } => (FilterCombinator::All, items),
+        FilterNode::Or { items, .. } => (FilterCombinator::Any, items),
+        FilterNode::Not { items, .. } => (FilterCombinator::None, items),
+        FilterNode::Stmt { .. } => return (FilterCombinator::All, Vec::new(), false),
+    };
+    let mut conditions = Vec::with_capacity(items.len());
+    for item in items {
+        let FilterNode::Stmt { source, .. } = item else {
+            return (combinator, Vec::new(), false);
+        };
+        let Some(condition) = parse_filter_condition(source) else {
+            return (combinator, Vec::new(), false);
+        };
+        conditions.push(condition);
+    }
+    (combinator, conditions, true)
+}
+
+/// 构造属性目录：文件属性 15 项 → 笔记属性（去重排序）→ 公式。
+fn build_filter_property_catalog(document: &BaseDocument) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> = FILE_PROPERTIES
+        .iter()
+        .map(|(expr, message)| ((*expr).to_owned(), t(message)))
+        .collect();
+    let mut note_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for note in document.notes().iter() {
+        for key in note.properties.keys() {
+            note_keys.insert(key.as_str());
+        }
+    }
+    let config = document.config();
+    for key in &note_keys {
+        let label = config
+            .and_then(|config| config.properties.get(*key))
+            .and_then(|property| property.display_name.clone())
+            .unwrap_or_else(|| (*key).to_owned());
+        choices.push((format!("note.{key}"), label));
+    }
+    if let Some(config) = config {
+        for key in config.formulas.keys() {
+            choices.push((format!("formula.{key}"), key.clone()));
+        }
+    }
+    choices
+}
+
+/// 属性弹层分组标题（按表达式前缀划分；文件 / 笔记属性 / 公式）。
+fn filter_property_group(expr: &str) -> String {
+    if expr.starts_with("formula.") {
+        t(msg::bases::PROPERTY_GROUP_FORMULA)
+    } else if expr.starts_with("note.") {
+        t(msg::bases::PROPERTY_GROUP_NOTE)
+    } else {
+        t(msg::bases::PROPERTY_GROUP_FILE)
+    }
+}
+
+/// 视图状态的只读快照（headless 断言 / 诊断用；不参与渲染）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseSnapshot {
+    /// 当前模式。
+    pub mode: BaseMode,
+    /// 配置解析错误（`None` = 解析成功）。
+    pub error: Option<String>,
+    /// 配置警告（U-08 并存等）。
+    pub warnings: Vec<String>,
+    /// 视图 tabs 文案（`name` 或 type 原文）。
+    pub view_tabs: Vec<String>,
+    /// 当前视图下标。
+    pub active_view: usize,
+    /// 列展示名。
+    pub columns: Vec<String>,
+    /// 行（每行的单元格展示文本，顺序与 `columns` 一致；已按搜索词过滤）。
+    pub rows: Vec<Vec<String>>,
+    /// 分组键。
+    pub groups: Vec<String>,
+    /// 汇总（列表达式, 展示文本）。
+    pub summaries: Vec<(String, String)>,
+    /// 当前视图是否为暂不实现的 kanban。
+    pub kanban_deferred: bool,
+    /// 不支持的视图类型原文（`map` / 未知 type）。
+    pub unsupported: Option<String>,
+    /// 筛选 chips（`and` 语句列表；只读形态为空）。
+    pub filter_chips: Vec<String>,
+    /// 当前排序（属性, 方向）。
+    pub sort: Vec<(String, SortDirection)>,
+    /// 当前显示行数（搜索过滤后的行数）。
+    pub result_count: usize,
+    /// 客户端搜索词（空串 = 不过滤）。
+    pub search: String,
+    /// 当前分组（`groupBy` 属性, 方向）。
+    pub group_by: Option<(String, SortDirection)>,
+    /// 列顺序（属性表达式原文）。
+    pub order: Vec<String>,
+    /// 当前展开的面板（`None` = 全部收起）。
+    pub panel: Option<BasePanel>,
+    /// 结构化筛选条件（只读形态为空）。
+    pub filter_conditions: Vec<FilterCondition>,
+    /// 结构化筛选组合器。
+    pub filter_combinator: FilterCombinator,
+    /// 值选择器当前可见候选（已按搜索词过滤；未展开为空）。
+    pub filter_value_choices: Vec<String>,
+}
+
+/// `.base` 表格视图（GPUI 实体）。
+///
+/// 持有 [`BaseDocument`] 与工具条面板的展开态/输入草稿；所有交互都只发 [`BaseEvent`]。
+pub struct BaseView {
+    /// 文档状态机（配置 / table / 模式 / 视图下标）。
+    document: BaseDocument,
+    /// 当前展开的内联面板（同一时间只开一个）。
+    panel: Option<BasePanel>,
+    /// 面板输入框（Sort / Properties / Filter / Search 共用；`None` = 未展开输入）。
+    panel_input: Option<Entity<RenameInput>>,
+    /// 面板输入草稿（与输入框同步；提交时按 `panel` 分派）。
+    panel_draft: String,
+    /// 输入框事件订阅（重建输入框时替换，旧订阅随 drop 失效）。
+    _panel_events: Option<Subscription>,
+    /// 客户端搜索词（**不写回**；空串 = 不过滤）。
+    search: String,
+    /// 结构化筛选条件（可编辑形态；只读形态为空）。
+    filter_conditions: Vec<FilterCondition>,
+    /// 结构化筛选组合器。
+    filter_combinator: FilterCombinator,
+    /// 现有 `filters` 是否全部可解析成结构化条件（`false` = 只读 chips）。
+    filter_editable: bool,
+    /// 属性目录（`(表达式, 标签)`；文件属性 → 笔记属性 → 公式）。
+    filter_property_catalog: Vec<(String, String)>,
+    /// 属性弹层：打开的条件行下标。
+    filter_property_picker: Option<usize>,
+    /// 属性弹层搜索词。
+    filter_property_search: String,
+    /// 属性弹层搜索输入框。
+    filter_property_input: Option<Entity<RenameInput>>,
+    /// 属性弹层输入框事件订阅。
+    _filter_property_events: Option<Subscription>,
+    /// 操作符弹层：打开的条件行下标。
+    filter_operator_picker: Option<usize>,
+    /// 值编辑：正在编辑的条件行下标。
+    filter_value_editor: Option<usize>,
+    /// 值选择器：当前展开值选择器的条件行下标。
+    filter_value_picker: Option<usize>,
+    /// 值选择器搜索词。
+    filter_value_search: String,
+    /// 值输入框（手动输入编辑 / 值选择器搜索共用；同一时间只有一个展开）。
+    filter_value_input: Option<Entity<RenameInput>>,
+    /// 值输入框事件订阅。
+    _filter_value_events: Option<Subscription>,
+}
+
+impl BaseView {
+    /// 用已装配的文档创建视图。
+    pub fn new(document: BaseDocument, _cx: &mut Context<Self>) -> Self {
+        let (filter_combinator, filter_conditions, filter_editable) = parse_filter_state(&document);
+        let filter_property_catalog = build_filter_property_catalog(&document);
+        Self {
+            document,
+            panel: None,
+            panel_input: None,
+            panel_draft: String::new(),
+            _panel_events: None,
+            search: String::new(),
+            filter_conditions,
+            filter_combinator,
+            filter_editable,
+            filter_property_catalog,
+            filter_property_picker: None,
+            filter_property_search: String::new(),
+            filter_property_input: None,
+            _filter_property_events: None,
+            filter_operator_picker: None,
+            filter_value_editor: None,
+            filter_value_picker: None,
+            filter_value_search: String::new(),
+            filter_value_input: None,
+            _filter_value_events: None,
+        }
+    }
+
+    /// 文档状态机（只读；宿主据此做写回计划）。
+    #[must_use]
+    pub fn document(&self) -> &BaseDocument {
+        &self.document
+    }
+
+    /// 整体替换文档（重载 / 写回后重建）；保留搜索词与面板展开态。
+    ///
+    /// 结构化筛选状态与属性目录按新文档重新解析；弹层/值编辑在下标越界时收起。
+    pub fn replace_document(&mut self, document: BaseDocument, cx: &mut Context<Self>) {
+        self.document = document;
+        let (combinator, conditions, editable) = parse_filter_state(&self.document);
+        self.filter_combinator = combinator;
+        self.filter_conditions = conditions;
+        self.filter_editable = editable;
+        self.filter_property_catalog = build_filter_property_catalog(&self.document);
+        if self
+            .filter_property_picker
+            .is_some_and(|index| index >= self.filter_conditions.len())
+        {
+            self.close_filter_property_picker();
+        }
+        if self
+            .filter_operator_picker
+            .is_some_and(|index| index >= self.filter_conditions.len())
+        {
+            self.filter_operator_picker = None;
+        }
+        if self
+            .filter_value_editor
+            .is_some_and(|index| index >= self.filter_conditions.len())
+        {
+            self.close_filter_value_editor();
+        }
+        if self
+            .filter_value_picker
+            .is_some_and(|index| index >= self.filter_conditions.len())
+        {
+            self.close_filter_value_picker();
+        }
+        cx.notify();
+    }
+
+    /// 设置模式（表格 / 源码）。
+    pub fn set_mode(&mut self, mode: BaseMode, cx: &mut Context<Self>) {
+        self.document.set_mode(mode);
+        cx.notify();
+    }
+
+    /// 视图状态的只读快照。
+    #[must_use]
+    pub fn snapshot(&self) -> BaseSnapshot {
+        let table = self.document.table();
+        let visible = self.visible_row_indices();
+        BaseSnapshot {
+            mode: self.document.mode(),
+            error: self.document.error().map(|error| error.message.clone()),
+            warnings: self
+                .document
+                .warnings()
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect(),
+            view_tabs: self
+                .document
+                .views()
+                .iter()
+                .map(|view| {
+                    view.name
+                        .clone()
+                        .unwrap_or_else(|| view.view_type.to_string())
+                })
+                .collect(),
+            active_view: self.document.view_index(),
+            columns: table
+                .map(|table| {
+                    table
+                        .columns
+                        .iter()
+                        .map(|column| column.display_name.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            rows: table
+                .map(|table| {
+                    visible
+                        .iter()
+                        .map(|&index| {
+                            table.rows[index]
+                                .cells
+                                .iter()
+                                .map(|cell| cell.display.clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            groups: table
+                .map(|table| table.groups.iter().map(|group| group.key.clone()).collect())
+                .unwrap_or_default(),
+            summaries: table
+                .map(|table| {
+                    table
+                        .summaries
+                        .iter()
+                        .map(|summary| (summary.column.clone(), summary.display.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            kanban_deferred: self.document.is_kanban_deferred(),
+            unsupported: table.and_then(|table| table.unsupported.clone()),
+            filter_chips: self.filter_chips(),
+            sort: self
+                .document
+                .sort_specs()
+                .iter()
+                .map(|spec| (spec.property.clone(), spec.direction))
+                .collect(),
+            result_count: visible.len(),
+            search: self.search.clone(),
+            group_by: self.group_by(),
+            order: self
+                .document
+                .view()
+                .map(|view| view.order.clone())
+                .unwrap_or_default(),
+            panel: self.panel,
+            filter_conditions: self.filter_conditions.clone(),
+            filter_combinator: self.filter_combinator,
+            filter_value_choices: self
+                .filter_value_picker
+                .map(|index| self.filter_value_visible_choices(index))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 当前分组（`groupBy` 属性, 方向；未分组为 `None`）。
+    #[must_use]
+    pub fn group_by(&self) -> Option<(String, SortDirection)> {
+        self.document
+            .view()
+            .and_then(|view| view.group_by.as_ref())
+            .map(|group| (group.property.clone(), group.direction))
+    }
+
+    /// 当前展开的面板（`None` = 全部收起）。
+    #[must_use]
+    pub fn panel(&self) -> Option<BasePanel> {
+        self.panel
+    }
+
+    /// 客户端搜索词（空串 = 不过滤）。
+    #[must_use]
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// 搜索过滤后仍可见的 `table.rows` 下标（保持原顺序）。
+    ///
+    /// 匹配规则：任一单元格展示文本**大小写不敏感**包含搜索词；空搜索 = 全部行。
+    fn visible_row_indices(&self) -> Vec<usize> {
+        let Some(table) = self.document.table() else {
+            return Vec::new();
+        };
+        let needle = self.search.trim().to_lowercase();
+        if needle.is_empty() {
+            return (0..table.rows.len()).collect();
+        }
+        table
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.cells
+                    .iter()
+                    .any(|cell| cell.display.to_lowercase().contains(&needle))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// 展开 / 收起内联面板（同一时间只开一个；再点同一动作收起）。
+    ///
+    /// 打开 Search 面板时立即创建输入框（搜索框常驻）；Sort / Properties / Filter 的
+    /// 输入框由面板里的「＋ 添加」按钮按需展开（`open_panel_input`）。
+    pub fn toggle_panel(&mut self, panel: BasePanel, cx: &mut Context<Self>) {
+        if self.panel == Some(panel) {
+            self.panel = None;
+            self.close_panel_input();
+        } else {
+            self.panel = Some(panel);
+            self.close_panel_input();
+            if panel == BasePanel::Search {
+                self.panel_draft = self.search.clone();
+                self.rebuild_panel_input(cx);
+            }
+        }
+        // 筛选弹层/值编辑是 Filter 面板内部状态，切换面板一律收起。
+        self.close_filter_overlays();
+        cx.notify();
+    }
+
+    /// 「＋ 新建」：发 `NewNote`（宿主负责创建笔记并打开）。
+    pub fn click_new_note(&mut self, cx: &mut Context<Self>) {
+        cx.emit(BaseEvent::NewNote);
+    }
+
+    /// 设置客户端搜索词（**不写回**；空串 = 清除过滤）。
+    pub fn set_search(&mut self, text: String, cx: &mut Context<Self>) {
+        self.search = text;
+        if self.panel == Some(BasePanel::Search) {
+            self.panel_draft = self.search.clone();
+        }
+        cx.notify();
+    }
+
+    /// 清除客户端搜索词（搜索面板「清除」）。
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search.clear();
+        self.panel_draft.clear();
+        if self.panel == Some(BasePanel::Search) {
+            self.rebuild_panel_input(cx);
+        }
+        cx.notify();
+    }
+
+    /// 表头点击：`ASC → DESC → 无` 三态循环 → 发 `WriteBack(Sort)`。
+    ///
+    /// 无配置 / 无视图（不可写回）时什么都不发。
+    pub fn click_header(&mut self, property: &str, cx: &mut Context<Self>) {
+        let Some(sort) = self.document.cycle_sort(property) else {
+            return;
+        };
+        self.emit_sort(sort, cx);
+    }
+
+    /// 排序面板「方向」：当前属性在 `ASC` / `DESC` 间切换 → 发 `WriteBack(Sort)`。
+    ///
+    /// 属性不在当前排序里 / 无视图时什么都不发。
+    pub fn click_sort_direction(&mut self, property: &str, cx: &mut Context<Self>) {
+        if self.document.view().is_none() {
+            return;
+        }
+        let mut sort = self.document.sort_specs().to_vec();
+        let Some(spec) = sort.iter_mut().find(|spec| spec.property == property) else {
+            return;
+        };
+        spec.direction = match spec.direction {
+            SortDirection::Asc => SortDirection::Desc,
+            SortDirection::Desc => SortDirection::Asc,
+        };
+        self.emit_sort(sort, cx);
+    }
+
+    /// 排序面板「×」：移除该属性的排序 → 发 `WriteBack(Sort)`。
+    pub fn remove_sort(&mut self, property: &str, cx: &mut Context<Self>) {
+        if self.document.view().is_none() {
+            return;
+        }
+        let mut sort = self.document.sort_specs().to_vec();
+        let before = sort.len();
+        sort.retain(|spec| spec.property != property);
+        if sort.len() == before {
+            return;
+        }
+        self.emit_sort(sort, cx);
+    }
+
+    /// 排序面板「＋ 添加排序」：追加一条 `ASC`（重复属性 / 空属性不发事件）。
+    pub fn add_sort(&mut self, property: &str, cx: &mut Context<Self>) {
+        let property = property.trim();
+        if property.is_empty() || self.document.view().is_none() {
+            return;
+        }
+        let mut sort = self.document.sort_specs().to_vec();
+        if sort.iter().any(|spec| spec.property == property) {
+            return;
+        }
+        sort.push(SortSpec {
+            property: property.to_owned(),
+            direction: SortDirection::Asc,
+        });
+        self.emit_sort(sort, cx);
+    }
+
+    /// 排序面板「清除」：清空全部排序 → 发 `WriteBack(Sort(vec![]))`。
+    pub fn clear_sort(&mut self, cx: &mut Context<Self>) {
+        if self.document.view().is_none() || self.document.sort_specs().is_empty() {
+            return;
+        }
+        self.emit_sort(Vec::new(), cx);
+    }
+
+    /// 属性面板「↑ / ↓」：把第 `index` 列移动 `delta` 位 → 发 `WriteBack(Order)`。
+    ///
+    /// 越界 / 无视图不发事件。
+    pub fn move_column(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let mut order = view.order.clone();
+        if index >= order.len() {
+            return;
+        }
+        let target = index as isize + delta;
+        if target < 0 || target as usize >= order.len() {
+            return;
+        }
+        let item = order.remove(index);
+        order.insert(target as usize, item);
+        self.emit_order(order, cx);
+    }
+
+    /// 属性面板「＋ 添加属性」：追加列表达式（重复 / 空表达式不发事件）。
+    pub fn add_column(&mut self, expr: String, cx: &mut Context<Self>) {
+        let expr = expr.trim().to_owned();
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        if expr.is_empty() || view.order.iter().any(|item| item == &expr) {
+            return;
+        }
+        let mut order = view.order.clone();
+        order.push(expr);
+        self.emit_order(order, cx);
+    }
+
+    /// 属性面板「×」：移除第 `index` 列 → 发 `WriteBack(Order)`。
+    pub fn remove_column(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let mut order = view.order.clone();
+        if index >= order.len() {
+            return;
+        }
+        order.remove(index);
+        self.emit_order(order, cx);
+    }
+
+    /// 发 `WriteBack(Sort)`（带当前 `body_seq`）。
+    fn emit_sort(&mut self, sort: Vec<SortSpec>, cx: &mut Context<Self>) {
+        cx.emit(BaseEvent::WriteBack {
+            change: ViewChange::Sort(sort),
+            expected_body_seq: self.document.body_seq(),
+        });
+        cx.notify();
+    }
+
+    /// 发 `WriteBack(Order)`（带当前 `body_seq`）。
+    fn emit_order(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
+        cx.emit(BaseEvent::WriteBack {
+            change: ViewChange::Order(order),
+            expected_body_seq: self.document.body_seq(),
+        });
+        cx.notify();
+    }
+
+    /// 点击视图 tab → 发 `SwitchView`（越界不发事件）；同时收起视图面板。
+    pub fn click_view_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.document.views().len() {
+            return;
+        }
+        self.panel = None;
+        self.close_panel_input();
+        cx.emit(BaseEvent::SwitchView(index));
+        cx.notify();
+    }
+
+    /// 点击行 → 发 `OpenNote`（越界不发事件；`row_index` 是 `table.rows` 下标）。
+    pub fn click_row(&mut self, row_index: usize, cx: &mut Context<Self>) {
+        let Some(note_id) = self
+            .document
+            .table()
+            .and_then(|table| table.rows.get(row_index))
+            .map(|row| row.note_id.clone())
+        else {
+            return;
+        };
+        cx.emit(BaseEvent::OpenNote { note_id });
+    }
+
+    /// 「编辑源码」/「表格视图」切换：先本地切模式，再发 `SetMode`。
+    pub fn click_source_toggle(&mut self, cx: &mut Context<Self>) {
+        let mode = match self.document.mode() {
+            BaseMode::Table => BaseMode::Source,
+            BaseMode::Source => BaseMode::Table,
+        };
+        self.document.set_mode(mode);
+        cx.emit(BaseEvent::SetMode(mode));
+        cx.notify();
+    }
+
+    /// 当前筛选 chips（`and` 语句列表；只读形态为空）。
+    #[must_use]
+    pub fn filter_chips(&self) -> Vec<String> {
+        self.document.filter_statements().unwrap_or_default()
+    }
+
+    /// 追加一条筛选语句（`and` 列表末尾）→ 发 `WriteBack(Filters)`。
+    ///
+    /// 空语句 / 只读形态（`or` / `not` / 嵌套）不发事件。
+    ///
+    /// 兼容入口：筛选面板已改为**结构化构建器**（[`Self::add_filter_condition`]），
+    /// 本方法保留给旧调用方与手写语句场景。
+    pub fn add_filter(&mut self, statement: String, cx: &mut Context<Self>) {
+        let statement = statement.trim().to_owned();
+        if statement.is_empty() {
+            return;
+        }
+        let Some(mut statements) = self.document.filter_statements() else {
+            return;
+        };
+        statements.push(statement);
+        let node = self.document.filter_node_from_statements(statements);
+        cx.emit(BaseEvent::WriteBack {
+            change: ViewChange::Filters(node),
+            expected_body_seq: self.document.body_seq(),
+        });
+        cx.notify();
+    }
+
+    /// 移除第 `index` 条筛选语句 → 发 `WriteBack(Filters)`。
+    ///
+    /// 越界 / 只读形态不发事件；删空时 `Filters(None)`（删除整个字段）。
+    pub fn remove_filter(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(mut statements) = self.document.filter_statements() else {
+            return;
+        };
+        if index >= statements.len() {
+            return;
+        }
+        statements.remove(index);
+        let node = self.document.filter_node_from_statements(statements);
+        cx.emit(BaseEvent::WriteBack {
+            change: ViewChange::Filters(node),
+            expected_body_seq: self.document.body_seq(),
+        });
+        cx.notify();
+    }
+
+    /// 设置面板输入草稿（兼容入口：筛选面板不再有手写输入框，仅测试/旧调用方使用）。
+    pub fn set_filter_draft(&mut self, text: String, cx: &mut Context<Self>) {
+        self.panel_draft = text;
+        if self.panel_input.is_some() {
+            // `RenameInput` 没有外部 `set_text`：重建实体让草稿与显示一致。
+            self.rebuild_panel_input(cx);
+        }
+        cx.notify();
+    }
+
+    /// 提交面板输入草稿（Enter 语义）：非空则追加一条筛选并收起输入框。
+    pub fn commit_filter_draft(&mut self, cx: &mut Context<Self>) {
+        let statement = self.panel_draft.trim().to_owned();
+        self.close_panel_input();
+        if !statement.is_empty() {
+            self.add_filter(statement, cx);
+        }
+        cx.notify();
+    }
+
+    // ==================== 结构化筛选构建器（属性 / 操作符 / 值） ====================
+
+    /// 当前结构化筛选条件（只读形态为空）。
+    #[must_use]
+    pub fn filter_conditions(&self) -> Vec<FilterCondition> {
+        self.filter_conditions.clone()
+    }
+
+    /// 当前筛选组合器。
+    #[must_use]
+    pub fn filter_combinator(&self) -> FilterCombinator {
+        self.filter_combinator
+    }
+
+    /// 属性目录（`(表达式, 标签)`；文件属性 15 项 → 笔记属性 → 公式）。
+    #[must_use]
+    pub fn filter_property_choices(&self) -> Vec<(String, String)> {
+        self.filter_property_catalog.clone()
+    }
+
+    /// 「＋ 添加筛选器」：追加一条默认条件（`file.name` / 是 / 空值）并展开属性弹层。
+    ///
+    /// 只读形态（现有筛选不可解析）不发事件。
+    pub fn add_filter_condition(&mut self, cx: &mut Context<Self>) {
+        if !self.filter_editable {
+            return;
+        }
+        self.filter_conditions.push(FilterCondition {
+            property: DEFAULT_FILTER_PROPERTY.to_owned(),
+            operator: FilterOperator::Is,
+            value: String::new(),
+        });
+        let index = self.filter_conditions.len() - 1;
+        self.open_filter_property_picker(index, cx);
+        self.emit_filters(cx);
+    }
+
+    /// 属性弹层选中：设置该条件行的属性表达式 → 发 `WriteBack(Filters)`。
+    pub fn set_filter_property(&mut self, index: usize, expr: String, cx: &mut Context<Self>) {
+        let expr = expr.trim().to_owned();
+        if expr.is_empty() {
+            return;
+        }
+        let Some(condition) = self.filter_conditions.get_mut(index) else {
+            return;
+        };
+        condition.property = expr;
+        self.close_filter_property_picker();
+        // 属性变了，值候选整体换一套：旧选择器/编辑框一律收起。
+        self.close_filter_value_picker();
+        self.close_filter_value_editor();
+        self.emit_filters(cx);
+    }
+
+    /// 操作符弹层选中：设置该条件行的操作符 → 发 `WriteBack(Filters)`。
+    pub fn set_filter_operator(
+        &mut self,
+        index: usize,
+        operator: FilterOperator,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(condition) = self.filter_conditions.get_mut(index) else {
+            return;
+        };
+        condition.operator = operator;
+        self.filter_operator_picker = None;
+        // 操作符可能不再需要值（为空 / 不为空）：值选择器/编辑框收起。
+        self.close_filter_value_picker();
+        self.close_filter_value_editor();
+        self.emit_filters(cx);
+    }
+
+    /// 值输入提交：设置该条件行的值 → 发 `WriteBack(Filters)`。
+    pub fn set_filter_value(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
+        let Some(condition) = self.filter_conditions.get_mut(index) else {
+            return;
+        };
+        condition.value = value.trim().to_owned();
+        self.close_filter_value_editor();
+        self.emit_filters(cx);
+    }
+
+    /// 条件行「×」：删除该条件 → 发 `WriteBack(Filters)`；删空时 `Filters(None)`。
+    pub fn remove_filter_condition(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.filter_editable || index >= self.filter_conditions.len() {
+            return;
+        }
+        self.filter_conditions.remove(index);
+        self.close_filter_overlays();
+        self.emit_filters(cx);
+    }
+
+    /// 组合器行点击：`All → Any → None → All` 循环 → 发 `WriteBack(Filters)`。
+    ///
+    /// 没有条件时不发事件（组合器状态在下次添加条件时一起写回）。
+    pub fn cycle_filter_combinator(&mut self, cx: &mut Context<Self>) {
+        if !self.filter_editable {
+            return;
+        }
+        self.filter_combinator = self.filter_combinator.next();
+        if self.filter_conditions.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.emit_filters(cx);
+    }
+
+    /// 属性按钮：展开 / 收起该条件行的属性弹层。
+    pub fn toggle_filter_property_picker(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.filter_conditions.len() {
+            return;
+        }
+        if self.filter_property_picker == Some(index) {
+            self.close_filter_property_picker();
+        } else {
+            self.open_filter_property_picker(index, cx);
+        }
+        cx.notify();
+    }
+
+    /// 操作符按钮：展开 / 收起该条件行的操作符弹层。
+    pub fn toggle_filter_operator_picker(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.filter_conditions.len() {
+            return;
+        }
+        if self.filter_operator_picker == Some(index) {
+            self.filter_operator_picker = None;
+        } else {
+            self.close_filter_property_picker();
+            self.close_filter_value_picker();
+            self.filter_operator_picker = Some(index);
+        }
+        cx.notify();
+    }
+
+    /// 值按钮（有候选时是值选择器，无候选时是手动输入）：
+    /// 展开该条件行的手动输入框（`RenameInput`，Enter 提交 / Esc 取消 / IME）。
+    pub fn open_filter_value_editor(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(condition) = self.filter_conditions.get(index) else {
+            return;
+        };
+        let initial = condition.value.clone();
+        // 手动输入与值选择器共用同一个输入框：先收起选择器（含它的搜索词）。
+        self.close_filter_value_picker();
+        self.filter_value_editor = Some(index);
+        self.rebuild_filter_value_input(&initial, cx);
+        cx.notify();
+    }
+
+    /// 按属性表达式给出值选择器的候选（去重升序；不随搜索词过滤）。
+    ///
+    /// 来源对齐求值语义（`crates/bases-core/src/eval.rs` 的 `file.*`）：
+    /// - `file.name` / `file.basename` → 笔记标题；
+    /// - `file.path` / `file.fullname` → 笔记路径；
+    /// - `file.folder` → 路径父目录（根笔记为空串）；
+    /// - `file.ext` → 标题扩展名（无扩展名跳过；与求值侧同口径）；
+    /// - `file.tags` → 合并标签；
+    /// - `file.links` / `file.embeds` / `file.backlinks` → 链接目标；
+    /// - `note.*` / `formula.*` / 其它 → 空（只能手动输入）。
+    #[must_use]
+    pub fn filter_value_choices(&self, index: usize) -> Vec<String> {
+        let Some(condition) = self.filter_conditions.get(index) else {
+            return Vec::new();
+        };
+        let notes = self.document.notes();
+        let mut values: Vec<String> = match condition.property.as_str() {
+            "file.name" | "file.basename" => notes.iter().map(|note| note.title.clone()).collect(),
+            "file.path" | "file.fullname" => notes.iter().map(|note| note.path.clone()).collect(),
+            "file.folder" => notes
+                .iter()
+                .map(|note| path_parent_folder(&note.path))
+                .collect(),
+            "file.ext" => notes
+                .iter()
+                .filter_map(|note| title_extension(&note.title))
+                .collect(),
+            "file.tags" => notes
+                .iter()
+                .flat_map(|note| note.tags.iter().cloned())
+                .collect(),
+            "file.links" => notes
+                .iter()
+                .flat_map(|note| note.links.iter().map(|link| link.target.clone()))
+                .collect(),
+            "file.embeds" => notes
+                .iter()
+                .flat_map(|note| note.embeds.iter().map(|link| link.target.clone()))
+                .collect(),
+            "file.backlinks" => notes
+                .iter()
+                .flat_map(|note| note.backlinks.iter().map(|link| link.target.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        values.sort();
+        values.dedup();
+        values
+    }
+
+    /// 值选择器搜索词（测试与输入框同步用；空串 = 不过滤）。
+    pub fn set_filter_value_search(&mut self, text: String, cx: &mut Context<Self>) {
+        self.filter_value_search = text;
+        cx.notify();
+    }
+
+    /// 值按钮（有候选时）：展开该条件行的值选择器（搜索框 + 有界滚动列表 + 手动输入）。
+    pub fn open_filter_value_picker(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.filter_conditions.len() {
+            return;
+        }
+        // 同一时间只展开一个值弹层：收起手动输入与其它弹层。
+        self.close_filter_value_editor();
+        self.close_filter_property_picker();
+        self.filter_operator_picker = None;
+        self.filter_value_picker = Some(index);
+        self.filter_value_search.clear();
+        self.rebuild_filter_value_input("", cx);
+        cx.notify();
+    }
+
+    /// 收起值选择器（丢弃搜索输入框与搜索词）。
+    pub fn close_filter_value_picker(&mut self) {
+        self.filter_value_picker = None;
+        self.filter_value_search.clear();
+        self.filter_value_input = None;
+        self._filter_value_events = None;
+    }
+
+    /// 值选择器选项点击：写入该条件的值（发 `WriteBack(Filters)`）并收起。
+    pub fn choose_filter_value(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
+        self.close_filter_value_picker();
+        self.set_filter_value(index, value, cx);
+    }
+
+    /// 属性弹层搜索词（测试与输入框同步用；空串 = 不过滤）。
+    pub fn set_filter_property_search(&mut self, text: String, cx: &mut Context<Self>) {
+        self.filter_property_search = text;
+        cx.notify();
+    }
+
+    /// 当前属性弹层搜索词。
+    #[must_use]
+    pub fn filter_property_search(&self) -> &str {
+        &self.filter_property_search
+    }
+
+    /// 条件列表 + 组合器 → `FilterNode`（空列表 → `None` = 删除 `filters` 字段）。
+    fn filter_node(&self) -> Option<FilterNode> {
+        if self.filter_conditions.is_empty() {
+            return None;
+        }
+        let items: Vec<FilterNode> = self
+            .filter_conditions
+            .iter()
+            .map(|condition| FilterNode::Stmt {
+                source: condition.expression(),
+                span: ByteSpan::default(),
+            })
+            .collect();
+        let span = ByteSpan::default();
+        Some(match self.filter_combinator {
+            FilterCombinator::All => FilterNode::And { items, span },
+            FilterCombinator::Any => FilterNode::Or { items, span },
+            FilterCombinator::None => FilterNode::Not { items, span },
+        })
+    }
+
+    /// 发 `WriteBack(Filters)`（带当前 `body_seq`；空列表 = `Filters(None)`）。
+    fn emit_filters(&mut self, cx: &mut Context<Self>) {
+        let node = self.filter_node();
+        cx.emit(BaseEvent::WriteBack {
+            change: ViewChange::Filters(node),
+            expected_body_seq: self.document.body_seq(),
+        });
+        cx.notify();
+    }
+
+    /// 展开属性弹层（重建搜索输入框并清空搜索词）。
+    fn open_filter_property_picker(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.filter_conditions.len() {
+            return;
+        }
+        self.filter_property_picker = Some(index);
+        self.filter_operator_picker = None;
+        self.close_filter_value_picker();
+        self.close_filter_value_editor();
+        self.filter_property_search.clear();
+        self.rebuild_filter_property_input(cx);
+    }
+
+    /// 收起属性弹层（丢弃搜索输入框）。
+    fn close_filter_property_picker(&mut self) {
+        self.filter_property_picker = None;
+        self.filter_property_search.clear();
+        self.filter_property_input = None;
+        self._filter_property_events = None;
+    }
+
+    /// 收起值编辑框。
+    fn close_filter_value_editor(&mut self) {
+        self.filter_value_editor = None;
+        self.filter_value_input = None;
+        self._filter_value_events = None;
+    }
+
+    /// 收起筛选面板内的全部弹层 / 编辑框。
+    fn close_filter_overlays(&mut self) {
+        self.close_filter_property_picker();
+        self.filter_operator_picker = None;
+        self.close_filter_value_picker();
+        self.close_filter_value_editor();
+    }
+
+    /// 值选择器可见候选：按搜索词大小写不敏感过滤（空搜索 = 全部）。
+    fn filter_value_visible_choices(&self, index: usize) -> Vec<String> {
+        let needle = self.filter_value_search.trim().to_lowercase();
+        self.filter_value_choices(index)
+            .into_iter()
+            .filter(|value| needle.is_empty() || value.to_lowercase().contains(&needle))
+            .collect()
+    }
+
+    /// 用空文本重建属性弹层搜索输入框（`RenameInput` 不可外部改文本）。
+    fn rebuild_filter_property_input(&mut self, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| RenameInput::new_cell_at_end("", cx));
+        let subscription =
+            cx.subscribe(&input, |view: &mut Self, input, event: &RenameEvent, cx| {
+                view.on_filter_property_event(&input, event, cx);
+            });
+        self.filter_property_input = Some(input);
+        self._filter_property_events = Some(subscription);
+    }
+
+    /// 用当前值重建值输入框。
+    fn rebuild_filter_value_input(&mut self, initial: &str, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| RenameInput::new_cell_at_end(initial, cx));
+        let subscription =
+            cx.subscribe(&input, |view: &mut Self, input, event: &RenameEvent, cx| {
+                view.on_filter_value_event(&input, event, cx);
+            });
+        self.filter_value_input = Some(input);
+        self._filter_value_events = Some(subscription);
+    }
+
+    /// 聚焦属性弹层搜索框（动作按钮 / 输入框重建后）。
+    fn focus_filter_property_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.filter_property_input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// 聚焦值输入框。
+    fn focus_filter_value_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.filter_value_input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// 属性弹层搜索框事件：输入实时过滤、Enter 选中首项、Esc 收起。
+    fn on_filter_property_event(
+        &mut self,
+        input: &Entity<RenameInput>,
+        event: &RenameEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RenameEvent::Commit(_) => {
+                let first = self
+                    .filter_property_catalog
+                    .iter()
+                    .find(|(expr, label)| self.filter_property_visible(expr, label))
+                    .map(|(expr, _)| expr.clone());
+                if let (Some(index), Some(expr)) = (self.filter_property_picker, first) {
+                    self.set_filter_property(index, expr, cx);
+                }
+            }
+            RenameEvent::Cancel => {
+                self.close_filter_property_picker();
+                cx.notify();
+            }
+            RenameEvent::Changed => {
+                self.filter_property_search = input.read(cx).text().to_owned();
+                cx.notify();
+            }
+            RenameEvent::Blank | RenameEvent::Blur | RenameEvent::Advance { .. } => {}
+        }
+    }
+
+    /// 值输入框事件：手动输入 Enter 提交（Cell 模式允许空串）、Esc 取消；
+    /// 值选择器搜索框 Enter 选首项、Esc 关闭、输入实时过滤。
+    fn on_filter_value_event(
+        &mut self,
+        input: &Entity<RenameInput>,
+        event: &RenameEvent,
+        cx: &mut Context<Self>,
+    ) {
+        // 值选择器与手动输入共用同一个 `RenameInput`：按当前展开的弹层分派。
+        if let Some(index) = self.filter_value_picker {
+            match event {
+                RenameEvent::Commit(_) => {
+                    let first = self.filter_value_visible_choices(index).into_iter().next();
+                    if let Some(value) = first {
+                        self.choose_filter_value(index, value, cx);
+                    }
+                }
+                RenameEvent::Cancel => {
+                    self.close_filter_value_picker();
+                    cx.notify();
+                }
+                RenameEvent::Changed => {
+                    self.filter_value_search = input.read(cx).text().to_owned();
+                    cx.notify();
+                }
+                RenameEvent::Blank | RenameEvent::Blur | RenameEvent::Advance { .. } => {}
+            }
+            return;
+        }
+        match event {
+            RenameEvent::Commit(text) => {
+                let value = text.clone();
+                if let Some(index) = self.filter_value_editor {
+                    self.set_filter_value(index, value, cx);
+                }
+            }
+            RenameEvent::Cancel => {
+                self.close_filter_value_editor();
+                cx.notify();
+            }
+            RenameEvent::Changed
+            | RenameEvent::Blank
+            | RenameEvent::Blur
+            | RenameEvent::Advance { .. } => {}
+        }
+    }
+
+    /// 属性弹层可见性（搜索词大小写不敏感匹配标签或表达式；空搜索 = 全部）。
+    fn filter_property_visible(&self, expr: &str, label: &str) -> bool {
+        let needle = self.filter_property_search.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        label.to_lowercase().contains(&needle) || expr.to_lowercase().contains(&needle)
+    }
+
+    /// 属性表达式 → 展示标签（目录里没有时原样显示表达式）。
+    fn filter_property_label(&self, expr: &str) -> String {
+        self.filter_property_catalog
+            .iter()
+            .find(|(candidate, _)| candidate == expr)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| expr.to_owned())
+    }
+
+    /// 展开面板输入框并聚焦（「＋ 添加」按钮）。
+    fn open_panel_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rebuild_panel_input(cx);
+        self.focus_panel_input(window, cx);
+        cx.notify();
+    }
+
+    /// 聚焦已存在的面板输入框（动作按钮 / 输入框重建后）。
+    fn focus_panel_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.panel_input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// 用当前草稿重建面板输入框（`RenameInput` 不可外部改文本）。
+    fn rebuild_panel_input(&mut self, cx: &mut Context<Self>) {
+        let initial = self.panel_draft.clone();
+        let input = cx.new(|cx| RenameInput::new_cell_at_end(&initial, cx));
+        let subscription =
+            cx.subscribe(&input, |view: &mut Self, input, event: &RenameEvent, cx| {
+                view.on_panel_event(&input, event, cx);
+            });
+        self.panel_input = Some(input);
+        self._panel_events = Some(subscription);
+    }
+
+    /// 收起面板输入框（丢弃草稿）。
+    fn close_panel_input(&mut self) {
+        self.panel_input = None;
+        self._panel_events = None;
+        self.panel_draft.clear();
+    }
+
+    /// 面板输入框事件：Enter 按面板分派提交、Esc 取消、输入同步草稿（搜索实时过滤）。
+    fn on_panel_event(
+        &mut self,
+        input: &Entity<RenameInput>,
+        event: &RenameEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RenameEvent::Commit(text) => {
+                let text = text.trim().to_owned();
+                match self.panel {
+                    Some(BasePanel::Sort) => {
+                        self.close_panel_input();
+                        self.add_sort(&text, cx);
+                    }
+                    Some(BasePanel::Properties) => {
+                        self.close_panel_input();
+                        self.add_column(text, cx);
+                    }
+                    Some(BasePanel::Filter) => {
+                        self.close_panel_input();
+                        self.add_filter(text, cx);
+                    }
+                    Some(BasePanel::Search) => {
+                        // 搜索框常驻：提交只更新过滤词，不收起输入框。
+                        self.search = text;
+                    }
+                    _ => self.close_panel_input(),
+                }
+                cx.notify();
+            }
+            RenameEvent::Cancel => {
+                self.close_panel_input();
+                cx.notify();
+            }
+            RenameEvent::Changed => {
+                self.panel_draft = input.read(cx).text().to_owned();
+                if self.panel == Some(BasePanel::Search) {
+                    self.search = self.panel_draft.clone();
+                    cx.notify();
+                }
+            }
+            RenameEvent::Blank | RenameEvent::Blur | RenameEvent::Advance { .. } => {}
+        }
+    }
+
+    /// 工具条：第一行动作行 + 至多一个内联面板。
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut row = div()
+            .id("base-toolbar-row")
+            .debug_selector(|| "base-toolbar-row".to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1();
+        row = row
+            .child(self.render_view_selector(cx))
+            .child(self.render_result_count())
+            .child(div().flex_1())
+            .child(self.panel_action_button(
+                BasePanel::Sort,
+                "base-action-sort",
+                t(msg::bases::ACTION_SORT),
+                cx,
+            ))
+            .child(self.panel_action_button(
+                BasePanel::Group,
+                "base-action-group",
+                t(msg::bases::ACTION_GROUP),
+                cx,
+            ))
+            .child(self.panel_action_button(
+                BasePanel::Filter,
+                "base-action-filter",
+                t(msg::bases::ACTION_FILTER),
+                cx,
+            ))
+            .child(self.panel_action_button(
+                BasePanel::Properties,
+                "base-action-properties",
+                t(msg::bases::ACTION_PROPERTIES),
+                cx,
+            ))
+            .child(self.panel_action_button(
+                BasePanel::Search,
+                "base-action-search",
+                t(msg::bases::ACTION_SEARCH),
+                cx,
+            ))
+            .child(Self::panel_text_button(
+                "base-action-new-note",
+                t(msg::bases::ACTION_NEW_NOTE),
+                cx,
+                |view, _window, cx| view.click_new_note(cx),
+            ));
+
+        let mut toolbar = div()
+            .id("base-toolbar")
+            .debug_selector(|| "base-toolbar".to_string())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .border_b(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface_muted)
+            .child(row);
+        if let Some(panel) = self.panel {
+            toolbar = toolbar.child(self.render_panel(panel, cx));
+        }
+        toolbar.into_any_element()
+    }
+
+    /// 视图选择器按钮（`视图 N ⌄` 或当前视图名）→ 展开 View 面板。
+    fn render_view_selector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let active = self.panel == Some(BasePanel::View);
+        div()
+            .id("base-view-selector")
+            .debug_selector(|| "base-view-selector".to_string())
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(if active { theme.accent } else { theme.text })
+            .cursor_pointer()
+            .when(active, |this| this.bg(theme.hover_bg))
+            .hover(|style| style.bg(theme.hover_bg))
+            .child(SharedString::from(self.view_selector_label()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
+                    view.toggle_panel(BasePanel::View, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 视图选择器文案：当前视图名 + `⌄`，无名字时回退 `视图 N ⌄`。
+    fn view_selector_label(&self) -> String {
+        let index = self.document.view_index();
+        match self.document.view().and_then(|view| view.name.clone()) {
+            Some(name) => format!("{name} ⌄"),
+            None => t_with(
+                msg::bases::VIEW_SELECTOR,
+                &[("count", &(index + 1).to_string())],
+            ),
+        }
+    }
+
+    /// 结果计数（`N 个结果`；搜索过滤后是可见行数）。
+    fn render_result_count(&self) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let count = self.visible_row_indices().len().to_string();
+        div()
+            .id("base-result-count")
+            .debug_selector(|| "base-result-count".to_string())
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px_1()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(t_with(
+                msg::bases::RESULT_COUNT,
+                &[("count", &count)],
+            )))
+            .into_any_element()
+    }
+
+    /// 动作按钮（点击切换面板；当前面板 / 搜索生效时高亮）。
+    fn panel_action_button(
+        &self,
+        panel: BasePanel,
+        selector: &'static str,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let active =
+            self.panel == Some(panel) || (panel == BasePanel::Search && !self.search.is_empty());
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(if active { theme.accent } else { theme.text })
+            .cursor_pointer()
+            .when(active, |this| this.bg(theme.hover_bg))
+            .hover(|style| style.bg(theme.hover_bg))
+            .child(SharedString::from(label))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
+                    view.toggle_panel(panel, cx);
+                    view.focus_panel_input(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 内联面板（工具条下方；同一时间只渲染一个）。
+    fn render_panel(&self, panel: BasePanel, cx: &mut Context<Self>) -> AnyElement {
+        match panel {
+            BasePanel::View => self.render_view_panel(cx),
+            BasePanel::Sort => self.render_sort_panel(cx),
+            BasePanel::Group => self.render_group_panel(),
+            BasePanel::Filter => self.render_filter_panel(cx),
+            BasePanel::Properties => self.render_properties_panel(cx),
+            BasePanel::Search => self.render_search_panel(cx),
+        }
+    }
+
+    /// 面板容器（统一边框 / 内边距 / 底色；`flex_shrink_0` 保证弹层展开时
+    /// 表格区让位而不是覆盖）。
+    fn panel_container(selector: &'static str) -> gpui::Stateful<gpui::Div> {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .flex_shrink_0()
+            .border_t(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface)
+    }
+
+    /// 面板标题。
+    fn panel_title(label: String) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .text_size(px(12.0))
+            .text_color(theme.text)
+            .child(SharedString::from(label))
+            .into_any_element()
+    }
+
+    /// 面板提示（弱化文字）。
+    fn panel_hint(label: String) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(label))
+            .into_any_element()
+    }
+
+    /// 面板文字按钮（固定高度 + hover 底色 + 左键点击）。
+    fn panel_text_button(
+        selector: &'static str,
+        label: String,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .child(SharedString::from(label))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
+                    on_click(view, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 面板图标按钮（↑ / ↓ / × 等；selector 带属性名 / 下标）。
+    fn panel_icon_button(
+        selector: String,
+        label: String,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(selector.clone())
+            .debug_selector(move || selector)
+            .h(px(20.0))
+            .min_w(px(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg).text_color(theme.text))
+            .child(SharedString::from(label))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
+                    on_click(view, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 面板输入框（`RenameInput`：Enter 提交 / Esc 取消 / IME）。
+    fn render_panel_input(
+        &self,
+        input: &Entity<RenameInput>,
+        selector: &'static str,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .h(px(24.0))
+            .w(px(260.0))
+            .px_2()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.input_border)
+            .bg(theme.input_bg)
+            .child(input.clone())
+            .into_any_element()
+    }
+
+    /// View 面板：视图列表（`base-tab-{i}`）+「编辑源码」。
+    fn render_view_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut panel = Self::panel_container("base-panel-view")
+            .child(Self::panel_title(t(msg::bases::PANEL_VIEW)));
+        for (index, view) in self.document.views().iter().enumerate() {
+            let label = view
+                .name
+                .clone()
+                .unwrap_or_else(|| view.view_type.to_string());
+            let active = index == self.document.view_index();
+            panel = panel.child(
+                div()
+                    .id(format!("base-tab-{index}"))
+                    .debug_selector(move || format!("base-tab-{index}"))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .rounded_sm()
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .when(active, |this| {
+                        this.bg(theme.sidebar_selected_bg).text_color(theme.text)
+                    })
+                    .when(!active, |this| this.text_color(theme.text_muted))
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .child(SharedString::from(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.click_view_tab(index, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        let toggle_label = match self.document.mode() {
+            BaseMode::Table => t(msg::bases::EDIT_SOURCE),
+            BaseMode::Source => t(msg::bases::TABLE_VIEW),
+        };
+        panel
+            .child(Self::panel_text_button(
+                "base-source-toggle",
+                toggle_label,
+                cx,
+                |view, _window, cx| view.click_source_toggle(cx),
+            ))
+            .into_any_element()
+    }
+
+    /// Sort 面板：当前排序（属性 + 方向 + 删除）+ 添加输入 + 清除。
+    fn render_sort_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut panel = Self::panel_container("base-panel-sort")
+            .child(Self::panel_title(t(msg::bases::PANEL_SORT)));
+        let sort = self.document.sort_specs();
+        if sort.is_empty() {
+            panel = panel.child(Self::panel_hint(t(msg::bases::SORT_EMPTY)));
+        } else {
+            for spec in sort {
+                let property = spec.property.clone();
+                let direction = spec.direction;
+                let row_selector = property.clone();
+                let direction_property = property.clone();
+                let remove_property = property.clone();
+                panel = panel.child(
+                    div()
+                        .id(format!("base-sort-row-{property}"))
+                        .debug_selector(move || format!("base-sort-row-{row_selector}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .h(px(24.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(theme.text)
+                                .child(SharedString::from(property.clone())),
+                        )
+                        .child(Self::panel_icon_button(
+                            format!("base-sort-direction-{property}"),
+                            sort_arrow(direction).to_owned(),
+                            cx,
+                            move |view, _window, cx| {
+                                view.click_sort_direction(&direction_property, cx);
+                            },
+                        ))
+                        .child(Self::panel_icon_button(
+                            format!("base-sort-remove-{property}"),
+                            "×".to_owned(),
+                            cx,
+                            move |view, _window, cx| view.remove_sort(&remove_property, cx),
+                        )),
+                );
+            }
+        }
+        if let Some(input) = &self.panel_input {
+            panel = panel.child(self.render_panel_input(input, "base-sort-input"));
+        } else {
+            panel = panel.child(Self::panel_text_button(
+                "base-sort-add",
+                t(msg::bases::ADD_SORT),
+                cx,
+                |view, window, cx| view.open_panel_input(window, cx),
+            ));
+        }
+        if !sort.is_empty() {
+            panel = panel.child(Self::panel_text_button(
+                "base-sort-clear",
+                t(msg::bases::CLEAR),
+                cx,
+                |view, _window, cx| view.clear_sort(cx),
+            ));
+        }
+        panel.into_any_element()
+    }
+
+    /// Group 面板：`groupBy` 只读展示 + 「分组编辑请用源码模式」。
+    fn render_group_panel(&self) -> AnyElement {
+        let mut panel = Self::panel_container("base-panel-group")
+            .child(Self::panel_title(t(msg::bases::PANEL_GROUP)));
+        match self.group_by() {
+            Some((property, direction)) => {
+                panel = panel.child(Self::panel_hint(t_with(
+                    msg::bases::GROUP_BY,
+                    &[("name", &property)],
+                )));
+                panel = panel.child(Self::panel_hint(t(match direction {
+                    SortDirection::Asc => msg::bases::SORT_ASC,
+                    SortDirection::Desc => msg::bases::SORT_DESC,
+                })));
+            }
+            None => panel = panel.child(Self::panel_hint(t(msg::bases::GROUP_NONE))),
+        }
+        panel
+            .child(Self::panel_hint(t(msg::bases::GROUP_READ_ONLY)))
+            .into_any_element()
+    }
+
+    /// Filter 面板：**结构化构建器**（组合器 + 条件行 + 「＋ 添加筛选器」）。
+    ///
+    /// 现有筛选只要有一条解析不了（`or` / `not` 嵌套、非 12 种操作符的表达式、裸标识符值
+    /// 等）就退回只读形态：chips + 「编辑源码」提示，不丢用户内容、也不猜语义。
+    fn render_filter_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = Self::panel_container("base-panel-filter")
+            .child(Self::panel_title(t(msg::bases::PANEL_FILTER)));
+        if !self.filter_editable {
+            for (index, statement) in self.filter_chips().iter().enumerate() {
+                panel = panel.child(self.render_filter_chip(index, statement, cx));
+            }
+            return panel
+                .child(
+                    div()
+                        .id("base-filters-read-only")
+                        .debug_selector(|| "base-filters-read-only".to_string())
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .px_1()
+                        .text_size(px(11.0))
+                        .text_color(crate::theme::current_theme().text_muted)
+                        .child(SharedString::from(t(msg::bases::FILTERS_READ_ONLY))),
+                )
+                .into_any_element();
+        }
+        panel = panel.child(self.render_filter_combinator(cx));
+        if self.filter_conditions.is_empty() {
+            panel = panel.child(Self::panel_hint(t(msg::bases::FILTER_EMPTY)));
+        }
+        for index in 0..self.filter_conditions.len() {
+            panel = panel.child(self.render_filter_condition(index, cx));
+        }
+        panel = panel.child(Self::panel_text_button(
+            "base-filter-add",
+            t(msg::bases::ADD_FILTER),
+            cx,
+            |view, window, cx| {
+                view.add_filter_condition(cx);
+                view.focus_filter_property_input(window, cx);
+            },
+        ));
+        if let Some(index) = self.filter_property_picker {
+            panel = panel.child(self.render_filter_property_picker(index, cx));
+        }
+        if let Some(index) = self.filter_operator_picker {
+            panel = panel.child(self.render_filter_operator_picker(index, cx));
+        }
+        panel.into_any_element()
+    }
+
+    /// 组合器行（`base-filter-combinator`）：点击在「所有 / 任一 / 均不成立」间循环。
+    fn render_filter_combinator(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id("base-filter-combinator")
+            .debug_selector(|| "base-filter-combinator".to_string())
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .child(SharedString::from(self.filter_combinator.label()))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from("⌄")),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
+                    view.cycle_filter_combinator(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 一条筛选条件行：`属性 操作符 值 ×`（空值判定隐藏值）。
+    fn render_filter_condition(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(condition) = self.filter_conditions.get(index) else {
+            return div().into_any_element();
+        };
+        let row_selector = format!("base-filter-condition-{index}");
+        let value_picker_open = self.filter_value_picker == Some(index);
+        let mut row = div()
+            .id(row_selector.clone())
+            .debug_selector(move || row_selector)
+            .flex()
+            .flex_row()
+            .gap_1();
+        // 值选择器在值列下方展开：该行改为自适应高度（其它行仍是 24px 单行）。
+        if value_picker_open {
+            row = row.items_start().min_h(px(24.0));
+        } else {
+            row = row.items_center().h(px(24.0));
+        }
+        row = row.child(Self::filter_field_button(
+            format!("base-filter-property-{index}"),
+            self.filter_property_label(&condition.property),
+            false,
+            cx,
+            move |view, _window, cx| view.toggle_filter_property_picker(index, cx),
+        ));
+        let operator = condition.operator;
+        row = row.child(Self::filter_field_button(
+            format!("base-filter-operator-{index}"),
+            operator.label(),
+            false,
+            cx,
+            move |view, _window, cx| view.toggle_filter_operator_picker(index, cx),
+        ));
+        if operator.needs_value() {
+            row = row.child(self.render_filter_value_field(index, condition, cx));
+        }
+        row.child(Self::panel_icon_button(
+            format!("base-filter-remove-{index}"),
+            "×".to_owned(),
+            cx,
+            move |view, _window, cx| view.remove_filter_condition(index, cx),
+        ))
+        .into_any_element()
+    }
+
+    /// 值输入（`base-filter-value-{i}`）：未编辑时是按钮，编辑时是 `RenameInput`。
+    fn render_filter_value_field(
+        &self,
+        index: usize,
+        condition: &FilterCondition,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let selector = format!("base-filter-value-{index}");
+        let picker_open = self.filter_value_picker == Some(index);
+        if !picker_open && self.filter_value_editor == Some(index) {
+            if let Some(input) = &self.filter_value_input {
+                return div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector)
+                    .h(px(24.0))
+                    .w(px(160.0))
+                    .px_2()
+                    .rounded_sm()
+                    .border(px(1.0))
+                    .border_color(theme.accent)
+                    .bg(theme.input_bg)
+                    .child(input.clone())
+                    .into_any_element();
+            }
+        }
+        let choices = self.filter_value_choices(index);
+        let has_choices = !choices.is_empty();
+        let empty = condition.value.is_empty();
+        // 有候选的属性（名称/路径/文件夹/标签/链接…）先给选择器；无候选只能手动输入。
+        let label = if !empty {
+            condition.value.clone()
+        } else if has_choices {
+            t(msg::bases::FILTER_VALUE_SELECT)
+        } else {
+            t(msg::bases::FILTER_VALUE)
+        };
+        let button =
+            Self::filter_field_button(selector, label, empty, cx, move |view, window, cx| {
+                if view.filter_value_choices(index).is_empty() {
+                    view.open_filter_value_editor(index, cx);
+                } else {
+                    view.open_filter_value_picker(index, cx);
+                }
+                view.focus_filter_value_input(window, cx);
+            });
+        if !picker_open {
+            return button;
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(button)
+            .child(self.render_filter_value_picker(index, cx))
+            .into_any_element()
+    }
+
+    /// 值选择器（`base-filter-value-picker`）：搜索框（固定）+ 有界滚动候选列表 +
+    /// 底部「手动输入…」。
+    fn render_filter_value_picker(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut picker = div()
+            .id("base-filter-value-picker")
+            .debug_selector(|| "base-filter-value-picker".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .w(px(240.0))
+            .flex_shrink_0()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface_muted);
+        if let Some(input) = &self.filter_value_input {
+            picker = picker.child(
+                div()
+                    .id("base-filter-value-search")
+                    .debug_selector(|| "base-filter-value-search".to_string())
+                    .h(px(24.0))
+                    .w(px(220.0))
+                    .px_2()
+                    .rounded_sm()
+                    .border(px(1.0))
+                    .border_color(theme.input_border)
+                    .bg(theme.input_bg)
+                    .child(input.clone()),
+            );
+        }
+        let choices = self.filter_value_visible_choices(index);
+        let mut list = div()
+            .id("base-filter-value-list")
+            .debug_selector(|| "base-filter-value-list".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(200.0))
+            .overflow_y_scroll()
+            .flex_shrink_0();
+        if choices.is_empty() {
+            list = list.child(Self::panel_hint(t(msg::bases::FILTER_VALUE_EMPTY)));
+        }
+        for value in choices {
+            let option_selector = format!("base-filter-value-option-{value}");
+            // 根目录用空串表示（与求值语义一致），显示成 `/` 才能看见。
+            let option_label = if value.is_empty() {
+                "/".to_owned()
+            } else {
+                value.clone()
+            };
+            let option_value = value.clone();
+            list = list.child(
+                div()
+                    .id(option_selector.clone())
+                    .debug_selector(move || option_selector)
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .px_1()
+                    .rounded_sm()
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .child(SharedString::from(option_label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.choose_filter_value(index, option_value.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        picker
+            .child(list)
+            .child(Self::panel_text_button(
+                "base-filter-value-manual",
+                t(msg::bases::FILTER_VALUE_MANUAL),
+                cx,
+                move |view, window, cx| {
+                    view.open_filter_value_editor(index, cx);
+                    view.focus_filter_value_input(window, cx);
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// 属性弹层（`base-filter-property-picker`）：搜索框固定 + 有界滚动分组列表
+    /// （标签左 / 表达式右）。
+    fn render_filter_property_picker(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut picker = div()
+            .id("base-filter-property-picker")
+            .debug_selector(|| "base-filter-property-picker".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .flex_shrink_0()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface_muted);
+        if let Some(input) = &self.filter_property_input {
+            picker = picker.child(
+                div()
+                    .id("base-filter-property-search")
+                    .debug_selector(|| "base-filter-property-search".to_string())
+                    .h(px(24.0))
+                    .w(px(260.0))
+                    .px_2()
+                    .rounded_sm()
+                    .border(px(1.0))
+                    .border_color(theme.input_border)
+                    .bg(theme.input_bg)
+                    .child(input.clone()),
+            );
+        }
+        let mut current_group: Option<String> = None;
+        // 列表有界 + 可滚动：属性数量多（全部文件属性 + 笔记属性 + 公式）时不会
+        // 一路排到窗口外（搜索框保持固定）。
+        let mut list = div()
+            .id("base-filter-property-list")
+            .debug_selector(|| "base-filter-property-list".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .flex_shrink_0();
+        for (expr, label) in &self.filter_property_catalog {
+            if !self.filter_property_visible(expr, label) {
+                continue;
+            }
+            let group = filter_property_group(expr);
+            if current_group.as_deref() != Some(group.as_str()) {
+                list = list.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_muted)
+                        .px_1()
+                        .child(SharedString::from(group.clone())),
+                );
+                current_group = Some(group);
+            }
+            let option_selector = format!("base-filter-property-option-{expr}");
+            let option_label = label.clone();
+            let option_expr_label = expr.clone();
+            let option_expr = expr.clone();
+            list = list.child(
+                div()
+                    .id(option_selector.clone())
+                    .debug_selector(move || option_selector)
+                    .h(px(24.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(theme.text)
+                            .child(SharedString::from(option_label)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(option_expr_label)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.set_filter_property(index, option_expr.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        picker.child(list).into_any_element()
+    }
+
+    /// 操作符弹层（`base-filter-operator-option-{op}`）：12 种操作符逐条列出（有界可滚动）。
+    fn render_filter_operator_picker(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let picker = div()
+            .id("base-filter-operator-picker")
+            .debug_selector(|| "base-filter-operator-picker".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .flex_shrink_0()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface_muted);
+        let mut list = div()
+            .id("base-filter-operator-list")
+            .debug_selector(|| "base-filter-operator-list".to_string())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .flex_shrink_0();
+        for operator in FilterOperator::ALL {
+            let selector = format!("base-filter-operator-option-{}", operator.id());
+            list = list.child(
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector)
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .px_1()
+                    .rounded_sm()
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .child(SharedString::from(operator.label()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.set_filter_operator(index, operator, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        picker.child(list).into_any_element()
+    }
+
+    /// 动态 selector 的文字按钮（属性 / 操作符 / 值；`muted` = 空值占位）。
+    fn filter_field_button(
+        selector: String,
+        label: String,
+        muted: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(selector.clone())
+            .debug_selector(move || selector)
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.input_border)
+            .bg(theme.input_bg)
+            .text_size(px(11.0))
+            .text_color(if muted { theme.text_muted } else { theme.text })
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.accent))
+            .child(SharedString::from(label))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
+                    on_click(view, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Properties 面板：列顺序 ↑/↓/× + 添加属性输入。
+    fn render_properties_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut panel = Self::panel_container("base-panel-properties")
+            .child(Self::panel_title(t(msg::bases::PANEL_PROPERTIES)));
+        let order = self
+            .document
+            .view()
+            .map(|view| view.order.clone())
+            .unwrap_or_default();
+        if order.is_empty() {
+            panel = panel.child(Self::panel_hint(t(msg::bases::PROPERTIES_EMPTY)));
+        }
+        for (index, expr) in order.iter().enumerate() {
+            let row_index = index;
+            panel = panel.child(
+                div()
+                    .id(format!("base-order-row-{index}"))
+                    .debug_selector(move || format!("base-order-row-{row_index}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(24.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(theme.text)
+                            .child(SharedString::from(expr.clone())),
+                    )
+                    .child(Self::panel_icon_button(
+                        format!("base-order-up-{index}"),
+                        "↑".to_owned(),
+                        cx,
+                        move |view, _window, cx| view.move_column(index, -1, cx),
+                    ))
+                    .child(Self::panel_icon_button(
+                        format!("base-order-down-{index}"),
+                        "↓".to_owned(),
+                        cx,
+                        move |view, _window, cx| view.move_column(index, 1, cx),
+                    ))
+                    .child(Self::panel_icon_button(
+                        format!("base-order-remove-{index}"),
+                        "×".to_owned(),
+                        cx,
+                        move |view, _window, cx| view.remove_column(index, cx),
+                    )),
+            );
+        }
+        if let Some(input) = &self.panel_input {
+            panel = panel.child(self.render_panel_input(input, "base-order-input"));
+        } else {
+            panel = panel.child(Self::panel_text_button(
+                "base-order-add",
+                t(msg::bases::ADD_PROPERTY),
+                cx,
+                |view, window, cx| view.open_panel_input(window, cx),
+            ));
+        }
+        panel.into_any_element()
+    }
+
+    /// Search 面板：输入框 + 清除 + 提示（客户端过滤，不写回）。
+    fn render_search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = Self::panel_container("base-panel-search")
+            .child(Self::panel_title(t(msg::bases::PANEL_SEARCH)));
+        if let Some(input) = &self.panel_input {
+            panel = panel.child(self.render_panel_input(input, "base-search-input"));
+        }
+        panel = panel.child(Self::panel_text_button(
+            "base-search-clear",
+            t(msg::bases::CLEAR),
+            cx,
+            |view, _window, cx| view.clear_search(cx),
+        ));
+        panel
+            .child(Self::panel_hint(t(msg::bases::SEARCH_HINT)))
+            .into_any_element()
+    }
+
+    /// 一个筛选 chip：语句原文 + 「×」删除按钮。
+    fn render_filter_chip(
+        &self,
+        index: usize,
+        statement: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(format!("base-filter-chip-{index}"))
+            .debug_selector(move || format!("base-filter-chip-{index}"))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .rounded_sm()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .text_size(px(11.0))
+            .text_color(theme.text)
+            .child(SharedString::from(statement.to_owned()))
+            .child(
+                div()
+                    .id(format!("base-filter-chip-remove-{index}"))
+                    .debug_selector(move || format!("base-filter-chip-remove-{index}"))
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(theme.text_muted)
+                    .hover(|style| style.text_color(theme.danger))
+                    .child(SharedString::from("×"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                            view.remove_filter(index, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 错误条：消息 + `span.start..end` 定位 +「编辑源码」。
+    fn render_error_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let error = self.document.error();
+        let location = error
+            .and_then(|error| error.span.as_ref())
+            .map(|span| format!("{}..{}", span.start, span.end))
+            .unwrap_or_else(|| "?".to_owned());
+        let message = error.map(|error| error.message.clone()).unwrap_or_default();
+        div()
+            .id("base-error")
+            .debug_selector(|| "base-error".to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .flex_shrink_0()
+            .bg(theme.surface)
+            .border_b(px(1.0))
+            .border_color(theme.danger)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.danger)
+                            .child(SharedString::from(t(msg::bases::ERROR_TITLE))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(format!("{message}（{location}）"))),
+                    ),
+            )
+            .child(Self::panel_text_button(
+                "base-error-edit-source",
+                t(msg::bases::EDIT_SOURCE),
+                cx,
+                |view, _window, cx| {
+                    view.set_mode(BaseMode::Source, cx);
+                    cx.emit(BaseEvent::SetMode(BaseMode::Source));
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// 警告条：逐条展示（`code: message`）。
+    fn render_warnings(&self) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut bar = div()
+            .id("base-warnings")
+            .debug_selector(|| "base-warnings".to_string())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(theme.surface)
+            .border_b(px(1.0))
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.warning)
+                    .child(SharedString::from(t(msg::bases::WARNINGS_TITLE))),
+            );
+        for (index, warning) in self.document.warnings().iter().enumerate() {
+            bar = bar.child(
+                div()
+                    .id(format!("base-warning-{index}"))
+                    .debug_selector(move || format!("base-warning-{index}"))
+                    .text_size(px(11.0))
+                    .text_color(theme.warning)
+                    .child(SharedString::from(format!(
+                        "{}: {}",
+                        warning.code, warning.message
+                    ))),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    /// 空态：一行居中提示（`base-empty`）。
+    fn empty_state(message: String) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id("base-empty")
+            .debug_selector(|| "base-empty".to_string())
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(message))
+            .into_any_element()
+    }
+
+    /// 表格主体：空态判定 → 表头 → 分组/行（按搜索过滤）→ 汇总行。
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.document.views().is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_VIEWS));
+        }
+        if self.document.is_kanban_deferred() {
+            return Self::empty_state(t(msg::bases::EMPTY_KANBAN));
+        }
+        let Some(table) = self.document.table() else {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        };
+        if let Some(kind) = &table.unsupported {
+            return Self::empty_state(t_with(msg::bases::EMPTY_UNSUPPORTED, &[("name", kind)]));
+        }
+        if table.rows.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
+        }
+        let visible = self.visible_row_indices();
+        if visible.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_NO_SEARCH_MATCH));
+        }
+
+        let theme = crate::theme::current_theme();
+        let mut container = div()
+            .id("base-table")
+            .debug_selector(|| "base-table".to_string())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .bg(theme.table_bg)
+            .child(self.render_header_row(table, cx));
+        if table.groups.is_empty() {
+            for index in &visible {
+                container = container.child(self.render_row(*index, cx));
+            }
+        } else {
+            for group in &table.groups {
+                let rows: Vec<usize> = group
+                    .row_indices
+                    .iter()
+                    .copied()
+                    .filter(|index| visible.contains(index))
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                container = container.child(Self::render_group_header(&group.key));
+                for index in rows {
+                    container = container.child(self.render_row(index, cx));
+                }
+            }
+        }
+        if !table.summaries.is_empty() {
+            container = container.child(Self::render_summaries(table));
+        }
+        container.into_any_element()
+    }
+
+    /// 表头行（列展示名 + 排序箭头；点击 cycle sort）。
+    fn render_header_row(&self, table: &TableResult, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut row = div()
+            .id("base-header-row")
+            .debug_selector(|| "base-header-row".to_string())
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .bg(theme.table_header_bg)
+            .border_b(px(1.0))
+            .border_color(theme.table_border);
+        for column in &table.columns {
+            row = row.child(self.render_header_cell(column, cx));
+        }
+        row.into_any_element()
+    }
+
+    /// 一个表头单元格（`ⓘ` 信息图标 + 列名 + 排序箭头；`base-header-{expr}`）。
+    fn render_header_cell(&self, column: &Column, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let property = column.expr.clone();
+        let info_property = column.expr.clone();
+        let arrow = self
+            .document
+            .sort_specs()
+            .iter()
+            .find(|spec| spec.property == column.expr)
+            .map_or(SORT_NONE_ARROW, |spec| sort_arrow(spec.direction));
+        div()
+            .id(format!("base-header-{}", column.expr))
+            .debug_selector({
+                let expr = column.expr.clone();
+                move || format!("base-header-{expr}")
+            })
+            .flex_1()
+            .min_w(px(80.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .text_size(px(12.0))
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .child(
+                div()
+                    .id(format!("base-header-info-{}", column.expr))
+                    .debug_selector(move || format!("base-header-info-{info_property}"))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from("ⓘ")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(SharedString::from(column.display_name.clone())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(arrow)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                    view.click_header(&property, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 一行（`base-row-{i}`；`i` 是 `table.rows` 下标，分组渲染也用它）。
+    fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let Some(row) = self
+            .document
+            .table()
+            .and_then(|table| table.rows.get(index))
+        else {
+            return div().into_any_element();
+        };
+        let mut element = div()
+            .id(format!("base-row-{index}"))
+            .debug_selector(move || format!("base-row-{index}"))
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .border_b(px(1.0))
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                    view.click_row(index, cx);
+                    cx.stop_propagation();
+                }),
+            );
+        for (column_index, cell) in row.cells.iter().enumerate() {
+            // 第一列是文件名（Obsidian 风格：强调色链接）。
+            let color = if column_index == 0 {
+                theme.accent
+            } else {
+                theme.text
+            };
+            element = element.child(
+                div()
+                    .flex_1()
+                    .min_w(px(80.0))
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.0))
+                    .text_color(color)
+                    .child(SharedString::from(cell.display.clone())),
+            );
+        }
+        element.into_any_element()
+    }
+
+    /// 分组标题行（`base-group-{key}`）。
+    fn render_group_header(key: &str) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        div()
+            .id(format!("base-group-{key}"))
+            .debug_selector({
+                let key = key.to_owned();
+                move || format!("base-group-{key}")
+            })
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .bg(theme.surface)
+            .border_b(px(1.0))
+            .border_color(theme.border)
+            .child(SharedString::from(key.to_owned()))
+            .into_any_element()
+    }
+
+    /// 汇总行（`base-summary-{column}`）。
+    fn render_summaries(table: &TableResult) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let mut row = div()
+            .id("base-summary-row")
+            .debug_selector(|| "base-summary-row".to_string())
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .bg(theme.surface_muted)
+            .border_t(px(1.0))
+            .border_color(theme.table_border);
+        for summary in &table.summaries {
+            row = row.child(
+                div()
+                    .id(format!("base-summary-{}", summary.column))
+                    .debug_selector({
+                        let column = summary.column.clone();
+                        move || format!("base-summary-{column}")
+                    })
+                    .flex_1()
+                    .min_w(px(80.0))
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(format!(
+                        "{}: {}",
+                        summary.column, summary.display
+                    ))),
+            );
+        }
+        row.into_any_element()
+    }
+}
+
+impl EventEmitter<BaseEvent> for BaseView {}
+
+impl Render for BaseView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = crate::theme::current_theme();
+        // 源码模式 / 解析失败：只渲染工具条（+ 错误条），高度自适应（shell 在下面叠
+        // 普通编辑器）；表格模式占满正文区（shell 用 `flex_1` 容器包住本视图）。
+        let toolbar_only =
+            self.document.mode() == BaseMode::Source || self.document.error().is_some();
+        let mut root = div()
+            .id("base-view")
+            .debug_selector(|| "base-view".to_string())
+            .flex()
+            .flex_col()
+            .w_full()
+            .when(toolbar_only, |this| this.flex_shrink_0())
+            .when(!toolbar_only, |this| this.h_full())
+            .bg(theme.window_bg)
+            .text_color(theme.text)
+            .child(self.render_toolbar(cx));
+        if self.document.error().is_some() {
+            root = root.child(self.render_error_bar(cx));
+        }
+        if !self.document.warnings().is_empty() {
+            root = root.child(self.render_warnings());
+        }
+        // 源码模式：只渲染工具条（表格由 shell 叠 EditorView）；解析失败同样不渲染表格。
+        if toolbar_only {
+            return root;
+        }
+        root.child(self.render_body(cx))
+    }
+}
+
+/// 排序方向箭头（表头 / 排序面板；`ASC` = `↑`，`DESC` = `↓`）。
+fn sort_arrow(direction: SortDirection) -> &'static str {
+    match direction {
+        SortDirection::Asc => "↑",
+        SortDirection::Desc => "↓",
+    }
+}
+
+/// 未排序时的表头提示箭头（Obsidian 风格「可排序」）。
+const SORT_NONE_ARROW: &str = "⌄";
+
+/// 路径的父目录（`/` 分隔；根笔记返回空串，对齐求值侧 `file.folder`）。
+fn path_parent_folder(path: &str) -> String {
+    path.rsplit_once('/')
+        .map_or_else(String::new, |(folder, _)| folder.to_owned())
+}
+
+/// 标题的扩展名（无 `.` 或点在末尾时返回 `None`，对齐求值侧 `file.ext`）。
+fn title_extension(title: &str) -> Option<String> {
+    title
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_owned())
+        .filter(|ext| !ext.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{px, Context, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use menghunote_bases_core::context::{FixedClock, FixedRng};
+    use menghunote_bases_query::{FilterNode, NotesView, SortDirection, SortSpec, ViewChange};
+    use menghunote_storage::{
+        LinkKindView, LinkRefView, NoteRecordRaw, RawProperty, TagRef, TagSourceView,
+    };
+
+    use super::{
+        BaseEvent, BasePanel, BaseSnapshot, BaseView, FilterCombinator, FilterCondition,
+        FilterOperator,
+    };
+    use crate::bases::model::{BaseDocument, BaseMode};
+
+    const CLOCK: &str = "2026-11-23T08:00:00+08:00";
+    const TODAY: &str = "2026-11-23";
+
+    /// 一个 table 视图（列 + 汇总）。
+    const TABLE: &str = "\
+views:
+  - type: table
+    name: \"书单\"
+    order:
+      - file.name
+      - note.status
+      - note.price
+    summaries:
+      note.price: Sum
+";
+
+    /// 两个视图（按名称 / 按状态）。
+    const TWO_VIEWS: &str = "\
+views:
+  - type: table
+    name: \"按名称\"
+    order:
+      - file.name
+  - type: table
+    name: \"按状态\"
+    order:
+      - note.status
+";
+
+    /// 构造一条 M1 raw 记录（`properties` 为原始 frontmatter 文本）。
+    fn raw(id: &str, title: &str, path: &str, properties: &[(&str, &str)]) -> NoteRecordRaw {
+        NoteRecordRaw {
+            note_id: id.to_owned(),
+            title: title.to_owned(),
+            path: path.to_owned(),
+            body_md: format!("{title} 正文"),
+            properties: properties
+                .iter()
+                .map(|(key, raw_value)| RawProperty {
+                    key: (*key).to_owned(),
+                    raw_value: (*raw_value).to_owned(),
+                    key_range: Default::default(),
+                    value_range: Default::default(),
+                    line_range: Default::default(),
+                })
+                .collect(),
+            ..NoteRecordRaw::default()
+        }
+    }
+
+    /// 构造一条带标签/链接的 M1 raw 记录（值选择器候选测试用）。
+    fn raw_with_links(
+        id: &str,
+        title: &str,
+        path: &str,
+        tags: &[&str],
+        links: &[&str],
+        embeds: &[&str],
+        backlinks: &[&str],
+    ) -> NoteRecordRaw {
+        fn link_view(target: &str, kind: LinkKindView) -> LinkRefView {
+            LinkRefView {
+                target: target.to_owned(),
+                to_note_id: None,
+                span: Default::default(),
+                kind,
+            }
+        }
+        let mut record = raw(id, title, path, &[]);
+        record.tags = tags
+            .iter()
+            .map(|name| TagRef {
+                name: (*name).to_owned(),
+                span: Default::default(),
+                source: TagSourceView::Crdt,
+            })
+            .collect();
+        record.links = links
+            .iter()
+            .map(|target| link_view(target, LinkKindView::Wiki))
+            .collect();
+        record.embeds = embeds
+            .iter()
+            .map(|target| link_view(target, LinkKindView::Embed))
+            .collect();
+        record.backlinks = backlinks
+            .iter()
+            .map(|target| link_view(target, LinkKindView::Wiki))
+            .collect();
+        record
+    }
+
+    /// 值选择器候选夹具：标题 / 路径（含根）/ 扩展名（标题带 `.md`）/ 标签 / 链接。
+    fn picker_notes() -> NotesView {
+        NotesView::from_raw(vec![
+            raw_with_links(
+                "n1",
+                "Alpha",
+                "books/Alpha",
+                &["a", "shared"],
+                &["Beta"],
+                &["封面.png"],
+                &["Index"],
+            ),
+            raw_with_links(
+                "n2",
+                "Beta.md",
+                "books/Beta.md",
+                &["shared"],
+                &["Alpha"],
+                &[],
+                &[],
+            ),
+            raw_with_links("n3", "Gamma", "Gamma", &[], &[], &[], &[]),
+        ])
+    }
+
+    /// 两本书 + 一个 `.base` 文档（`.base` 不进行源）。
+    fn books() -> NotesView {
+        NotesView::from_raw(vec![
+            raw(
+                "n1",
+                "Alpha",
+                "books/Alpha",
+                &[("status", "\"Done\""), ("price", "12.5")],
+            ),
+            raw(
+                "n2",
+                "Beta",
+                "books/Beta",
+                &[("status", "\"Todo\""), ("price", "8")],
+            ),
+            raw("base", "Books.base", "books/Books.base", &[]),
+        ])
+    }
+
+    /// 用内联 YAML + 固定时钟装配文档（`body_seq = 7`）。
+    fn document(source: &str) -> BaseDocument {
+        document_at(source, 0)
+    }
+
+    /// 用内联 YAML + 指定视图下标装配文档（`body_seq = 7`）。
+    fn document_at(source: &str, view_index: usize) -> BaseDocument {
+        let clock = FixedClock::new(CLOCK, TODAY);
+        let mut rng = FixedRng;
+        BaseDocument::load(
+            source.to_owned(),
+            books(),
+            None,
+            7,
+            view_index,
+            &clock,
+            &mut rng,
+        )
+    }
+
+    /// 用内联 YAML + 指定笔记集合装配文档（值选择器候选用）。
+    fn document_with_notes(source: &str, notes: NotesView) -> BaseDocument {
+        let clock = FixedClock::new(CLOCK, TODAY);
+        let mut rng = FixedRng;
+        BaseDocument::load(source.to_owned(), notes, None, 7, 0, &clock, &mut rng)
+    }
+
+    /// 独立挂载视图（无 shell；只验证视图自身行为）。
+    fn mount<'a>(
+        cx: &'a mut TestAppContext,
+        source: &str,
+    ) -> (Entity<BaseView>, &'a mut VisualTestContext) {
+        cx.add_window_view(move |_window, cx| BaseView::new(document(source), cx))
+    }
+
+    /// 用已装配的文档独立挂载视图（自定义笔记集合用）。
+    fn mount_document(
+        cx: &mut TestAppContext,
+        document: BaseDocument,
+    ) -> (Entity<BaseView>, &mut VisualTestContext) {
+        cx.add_window_view(move |_window, cx| BaseView::new(document, cx))
+    }
+
+    /// 更新视图状态（`VisualTestContext` 没有直接的 `Entity::update` 入口）。
+    fn update_view<R>(
+        cx: &mut VisualTestContext,
+        view: &Entity<BaseView>,
+        f: impl FnOnce(&mut BaseView, &mut Context<BaseView>) -> R,
+    ) -> R {
+        cx.update(|_window, app| view.update(app, f))
+    }
+
+    /// 订阅视图事件（订阅必须由调用方持有，否则立即失效）。
+    fn subscribe(
+        cx: &mut VisualTestContext,
+        view: &Entity<BaseView>,
+    ) -> (Rc<RefCell<Vec<BaseEvent>>>, gpui::Subscription) {
+        let events: Rc<RefCell<Vec<BaseEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&events);
+        let subscription = cx.update(|_window, app| {
+            app.subscribe(view, move |_view, event: &BaseEvent, _app| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+        (events, subscription)
+    }
+
+    /// 视图快照（headless 断言用）。
+    fn view_snapshot(cx: &VisualTestContext, view: &Entity<BaseView>) -> BaseSnapshot {
+        cx.read(|app| view.read(app).snapshot())
+    }
+
+    /// 把 `sort` 写回预览应用到视图（模拟 shell 的写回 + 重建）。
+    fn apply_sort(cx: &mut VisualTestContext, view: &Entity<BaseView>, sort: Vec<SortSpec>) {
+        let preview = cx.read(|app| {
+            let document = view.read(app).document();
+            let plan = document.plan_sort(sort.clone()).expect("写回计划");
+            document
+                .preview_writeback(&plan, &ViewChange::Sort(sort))
+                .expect("预览必须通过门禁")
+        });
+        update_view(cx, view, |view, cx| {
+            view.replace_document(document(&preview), cx)
+        });
+    }
+
+    /// 把表头 cycle 出来的排序写回预览应用到视图。
+    fn apply_sort_writeback(cx: &mut VisualTestContext, view: &Entity<BaseView>, property: &str) {
+        let preview = cx.read(|app| {
+            let document = view.read(app).document();
+            let sort = document.cycle_sort(property).expect("有视图时返回新排序");
+            let plan = document.plan_sort(sort.clone()).expect("写回计划");
+            document
+                .preview_writeback(&plan, &ViewChange::Sort(sort))
+                .expect("预览必须通过门禁")
+        });
+        update_view(cx, view, |view, cx| {
+            view.replace_document(document(&preview), cx)
+        });
+    }
+
+    /// 把 `order` 写回预览应用到视图（模拟 shell 的写回 + 重建）。
+    fn apply_order(cx: &mut VisualTestContext, view: &Entity<BaseView>, order: Vec<String>) {
+        let preview = cx.read(|app| {
+            let document = view.read(app).document();
+            let plan = document.plan_order(order.clone()).expect("写回计划");
+            document
+                .preview_writeback(&plan, &ViewChange::Order(order))
+                .expect("预览必须通过门禁")
+        });
+        update_view(cx, view, |view, cx| {
+            view.replace_document(document(&preview), cx)
+        });
+    }
+
+    /// 把 `filters` 写回预览应用到视图（模拟 shell 的写回 + 重建）。
+    fn apply_filters_writeback(
+        cx: &mut VisualTestContext,
+        view: &Entity<BaseView>,
+        statements: Vec<String>,
+    ) {
+        let preview = cx.read(|app| {
+            let document = view.read(app).document();
+            let node = document.filter_node_from_statements(statements);
+            let plan = document.plan_filters(node.clone()).expect("写回计划");
+            document
+                .preview_writeback(&plan, &ViewChange::Filters(node))
+                .expect("预览必须通过门禁")
+        });
+        update_view(cx, view, |view, cx| {
+            view.replace_document(document(&preview), cx)
+        });
+    }
+
+    /// 把任意 `filters` 节点写回预览应用到视图（组合器 / 空值判定用）。
+    fn apply_filters_node(
+        cx: &mut VisualTestContext,
+        view: &Entity<BaseView>,
+        node: Option<FilterNode>,
+    ) {
+        let preview = cx.read(|app| {
+            let document = view.read(app).document();
+            let plan = document.plan_filters(node.clone()).expect("写回计划");
+            document
+                .preview_writeback(&plan, &ViewChange::Filters(node))
+                .expect("预览必须通过门禁")
+        });
+        update_view(cx, view, |view, cx| {
+            view.replace_document(document(&preview), cx)
+        });
+    }
+
+    #[test]
+    fn sort_arrow_maps_directions() {
+        assert_eq!(super::sort_arrow(SortDirection::Asc), "↑");
+        assert_eq!(super::sort_arrow(SortDirection::Desc), "↓");
+        assert_eq!(super::SORT_NONE_ARROW, "⌄");
+    }
+
+    #[gpui::test]
+    fn snapshot_reports_columns_rows_and_summaries(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.mode, BaseMode::Table, "默认表格视图");
+        assert!(snapshot.error.is_none());
+        assert!(snapshot.warnings.is_empty());
+        assert_eq!(snapshot.view_tabs, vec!["书单".to_owned()]);
+        assert_eq!(snapshot.active_view, 0);
+        assert_eq!(
+            snapshot.columns,
+            vec!["name".to_owned(), "status".to_owned(), "price".to_owned()],
+            "列展示名去掉 file./note. 前缀"
+        );
+        assert_eq!(snapshot.rows.len(), 2, ".base 自身不进行源");
+        assert_eq!(
+            snapshot.rows[0],
+            vec!["Alpha".to_owned(), "Done".to_owned(), "12.5".to_owned()]
+        );
+        assert_eq!(
+            snapshot.rows[1],
+            vec!["Beta".to_owned(), "Todo".to_owned(), "8".to_owned()]
+        );
+        assert_eq!(snapshot.summaries.len(), 1);
+        assert_eq!(snapshot.summaries[0].0, "note.price");
+        assert_eq!(snapshot.summaries[0].1, "20.5", "Sum(12.5, 8)");
+        assert!(!snapshot.kanban_deferred);
+        assert!(snapshot.unsupported.is_none());
+        assert!(snapshot.filter_chips.is_empty());
+        assert!(snapshot.sort.is_empty());
+        // task-10 新增字段。
+        assert_eq!(snapshot.result_count, 2, "结果计数 = 可见行数");
+        assert!(snapshot.search.is_empty(), "默认无搜索词");
+        assert!(snapshot.group_by.is_none(), "默认不分组");
+        assert_eq!(
+            snapshot.order,
+            vec![
+                "file.name".to_owned(),
+                "note.status".to_owned(),
+                "note.price".to_owned()
+            ],
+            "列顺序来自 view.order"
+        );
+        assert!(snapshot.panel.is_none(), "默认无展开面板");
+    }
+
+    #[gpui::test]
+    fn toolbar_renders_all_actions_and_result_count(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+        for selector in [
+            "base-toolbar",
+            "base-view-selector",
+            "base-result-count",
+            "base-action-sort",
+            "base-action-group",
+            "base-action-filter",
+            "base-action-properties",
+            "base-action-search",
+            "base-action-new-note",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "工具条缺少 {selector}");
+        }
+        assert!(cx.debug_bounds("base-panel-sort").is_none(), "默认无面板");
+        let _ = view;
+    }
+
+    #[gpui::test]
+    fn view_selector_opens_view_panel_and_switches_view(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-view").is_some(), "视图面板展开");
+        assert!(cx.debug_bounds("base-tab-0").is_some());
+        assert!(cx.debug_bounds("base-tab-1").is_some());
+        assert!(
+            cx.debug_bounds("base-source-toggle").is_some(),
+            "视图面板含「编辑源码」"
+        );
+
+        update_view(cx, &view, |view, cx| view.click_view_tab(1, cx));
+        assert_eq!(events.borrow().as_slice(), &[BaseEvent::SwitchView(1)]);
+        // 模拟 shell 切换视图（重建文档）。
+        update_view(cx, &view, |view, cx| {
+            view.replace_document(document_at(TWO_VIEWS, 1), cx)
+        });
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.active_view, 1);
+        assert_eq!(snapshot.columns, vec!["status".to_owned()]);
+        assert!(snapshot.panel.is_none(), "切换视图后收起面板");
+    }
+
+    #[gpui::test]
+    fn header_click_cycles_sort_and_emits_write_back(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    name: \"书单\"
+    sort:
+      - property: note.price
+        direction: ASC
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+
+        // ASC → DESC。
+        update_view(cx, &view, |view, cx| view.click_header("note.price", cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+                expected_body_seq,
+            } => {
+                assert_eq!(*expected_body_seq, 7, "写回带当前 body_seq");
+                assert_eq!(
+                    sort,
+                    &vec![SortSpec {
+                        property: "note.price".to_owned(),
+                        direction: SortDirection::Desc,
+                    }]
+                );
+            }
+            other => panic!("期望 WriteBack(Sort)，实际 {other:?}"),
+        }
+
+        // DESC → 无（移除该键）。
+        apply_sort_writeback(cx, &view, "note.price");
+        update_view(cx, &view, |view, cx| view.click_header("note.price", cx));
+        match &events.borrow()[1] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+                ..
+            } => assert!(sort.is_empty(), "DESC 再点 = 移除排序：{sort:?}"),
+            other => panic!("期望 WriteBack(Sort)，实际 {other:?}"),
+        }
+
+        // 无该属性 → 单键 ASC。
+        apply_sort_writeback(cx, &view, "note.price");
+        update_view(cx, &view, |view, cx| view.click_header("note.price", cx));
+        match &events.borrow()[2] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+                ..
+            } => {
+                assert_eq!(sort.len(), 1);
+                assert_eq!(sort[0].direction, SortDirection::Asc);
+            }
+            other => panic!("期望 WriteBack(Sort)，实际 {other:?}"),
+        }
+        assert_eq!(events.borrow().len(), 3);
+    }
+
+    #[gpui::test]
+    fn header_click_without_config_emits_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, "views: 42\n");
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.click_header("note.price", cx));
+        assert!(events.borrow().is_empty(), "解析失败不可写回");
+    }
+
+    #[gpui::test]
+    fn header_renders_info_icon_and_sort_arrow(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    sort:
+      - property: note.price
+        direction: DESC
+    order:
+      - file.name
+      - note.price
+";
+        let (view, cx) = mount(cx, source);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-header-row").is_some());
+        assert!(
+            cx.debug_bounds("base-header-file.name").is_some(),
+            "表头单元格 selector 带属性名"
+        );
+        assert!(
+            cx.debug_bounds("base-header-info-file.name").is_some(),
+            "ⓘ 信息图标 selector 带属性名"
+        );
+        assert!(cx.debug_bounds("base-header-info-note.price").is_some());
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(
+            snapshot.sort,
+            vec![("note.price".to_owned(), SortDirection::Desc)],
+            "箭头方向来自 sort"
+        );
+    }
+
+    #[gpui::test]
+    fn view_tab_click_emits_switch_view(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.click_view_tab(1, cx));
+        assert_eq!(events.borrow().as_slice(), &[BaseEvent::SwitchView(1)]);
+        update_view(cx, &view, |view, cx| view.click_view_tab(9, cx));
+        assert_eq!(events.borrow().len(), 1, "越界不发事件");
+        assert_eq!(
+            view_snapshot(cx, &view).view_tabs,
+            vec!["按名称".to_owned(), "按状态".to_owned()]
+        );
+    }
+
+    #[gpui::test]
+    fn row_click_emits_open_note(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.click_row(0, cx));
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::OpenNote {
+                note_id: "n1".to_owned()
+            }]
+        );
+        update_view(cx, &view, |view, cx| view.click_row(99, cx));
+        assert_eq!(events.borrow().len(), 1, "越界不发事件");
+    }
+
+    #[gpui::test]
+    fn new_note_button_emits_new_note(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.click_new_note(cx));
+        assert_eq!(events.borrow().as_slice(), &[BaseEvent::NewNote]);
+        // 新建不发写回（不碰正文）。
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .all(|event| !matches!(event, BaseEvent::WriteBack { .. })),
+            "新建不写回"
+        );
+    }
+
+    #[gpui::test]
+    fn source_toggle_emits_set_mode_and_updates_snapshot(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.click_source_toggle(cx));
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[BaseEvent::SetMode(BaseMode::Source)]
+        );
+        assert_eq!(view_snapshot(cx, &view).mode, BaseMode::Source);
+        update_view(cx, &view, |view, cx| view.click_source_toggle(cx));
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                BaseEvent::SetMode(BaseMode::Source),
+                BaseEvent::SetMode(BaseMode::Table)
+            ]
+        );
+        assert_eq!(view_snapshot(cx, &view).mode, BaseMode::Table);
+    }
+
+    #[gpui::test]
+    fn sort_panel_direction_toggle_emits_write_back(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.add_sort("note.price", cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+                expected_body_seq,
+            } => {
+                assert_eq!(*expected_body_seq, 7);
+                assert_eq!(
+                    sort,
+                    &vec![SortSpec {
+                        property: "note.price".to_owned(),
+                        direction: SortDirection::Asc,
+                    }]
+                );
+            }
+            other => panic!("期望 WriteBack(Sort)，实际 {other:?}"),
+        }
+
+        // 应用写回后切方向：ASC → DESC。
+        apply_sort(
+            cx,
+            &view,
+            vec![SortSpec {
+                property: "note.price".to_owned(),
+                direction: SortDirection::Asc,
+            }],
+        );
+        update_view(cx, &view, |view, cx| {
+            view.click_sort_direction("note.price", cx)
+        });
+        match &events.borrow()[1] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+                ..
+            } => assert_eq!(sort[0].direction, SortDirection::Desc),
+            other => panic!("期望 WriteBack(Sort)，实际 {other:?}"),
+        }
+
+        // 未知属性：不发事件。
+        update_view(cx, &view, |view, cx| {
+            view.click_sort_direction("note.missing", cx)
+        });
+        assert_eq!(events.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn sort_panel_remove_and_clear_emit_write_back(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        apply_sort(
+            cx,
+            &view,
+            vec![
+                SortSpec {
+                    property: "note.price".to_owned(),
+                    direction: SortDirection::Asc,
+                },
+                SortSpec {
+                    property: "file.name".to_owned(),
+                    direction: SortDirection::Desc,
+                },
+            ],
+        );
+        update_view(cx, &view, |view, cx| view.remove_sort("note.price", cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(sort),
+                ..
+            } => {
+                assert_eq!(sort.len(), 1);
+                assert_eq!(sort[0].property, "file.name");
+            }
+            other => panic!("期望 WriteBack(Sort)，实际 {other:?}"),
+        }
+
+        // 移除不存在的属性：不发事件。
+        update_view(cx, &view, |view, cx| view.remove_sort("note.missing", cx));
+        assert_eq!(events.borrow().len(), 1);
+
+        // 清除全部排序。
+        update_view(cx, &view, |view, cx| view.clear_sort(cx));
+        assert_eq!(
+            events.borrow()[1],
+            BaseEvent::WriteBack {
+                change: ViewChange::Sort(Vec::new()),
+                expected_body_seq: 7,
+            }
+        );
+
+        // 空排序时清除：不发事件。
+        apply_sort(cx, &view, Vec::new());
+        update_view(cx, &view, |view, cx| view.clear_sort(cx));
+        assert_eq!(events.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn sort_panel_add_rejects_duplicates_and_blank(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.add_sort("  ", cx));
+        assert!(events.borrow().is_empty(), "空属性不发事件");
+        update_view(cx, &view, |view, cx| view.add_sort("note.price", cx));
+        assert_eq!(events.borrow().len(), 1);
+        apply_sort(
+            cx,
+            &view,
+            vec![SortSpec {
+                property: "note.price".to_owned(),
+                direction: SortDirection::Asc,
+            }],
+        );
+        update_view(cx, &view, |view, cx| view.add_sort("note.price", cx));
+        assert_eq!(events.borrow().len(), 1, "重复属性不发事件");
+    }
+
+    #[gpui::test]
+    fn sort_panel_renders_rows_and_input(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    sort:
+      - property: note.price
+        direction: ASC
+    order:
+      - file.name
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::Sort, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-sort").is_some());
+        assert!(cx.debug_bounds("base-sort-row-note.price").is_some());
+        assert!(
+            cx.debug_bounds("base-sort-direction-note.price").is_some(),
+            "方向切换按钮"
+        );
+        assert!(
+            cx.debug_bounds("base-sort-remove-note.price").is_some(),
+            "删除按钮"
+        );
+        assert!(cx.debug_bounds("base-sort-add").is_some(), "添加输入入口");
+        assert!(cx.debug_bounds("base-sort-clear").is_some(), "清除按钮");
+    }
+
+    #[gpui::test]
+    fn properties_panel_move_and_remove_emit_write_back(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+
+        // 上移：file.name 与 note.status 交换。
+        update_view(cx, &view, |view, cx| view.move_column(1, -1, cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Order(order),
+                expected_body_seq,
+            } => {
+                assert_eq!(*expected_body_seq, 7);
+                assert_eq!(
+                    order,
+                    &vec![
+                        "note.status".to_owned(),
+                        "file.name".to_owned(),
+                        "note.price".to_owned()
+                    ]
+                );
+            }
+            other => panic!("期望 WriteBack(Order)，实际 {other:?}"),
+        }
+
+        // 应用写回后下移：note.status 回到第 2 位。
+        apply_order(
+            cx,
+            &view,
+            vec![
+                "note.status".to_owned(),
+                "file.name".to_owned(),
+                "note.price".to_owned(),
+            ],
+        );
+        update_view(cx, &view, |view, cx| view.move_column(0, 1, cx));
+        match &events.borrow()[1] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Order(order),
+                ..
+            } => assert_eq!(
+                order,
+                &vec![
+                    "file.name".to_owned(),
+                    "note.status".to_owned(),
+                    "note.price".to_owned()
+                ]
+            ),
+            other => panic!("期望 WriteBack(Order)，实际 {other:?}"),
+        }
+
+        // 越界不发事件。
+        update_view(cx, &view, |view, cx| view.move_column(9, 1, cx));
+        update_view(cx, &view, |view, cx| view.move_column(0, -1, cx));
+        update_view(cx, &view, |view, cx| view.move_column(2, 1, cx));
+        assert_eq!(events.borrow().len(), 2);
+
+        // 应用第二次写回后删除第 1 列（note.status）。
+        apply_order(
+            cx,
+            &view,
+            vec![
+                "file.name".to_owned(),
+                "note.status".to_owned(),
+                "note.price".to_owned(),
+            ],
+        );
+        update_view(cx, &view, |view, cx| view.remove_column(1, cx));
+        match &events.borrow()[2] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Order(order),
+                ..
+            } => assert_eq!(
+                order,
+                &vec!["file.name".to_owned(), "note.price".to_owned()]
+            ),
+            other => panic!("期望 WriteBack(Order)，实际 {other:?}"),
+        }
+        update_view(cx, &view, |view, cx| view.remove_column(9, cx));
+        assert_eq!(events.borrow().len(), 3, "越界删除不发事件");
+    }
+
+    #[gpui::test]
+    fn properties_panel_add_column_emits_write_back(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.add_column("  note.title  ".to_owned(), cx)
+        });
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Order(order),
+                ..
+            } => {
+                assert_eq!(order.len(), 4);
+                assert_eq!(order[3], "note.title", "追加到末尾并 trim");
+            }
+            other => panic!("期望 WriteBack(Order)，实际 {other:?}"),
+        }
+        // 空 / 重复不发事件。
+        update_view(cx, &view, |view, cx| view.add_column("   ".to_owned(), cx));
+        update_view(cx, &view, |view, cx| {
+            view.add_column("file.name".to_owned(), cx)
+        });
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn properties_panel_renders_rows_and_input(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Properties, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-properties").is_some());
+        assert!(cx.debug_bounds("base-order-row-0").is_some());
+        assert!(cx.debug_bounds("base-order-row-2").is_some());
+        assert!(cx.debug_bounds("base-order-up-0").is_some());
+        assert!(cx.debug_bounds("base-order-down-0").is_some());
+        assert!(cx.debug_bounds("base-order-remove-0").is_some());
+        assert!(cx.debug_bounds("base-order-add").is_some());
+    }
+
+    #[gpui::test]
+    fn search_filters_rows_and_clear_restores(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        assert_eq!(view_snapshot(cx, &view).result_count, 2);
+
+        update_view(cx, &view, |view, cx| view.set_search("beta".to_owned(), cx));
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.result_count, 1, "大小写不敏感命中 Beta");
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0][0], "Beta");
+        assert_eq!(snapshot.search, "beta");
+        assert!(events.borrow().is_empty(), "搜索不写回");
+
+        // 无命中 → 空态（工具条仍在）。
+        update_view(cx, &view, |view, cx| {
+            view.set_search("不存在的笔记".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view_snapshot(cx, &view).result_count, 0);
+        assert!(cx.debug_bounds("base-empty").is_some());
+        assert!(cx.debug_bounds("base-toolbar").is_some());
+
+        // 清除恢复全部行。
+        update_view(cx, &view, |view, cx| view.clear_search(cx));
+        cx.run_until_parked();
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.result_count, 2);
+        assert!(snapshot.search.is_empty());
+        assert!(events.borrow().is_empty(), "清除搜索也不写回");
+    }
+
+    #[gpui::test]
+    fn search_panel_renders_input_and_clear(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Search, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-search").is_some());
+        assert!(cx.debug_bounds("base-search-input").is_some());
+        assert!(cx.debug_bounds("base-search-clear").is_some());
+    }
+
+    #[gpui::test]
+    fn group_panel_shows_group_by_read_only_hint(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    groupBy:
+      property: note.status
+      direction: DESC
+    order:
+      - file.name
+      - note.status
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Group, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-group").is_some());
+        assert_eq!(
+            view_snapshot(cx, &view).group_by,
+            Some(("note.status".to_owned(), SortDirection::Desc))
+        );
+        // 未分组视图也能打开（显示「未分组」）。
+        let (plain, cx) = mount(cx, TABLE);
+        update_view(cx, &plain, |view, cx| {
+            view.toggle_panel(BasePanel::Group, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-group").is_some());
+        assert!(view_snapshot(cx, &plain).group_by.is_none());
+    }
+
+    #[gpui::test]
+    fn panels_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::Sort, cx));
+        cx.run_until_parked();
+        assert_eq!(view_snapshot(cx, &view).panel, Some(BasePanel::Sort));
+        assert!(cx.debug_bounds("base-panel-sort").is_some());
+
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Properties, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view_snapshot(cx, &view).panel, Some(BasePanel::Properties));
+        assert!(
+            cx.debug_bounds("base-panel-sort").is_none(),
+            "同时只开一个面板"
+        );
+        assert!(cx.debug_bounds("base-panel-properties").is_some());
+
+        // 再点同一动作：收起。
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Properties, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view_snapshot(cx, &view).panel, None);
+        assert!(cx.debug_bounds("base-panel-properties").is_none());
+    }
+
+    #[gpui::test]
+    fn filter_chips_add_and_remove_emit_write_back(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    name: \"筛选\"
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+
+        update_view(cx, &view, |view, cx| {
+            view.add_filter("file.hasTag(\"book\")".to_owned(), cx);
+        });
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                expected_body_seq,
+            } => {
+                assert_eq!(*expected_body_seq, 7);
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    FilterNode::Stmt { source, .. } => {
+                        assert_eq!(source, "file.hasTag(\"book\")");
+                    }
+                    other => panic!("期望 Stmt，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+
+        // 应用写回后再追加一条：chips 变成两条。
+        apply_filters_writeback(cx, &view, vec!["file.hasTag(\"book\")".to_owned()]);
+        update_view(cx, &view, |view, cx| {
+            view.add_filter("note.price > 2".to_owned(), cx)
+        });
+        assert_eq!(
+            view_snapshot(cx, &view).filter_chips.len(),
+            1,
+            "视图未应用写回前仍是旧 chips"
+        );
+        match &events.borrow()[1] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => {
+                assert_eq!(items.len(), 2, "追加到 and 列表末尾");
+                match &items[1] {
+                    FilterNode::Stmt { source, .. } => assert_eq!(source, "note.price > 2"),
+                    other => panic!("期望 Stmt，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+
+        // 删除第 0 条 → 只剩一条。
+        apply_filters_writeback(
+            cx,
+            &view,
+            vec![
+                "file.hasTag(\"book\")".to_owned(),
+                "note.price > 2".to_owned(),
+            ],
+        );
+        update_view(cx, &view, |view, cx| view.remove_filter(0, cx));
+        match &events.borrow()[2] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => {
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    FilterNode::Stmt { source, .. } => assert_eq!(source, "note.price > 2"),
+                    other => panic!("期望 Stmt，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+
+        // 删空 → Filters(None)（删除整个字段）。
+        apply_filters_writeback(cx, &view, vec!["note.price > 2".to_owned()]);
+        update_view(cx, &view, |view, cx| view.remove_filter(0, cx));
+        assert_eq!(
+            events.borrow()[3],
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(None),
+                expected_body_seq: 7,
+            }
+        );
+        // 越界 / 空语句不发事件。
+        update_view(cx, &view, |view, cx| view.remove_filter(9, cx));
+        update_view(cx, &view, |view, cx| view.add_filter("   ".to_owned(), cx));
+        assert_eq!(events.borrow().len(), 4);
+    }
+
+    #[gpui::test]
+    fn filter_draft_commit_adds_statement(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_draft("  note.status == \"Done\"  ".to_owned(), cx);
+        });
+        update_view(cx, &view, |view, cx| view.commit_filter_draft(cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => match &items[0] {
+                FilterNode::Stmt { source, .. } => assert_eq!(source, "note.status == \"Done\""),
+                other => panic!("期望 Stmt，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        // 空白草稿不提交。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_draft("   ".to_owned(), cx)
+        });
+        update_view(cx, &view, |view, cx| view.commit_filter_draft(cx));
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn filter_panel_renders_condition_rows_and_add_entry(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.folder == \"00_Inbox\"'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-panel-filter").is_some());
+        assert!(cx.debug_bounds("base-filter-combinator").is_some());
+        assert!(cx.debug_bounds("base-filter-condition-0").is_some());
+        assert!(cx.debug_bounds("base-filter-property-0").is_some());
+        assert!(cx.debug_bounds("base-filter-operator-0").is_some());
+        assert!(cx.debug_bounds("base-filter-value-0").is_some());
+        assert!(cx.debug_bounds("base-filter-remove-0").is_some());
+        assert!(cx.debug_bounds("base-filter-add").is_some());
+        // 可解析 → 转成条件行，不再渲染只读 chips。
+        assert!(cx.debug_bounds("base-filter-chip-0").is_none());
+        assert!(cx.debug_bounds("base-filters-read-only").is_none());
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.filter_combinator, FilterCombinator::All);
+        assert_eq!(
+            snapshot.filter_conditions,
+            vec![FilterCondition {
+                property: "file.folder".to_owned(),
+                operator: FilterOperator::Is,
+                value: "00_Inbox".to_owned(),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn unparsable_and_filters_render_read_only_chips(cx: &mut TestAppContext) {
+        // `file.hasTag(...)` 不是 12 种操作符之一 → 只读 chips + 提示，不丢用户内容。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.hasTag(\"book\")'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-chip-0").is_some());
+        assert!(cx.debug_bounds("base-filter-chip-remove-0").is_some());
+        assert!(cx.debug_bounds("base-filters-read-only").is_some());
+        assert!(cx.debug_bounds("base-filter-add").is_none());
+        assert!(cx.debug_bounds("base-filter-condition-0").is_none());
+        let snapshot = view_snapshot(cx, &view);
+        assert!(snapshot.filter_conditions.is_empty());
+        // 只读形态下结构化编辑全部不发事件。
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.add_filter_condition(cx);
+            view.cycle_filter_combinator(cx);
+            view.remove_filter_condition(0, cx);
+        });
+        assert!(events.borrow().is_empty(), "只读形态不发写回");
+    }
+
+    #[gpui::test]
+    fn read_only_filters_hide_add_entry(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      or:
+        - 'file.hasTag(\"a\")'
+        - 'note.price > 1'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filters-read-only").is_some());
+        assert!(
+            cx.debug_bounds("base-filter-add").is_none(),
+            "只读形态无添加入口"
+        );
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.add_filter("note.x > 1".to_owned(), cx)
+        });
+        assert!(events.borrow().is_empty(), "只读形态不发写回");
+    }
+
+    #[gpui::test]
+    fn parse_error_renders_error_bar_with_span(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, "views: 42\n");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-error").is_some(), "错误条必须可见");
+        assert!(
+            cx.debug_bounds("base-toolbar").is_some(),
+            "源码视图仍有工具条"
+        );
+        assert!(
+            cx.debug_bounds("base-header-row").is_none(),
+            "解析失败不渲染表格"
+        );
+        let snapshot = view_snapshot(cx, &view);
+        assert!(snapshot.error.is_some());
+        assert!(snapshot.columns.is_empty());
+        assert_eq!(snapshot.result_count, 0);
+        cx.read(|app| {
+            let error = view.read(app).document().error().expect("错误态");
+            assert!(error.span.is_some(), "配置错误必须带源码区间");
+        });
+    }
+
+    #[gpui::test]
+    fn kanban_view_shows_deferred_empty_state(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: kanban
+    groupBy:
+      property: note.status
+";
+        let (view, cx) = mount(cx, source);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-empty").is_some());
+        assert!(cx.debug_bounds("base-header-row").is_none());
+        let snapshot = view_snapshot(cx, &view);
+        assert!(snapshot.kanban_deferred, "kanban 暂不实现");
+        assert_eq!(snapshot.view_tabs, vec!["kanban".to_owned()]);
+        assert_eq!(
+            snapshot.group_by,
+            Some(("note.status".to_owned(), SortDirection::Asc)),
+            "kanban 的 groupBy 仍可读（配置保留）"
+        );
+    }
+
+    #[gpui::test]
+    fn unsupported_view_shows_type_in_empty_state(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, "views:\n  - type: map\n");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-empty").is_some());
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.unsupported.as_deref(), Some("map"));
+        assert!(snapshot.rows.is_empty());
+    }
+
+    #[gpui::test]
+    fn empty_views_and_no_rows_show_empty_states(cx: &mut TestAppContext) {
+        // 无 views。
+        let (view, cx) = mount(cx, "# 空 .base\n");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-empty").is_some());
+        assert!(view_snapshot(cx, &view).view_tabs.is_empty());
+
+        // 有视图但被 limit 截断到 0 行。
+        let (view, cx) = mount(cx, "views:\n  - type: table\n    limit: 0\n");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-empty").is_some());
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.view_tabs.len(), 1);
+        assert!(snapshot.rows.is_empty());
+        assert_eq!(snapshot.result_count, 0);
+    }
+
+    #[gpui::test]
+    fn warnings_are_exposed_and_rendered(cx: &mut TestAppContext) {
+        // `and` / `or` 并存：宽松取 `and` + U-08 警告（§6.3-C）。
+        let source = "\
+filters:
+  and:
+    - 'file.hasTag(\"book\")'
+  or:
+    - 'note.price > 10'
+views:
+  - type: table
+    order:
+      - file.name
+";
+        let (view, cx) = mount(cx, source);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-warnings").is_some(), "警告条必须可见");
+        assert!(cx.debug_bounds("base-warning-0").is_some());
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.warnings.len(), 1);
+        assert!(
+            snapshot.warnings[0].contains("同时包含"),
+            "U-08 并存警告：{:?}",
+            snapshot.warnings
+        );
+    }
+
+    #[gpui::test]
+    fn chinese_and_emoji_titles_render_without_panic(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    name: \"📚 书单\"
+    order:
+      - file.name
+      - note.价格
+";
+        let notes = NotesView::from_raw(vec![
+            raw("n1", "中文笔记 📚", "中文/笔记", &[("价格", "42")]),
+            raw("base", "书单.base", "书单.base", &[]),
+        ]);
+        let clock = FixedClock::new(CLOCK, TODAY);
+        let mut rng = FixedRng;
+        let document = BaseDocument::load(source.to_owned(), notes, None, 3, 0, &clock, &mut rng);
+        let (view, cx) = mount_document(cx, document);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view").is_some());
+        assert!(cx.debug_bounds("base-toolbar").is_some());
+        assert!(cx.debug_bounds("base-view-selector").is_some());
+        assert!(cx.debug_bounds("base-result-count").is_some());
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.view_tabs, vec!["📚 书单".to_owned()]);
+        assert_eq!(snapshot.columns, vec!["name".to_owned(), "价格".to_owned()]);
+        assert_eq!(snapshot.rows[0][0], "中文笔记 📚");
+        assert_eq!(snapshot.rows[0][1], "42");
+        // 中文搜索也不 panic。
+        update_view(cx, &view, |view, cx| view.set_search("中文".to_owned(), cx));
+        assert_eq!(view_snapshot(cx, &view).result_count, 1);
+    }
+
+    #[gpui::test]
+    fn source_mode_renders_toolbar_only(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-header-row").is_some(),
+            "表格模式有表头"
+        );
+        update_view(cx, &view, |view, cx| view.set_mode(BaseMode::Source, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-toolbar").is_some(),
+            "源码模式保留工具条"
+        );
+        assert!(
+            cx.debug_bounds("base-header-row").is_none(),
+            "源码模式不渲染表格（由 shell 叠编辑器）"
+        );
+        // 「编辑源码」在 View 面板内（Obsidian 风格视图菜单）。
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-source-toggle").is_some());
+    }
+
+    #[gpui::test]
+    fn grouped_table_renders_group_headers_and_summaries(cx: &mut TestAppContext) {
+        // `summaries` 只对 `order` 里的列求值（引擎口径），因此 `note.price` 必须在列里。
+        let source = "\
+views:
+  - type: table
+    groupBy:
+      property: note.status
+    order:
+      - file.name
+      - note.status
+      - note.price
+    summaries:
+      note.price: Sum
+";
+        let (view, cx) = mount(cx, source);
+        cx.run_until_parked();
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.groups.len(), 2, "按状态分两组：{snapshot:?}");
+        assert_eq!(snapshot.summaries.len(), 1);
+        assert_eq!(snapshot.summaries[0].0, "note.price");
+        assert_eq!(snapshot.summaries[0].1, "20.5", "Sum(12.5, 8)");
+        assert!(cx.debug_bounds("base-summary-row").is_some());
+        assert!(cx.debug_bounds("base-row-0").is_some());
+        assert!(cx.debug_bounds("base-header-file.name").is_some());
+
+        // 搜索过滤掉一组时，该组标题不渲染。
+        update_view(cx, &view, |view, cx| {
+            view.set_search("Alpha".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.result_count, 1);
+        assert_eq!(snapshot.rows.len(), 1);
+    }
+
+    // ==================== 结构化筛选构建器（属性 / 操作符 / 值） ====================
+
+    #[test]
+    fn filter_condition_expression_maps_all_operators() {
+        let cases = [
+            (FilterOperator::Is, "Done", "file.name == \"Done\""),
+            (FilterOperator::IsNot, "Done", "file.name != \"Done\""),
+            (FilterOperator::Contains, "Do", "file.name.contains(\"Do\")"),
+            (
+                FilterOperator::DoesNotContain,
+                "Do",
+                "!file.name.contains(\"Do\")",
+            ),
+            (
+                FilterOperator::StartsWith,
+                "Do",
+                "file.name.startsWith(\"Do\")",
+            ),
+            (FilterOperator::EndsWith, "ne", "file.name.endsWith(\"ne\")"),
+            (FilterOperator::Greater, "2", "file.name > 2"),
+            (FilterOperator::Less, "2", "file.name < 2"),
+            (FilterOperator::GreaterOrEqual, "2", "file.name >= 2"),
+            (FilterOperator::LessOrEqual, "2", "file.name <= 2"),
+            (FilterOperator::IsEmpty, "", "file.name == null"),
+            (FilterOperator::IsNotEmpty, "", "file.name != null"),
+        ];
+        assert_eq!(FilterOperator::ALL.len(), cases.len(), "12 种操作符全覆盖");
+        for (operator, value, expected) in cases {
+            let condition = FilterCondition {
+                property: "file.name".to_owned(),
+                operator,
+                value: value.to_owned(),
+            };
+            assert_eq!(condition.expression(), expected, "{operator:?}");
+        }
+        // 稳定 id 不重复（弹层 selector 用）。
+        let mut ids: Vec<&str> = FilterOperator::ALL
+            .iter()
+            .map(|operator| operator.id())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), FilterOperator::ALL.len());
+    }
+
+    #[test]
+    fn filter_condition_expression_quotes_and_escapes_values() {
+        let expression = |value: &str| {
+            FilterCondition {
+                property: "note.t".to_owned(),
+                operator: FilterOperator::Is,
+                value: value.to_owned(),
+            }
+            .expression()
+        };
+        assert_eq!(expression(""), "note.t == \"\"", "空串");
+        assert_eq!(expression("   "), "note.t == \"\"", "空白按空串");
+        assert_eq!(expression("true"), "note.t == true");
+        assert_eq!(expression("false"), "note.t == false");
+        assert_eq!(expression("null"), "note.t == null");
+        assert_eq!(expression("42"), "note.t == 42", "数字原样");
+        assert_eq!(expression("-3.5"), "note.t == -3.5");
+        assert_eq!(expression("00_Inbox"), "note.t == \"00_Inbox\"");
+        assert_eq!(expression("NaN"), "note.t == \"NaN\"", "非数字加引号");
+        assert_eq!(expression("say \"hi\""), "note.t == \"say \\\"hi\\\"\"");
+        assert_eq!(expression("a\\b"), "note.t == \"a\\\\b\"");
+        assert_eq!(expression("it's"), "note.t == \"it's\"");
+        assert_eq!(expression("中文 😀"), "note.t == \"中文 😀\"");
+        assert_eq!(expression("a\nb"), "note.t == \"a\\nb\"", "换行转义");
+        assert_eq!(expression("a\tb"), "note.t == \"a\\tb\"", "制表符转义");
+    }
+
+    #[gpui::test]
+    fn filter_property_choices_include_file_note_and_formula(cx: &mut TestAppContext) {
+        let source = "\
+formulas:
+  总价: note.price * 2
+properties:
+  status:
+    displayName: 状态
+views:
+  - type: table
+    name: \"属性目录\"
+";
+        let (view, cx) = mount(cx, source);
+        let choices = cx.read(|app| view.read(app).filter_property_choices());
+        let expressions: Vec<&str> = choices.iter().map(|(expr, _)| expr.as_str()).collect();
+        assert_eq!(
+            expressions.len(),
+            15 + 2 + 1,
+            "15 个文件属性 + 2 个笔记属性 + 1 个公式：{expressions:?}"
+        );
+        assert_eq!(
+            &expressions[..15],
+            &[
+                "file.file",
+                "file.name",
+                "file.basename",
+                "file.fullname",
+                "file.path",
+                "file.folder",
+                "file.ext",
+                "file.size",
+                "file.ctime",
+                "file.mtime",
+                "file.tags",
+                "file.links",
+                "file.embeds",
+                "file.backlinks",
+                "file.properties",
+            ],
+            "文件属性固定 15 项"
+        );
+        assert_eq!(
+            &expressions[15..],
+            &["note.price", "note.status", "formula.总价"]
+        );
+        // 标签：文件属性走 i18n，笔记属性优先 displayName，公式用 key。
+        assert_eq!(choices[0].1, "文件");
+        assert_eq!(choices[1].1, "名称");
+        assert_eq!(choices[2].1, "文件名");
+        assert_eq!(choices[14].1, "属性");
+        assert_eq!(choices[15].1, "price");
+        assert_eq!(choices[16].1, "状态");
+        assert_eq!(choices[17].1, "总价");
+    }
+
+    #[gpui::test]
+    fn existing_filters_parse_into_conditions(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      or:
+        - 'file.folder == \"00_Inbox\"'
+        - 'note.price > 2'
+        - 'file.tags.contains(\"a\")'
+        - 'note.status != null'
+";
+        let (view, cx) = mount(cx, source);
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(
+            snapshot.filter_combinator,
+            FilterCombinator::Any,
+            "or → 任一"
+        );
+        assert_eq!(
+            snapshot.filter_conditions,
+            vec![
+                FilterCondition {
+                    property: "file.folder".to_owned(),
+                    operator: FilterOperator::Is,
+                    value: "00_Inbox".to_owned(),
+                },
+                FilterCondition {
+                    property: "note.price".to_owned(),
+                    operator: FilterOperator::Greater,
+                    value: "2".to_owned(),
+                },
+                FilterCondition {
+                    property: "file.tags".to_owned(),
+                    operator: FilterOperator::Contains,
+                    value: "a".to_owned(),
+                },
+                FilterCondition {
+                    property: "note.status".to_owned(),
+                    operator: FilterOperator::IsNotEmpty,
+                    value: String::new(),
+                },
+            ]
+        );
+        assert!(
+            cx.read(|app| view.read(app).document().filter_statements())
+                .is_none(),
+            "or 形态对旧 chips 路径仍是只读（结构化构建器独立工作）"
+        );
+
+        // and + 空值判定 / 比较运算。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == null'
+        - 'file.size >= 1024'
+";
+        let (view, cx) = mount(cx, source);
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.filter_combinator, FilterCombinator::All);
+        assert_eq!(
+            snapshot.filter_conditions[0].operator,
+            FilterOperator::IsEmpty
+        );
+        assert_eq!(snapshot.filter_conditions[0].value, "");
+        assert_eq!(
+            snapshot.filter_conditions[1].operator,
+            FilterOperator::GreaterOrEqual
+        );
+        assert_eq!(snapshot.filter_conditions[1].value, "1024");
+
+        // not → 均不成立。
+        let source = "\
+views:
+  - type: table
+    filters:
+      not:
+        - 'file.ext == \"md\"'
+";
+        let (view, cx) = mount(cx, source);
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.filter_combinator, FilterCombinator::None);
+        assert_eq!(snapshot.filter_conditions.len(), 1);
+        assert_eq!(snapshot.filter_conditions[0].value, "md");
+
+        // 中文属性 key 也能解析（纯解析路径，不依赖笔记集合）。
+        let parsed = super::parse_filter_condition("note.价格 >= 42").expect("中文 key 可解析");
+        assert_eq!(parsed.property, "note.价格");
+        assert_eq!(parsed.operator, FilterOperator::GreaterOrEqual);
+        assert_eq!(parsed.value, "42");
+        // 裸标识符值不是字面量 → 不解析（不猜语义）。
+        assert!(super::parse_filter_condition("note.price > note.other").is_none());
+    }
+
+    #[gpui::test]
+    fn filter_condition_edits_emit_write_back(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    name: \"编辑\"
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+
+        // 添加：默认 file.name / 是 / 空值。
+        update_view(cx, &view, |view, cx| view.add_filter_condition(cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                expected_body_seq,
+            } => {
+                assert_eq!(*expected_body_seq, 7);
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    FilterNode::Stmt { source, .. } => assert_eq!(source, "file.name == \"\""),
+                    other => panic!("期望 Stmt，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+
+        // 改属性 / 操作符 / 值：每次一条 WriteBack，表达式随之变化。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_property(0, "note.status".to_owned(), cx)
+        });
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_operator(0, FilterOperator::Contains, cx)
+        });
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value(0, "  Done  ".to_owned(), cx)
+        });
+        let expressions: Vec<String> = events
+            .borrow()
+            .iter()
+            .map(|event| match event {
+                BaseEvent::WriteBack {
+                    change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                    ..
+                } => match &items[0] {
+                    FilterNode::Stmt { source, .. } => source.clone(),
+                    other => panic!("期望 Stmt，实际 {other:?}"),
+                },
+                other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            expressions,
+            vec![
+                "file.name == \"\"".to_owned(),
+                "note.status == \"\"".to_owned(),
+                "note.status.contains(\"\")".to_owned(),
+                "note.status.contains(\"Done\")".to_owned(),
+            ]
+        );
+
+        // 写回门禁：生成的表达式能通过 plan + preview（YAML 往返语义一致）。
+        let node = cx.read(|app| view.read(app).filter_node());
+        apply_filters_node(cx, &view, node);
+        assert_eq!(
+            view_snapshot(cx, &view).filter_conditions,
+            vec![FilterCondition {
+                property: "note.status".to_owned(),
+                operator: FilterOperator::Contains,
+                value: "Done".to_owned(),
+            }]
+        );
+
+        // 越界 / 空属性不发事件。
+        let before = events.borrow().len();
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_property(9, "note.x".to_owned(), cx);
+            view.set_filter_operator(9, FilterOperator::Less, cx);
+            view.set_filter_value(9, "x".to_owned(), cx);
+            view.set_filter_property(0, "   ".to_owned(), cx);
+        });
+        assert_eq!(events.borrow().len(), before);
+    }
+
+    #[gpui::test]
+    fn filter_combinator_cycle_emits_and_or_not(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'note.price > 2'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        assert_eq!(
+            view_snapshot(cx, &view).filter_combinator,
+            FilterCombinator::All
+        );
+        for expected in [
+            FilterCombinator::Any,
+            FilterCombinator::None,
+            FilterCombinator::All,
+        ] {
+            update_view(cx, &view, |view, cx| view.cycle_filter_combinator(cx));
+            assert_eq!(view_snapshot(cx, &view).filter_combinator, expected);
+        }
+        let kinds: Vec<&'static str> = events
+            .borrow()
+            .iter()
+            .map(|event| match event {
+                BaseEvent::WriteBack {
+                    change: ViewChange::Filters(Some(node)),
+                    ..
+                } => node.kind(),
+                other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, vec!["or", "not", "and"], "All→Any→None→All");
+        // 写回后组合器保持（YAML 往返）。
+        let node = cx.read(|app| view.read(app).filter_node());
+        apply_filters_node(cx, &view, node);
+        assert_eq!(
+            view_snapshot(cx, &view).filter_combinator,
+            FilterCombinator::All
+        );
+        // 没有条件时循环只改状态、不发事件（下次添加条件时一起写回）。
+        let source = "views:\n  - type: table\n";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.cycle_filter_combinator(cx));
+        assert_eq!(
+            view_snapshot(cx, &view).filter_combinator,
+            FilterCombinator::Any
+        );
+        assert!(events.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn filter_condition_remove_and_clear_emit_none(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'note.price > 2'
+        - 'file.tags.contains(\"a\")'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.remove_filter_condition(0, cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => {
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    FilterNode::Stmt { source, .. } => {
+                        assert_eq!(source, "file.tags.contains(\"a\")");
+                    }
+                    other => panic!("期望 Stmt，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        // 删空 → Filters(None)（删除整个字段）。
+        update_view(cx, &view, |view, cx| view.remove_filter_condition(0, cx));
+        assert_eq!(
+            events.borrow()[1],
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(None),
+                expected_body_seq: 7,
+            }
+        );
+        // 越界不发事件。
+        update_view(cx, &view, |view, cx| view.remove_filter_condition(9, cx));
+        assert_eq!(events.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn filter_property_picker_searches_and_selects(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        update_view(cx, &view, |view, cx| {
+            view.toggle_filter_property_picker(0, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-property-picker").is_some());
+        assert!(cx.debug_bounds("base-filter-property-search").is_some());
+        assert!(cx
+            .debug_bounds("base-filter-property-option-file.name")
+            .is_some());
+        assert!(cx
+            .debug_bounds("base-filter-property-option-note.price")
+            .is_some());
+
+        // 搜索过滤：标签 / 表达式都参与匹配。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_property_search("pri".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx
+            .debug_bounds("base-filter-property-option-file.name")
+            .is_none());
+        assert!(cx
+            .debug_bounds("base-filter-property-option-note.price")
+            .is_some());
+
+        // 选中 → 收起弹层并发写回。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_property(0, "note.price".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-property-picker").is_none());
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => match &items[0] {
+                FilterNode::Stmt { source, .. } => {
+                    assert_eq!(source, "note.price == \"x\"");
+                }
+                other => panic!("期望 Stmt，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        };
+    }
+
+    #[gpui::test]
+    fn filter_operator_picker_lists_and_selects(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        update_view(cx, &view, |view, cx| {
+            view.toggle_filter_operator_picker(0, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-operator-picker").is_some());
+        for selector in [
+            "base-filter-operator-option-is",
+            "base-filter-operator-option-contains",
+            "base-filter-operator-option-greater_or_equal",
+            "base-filter-operator-option-is_empty",
+            "base-filter-operator-option-is_not_empty",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "缺少 {selector}");
+        }
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_operator(0, FilterOperator::Contains, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-operator-picker").is_none());
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => match &items[0] {
+                FilterNode::Stmt { source, .. } => {
+                    assert_eq!(source, "file.name.contains(\"x\")");
+                }
+                other => panic!("期望 Stmt，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        };
+    }
+
+    #[gpui::test]
+    fn empty_operator_hides_value_field(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == null'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-property-0").is_some());
+        assert!(cx.debug_bounds("base-filter-operator-0").is_some());
+        assert!(
+            cx.debug_bounds("base-filter-value-0").is_none(),
+            "空值判定隐藏值输入"
+        );
+        // 切回「是」→ 值输入出现；打开值编辑框（IME 走同一路径）。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_operator(0, FilterOperator::Is, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-0").is_some());
+        update_view(cx, &view, |view, cx| view.open_filter_value_editor(0, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-0").is_some());
+    }
+
+    #[gpui::test]
+    fn chinese_and_emoji_filter_values_escape(cx: &mut TestAppContext) {
+        // 中文 / emoji / 引号 / 反斜杠值：生成 → 解析往返一致（不 panic、不破坏 YAML）。
+        let condition = FilterCondition {
+            property: "note.价格".to_owned(),
+            operator: FilterOperator::Is,
+            value: "中文 \"引号\" 😀 \\ 反斜杠".to_owned(),
+        };
+        let expression = condition.expression();
+        assert_eq!(
+            super::parse_filter_condition(&expression).as_ref(),
+            Some(&condition),
+            "表达式：{expression}"
+        );
+
+        // 真实写回门禁（plan + preview + 重新解析）同样通过。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'note.status == \"中文 😀\"'
+";
+        let (view, cx) = mount(cx, source);
+        assert_eq!(
+            view_snapshot(cx, &view).filter_conditions[0].value,
+            "中文 😀"
+        );
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value(0, condition.value.clone(), cx)
+        });
+        assert_eq!(events.borrow().len(), 1);
+        let node = cx.read(|app| view.read(app).filter_node());
+        apply_filters_node(cx, &view, node);
+        assert_eq!(
+            view_snapshot(cx, &view).filter_conditions[0].value,
+            condition.value
+        );
+    }
+
+    #[gpui::test]
+    fn filter_property_picker_long_list_reaches_backlinks(cx: &mut TestAppContext) {
+        // 用户截图问题 1：属性列表一路排到窗口外、没有滚动条。
+        // 修复后列表在有界滚动容器里：选项数量 > 10 时靠后选项仍可命中。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        update_view(cx, &view, |view, cx| {
+            view.toggle_filter_property_picker(0, cx)
+        });
+        cx.run_until_parked();
+        let picker = cx
+            .debug_bounds("base-filter-property-picker")
+            .expect("属性弹层必须可见");
+        assert!(
+            picker.size.height <= px(340.0),
+            "弹层必须有界（max_h + 滚动），实际高度 {:?}",
+            picker.size.height
+        );
+        assert!(
+            cx.debug_bounds("base-filter-property-list").is_some(),
+            "选项列表必须包在滚动容器里"
+        );
+        // 目录里文件属性 15 项 + 笔记属性 2 项：靠后的 `file.backlinks` 仍必须命中。
+        assert!(
+            cx.debug_bounds("base-filter-property-option-file.backlinks")
+                .is_some(),
+            "靠后选项必须可命中（滚动容器）"
+        );
+        assert!(cx
+            .debug_bounds("base-filter-property-option-file.name")
+            .is_some());
+    }
+
+    #[gpui::test]
+    fn filter_value_choices_follow_property(cx: &mut TestAppContext) {
+        // 用户截图问题 2：`file.name` 只能手打。值选择器按属性给出候选。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+        - 'file.path == \"x\"'
+        - 'file.folder == \"x\"'
+        - 'file.ext == \"x\"'
+        - 'file.tags == \"x\"'
+        - 'file.links == \"x\"'
+        - 'file.embeds == \"x\"'
+        - 'file.backlinks == \"x\"'
+        - 'note.status == \"x\"'
+        - 'formula.budget == \"x\"'
+";
+        let (view, cx) = mount_document(cx, document_with_notes(source, picker_notes()));
+        let expected: [(&str, &[&str]); 10] = [
+            ("file.name", &["Alpha", "Beta.md", "Gamma"]),
+            ("file.path", &["Gamma", "books/Alpha", "books/Beta.md"]),
+            ("file.folder", &["", "books"]),
+            ("file.ext", &["md"]),
+            ("file.tags", &["a", "shared"]),
+            ("file.links", &["Alpha", "Beta"]),
+            ("file.embeds", &["封面.png"]),
+            ("file.backlinks", &["Index"]),
+            ("note.status", &[]),
+            ("formula.budget", &[]),
+        ];
+        for (index, (property, values)) in expected.iter().enumerate() {
+            let choices = cx.read(|app| view.read(app).filter_value_choices(index));
+            assert_eq!(&choices, values, "属性 {property} 的值候选（去重排序）");
+            assert_eq!(
+                cx.read(|app| view.read(app).filter_conditions()[index].property.clone()),
+                *property
+            );
+        }
+        // 越界下标返回空（不 panic）。
+        assert!(cx
+            .read(|app| view.read(app).filter_value_choices(99))
+            .is_empty());
+    }
+
+    #[gpui::test]
+    fn filter_value_picker_search_and_choose_writes_back(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        update_view(cx, &view, |view, cx| view.open_filter_value_picker(0, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-picker").is_some());
+        assert!(cx.debug_bounds("base-filter-value-search").is_some());
+        assert!(cx.debug_bounds("base-filter-value-manual").is_some());
+        assert!(cx.debug_bounds("base-filter-value-option-Alpha").is_some());
+        assert!(cx
+            .debug_bounds("base-filter-value-option-Books.base")
+            .is_some());
+        assert_eq!(
+            view_snapshot(cx, &view).filter_value_choices,
+            vec![
+                "Alpha".to_owned(),
+                "Beta".to_owned(),
+                "Books.base".to_owned()
+            ]
+        );
+
+        // 搜索实时过滤（大小写不敏感）。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value_search("be".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-option-Alpha").is_none());
+        assert!(cx.debug_bounds("base-filter-value-option-Beta").is_some());
+        assert_eq!(
+            view_snapshot(cx, &view).filter_value_choices,
+            vec!["Beta".to_owned()]
+        );
+
+        // 点击选项 → 写回 + 收起选择器。
+        let bounds = cx
+            .debug_bounds("base-filter-value-option-Beta")
+            .expect("Beta 选项必须可见");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-picker").is_none());
+        assert_eq!(view_snapshot(cx, &view).filter_conditions[0].value, "Beta");
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => match &items[0] {
+                FilterNode::Stmt { source, .. } => {
+                    assert_eq!(source, "file.name == \"Beta\"");
+                }
+                other => panic!("期望 Stmt，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        };
+    }
+
+    #[gpui::test]
+    fn filter_value_manual_entry_still_works_with_choices(cx: &mut TestAppContext) {
+        // 有候选的属性仍保留「手动输入…」：点击后收起选择器、展开 RenameInput。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        update_view(cx, &view, |view, cx| view.open_filter_value_picker(0, cx));
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds("base-filter-value-manual")
+            .expect("手动输入入口必须可见");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-picker").is_none());
+        assert!(
+            cx.debug_bounds("base-filter-value-0").is_some(),
+            "手动输入框必须展开"
+        );
+        // Enter 提交语义（Cell 模式允许空串）。
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value(0, "手写值".to_owned(), cx)
+        });
+        assert_eq!(events.borrow().len(), 1);
+        assert_eq!(
+            view_snapshot(cx, &view).filter_conditions[0].value,
+            "手写值"
+        );
+    }
+
+    #[gpui::test]
+    fn chinese_and_emoji_value_choices_do_not_panic(cx: &mut TestAppContext) {
+        let notes = NotesView::from_raw(vec![
+            raw_with_links(
+                "n1",
+                "中文😀",
+                "笔记/中文😀",
+                &["标签😀"],
+                &["目标📚"],
+                &[],
+                &[],
+            ),
+            raw_with_links("n2", "普通", "笔记/普通", &[], &[], &[], &[]),
+        ]);
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"x\"'
+        - 'file.tags == \"x\"'
+        - 'file.links == \"x\"'
+";
+        let (view, cx) = mount_document(cx, document_with_notes(source, notes));
+        let (events, _subscription) = subscribe(cx, &view);
+        assert_eq!(
+            cx.read(|app| view.read(app).filter_value_choices(1)),
+            vec!["标签😀".to_owned()]
+        );
+        assert_eq!(
+            cx.read(|app| view.read(app).filter_value_choices(2)),
+            vec!["目标📚".to_owned()]
+        );
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        update_view(cx, &view, |view, cx| view.open_filter_value_picker(0, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-option-中文😀").is_some());
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value_search("😀".to_owned(), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filter-value-option-普通").is_none());
+        update_view(cx, &view, |view, cx| {
+            view.choose_filter_value(0, "中文😀".to_owned(), cx)
+        });
+        assert_eq!(
+            view_snapshot(cx, &view).filter_conditions[0].value,
+            "中文😀"
+        );
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+                ..
+            } => match &items[0] {
+                FilterNode::Stmt { source, .. } => {
+                    assert_eq!(source, "file.name == \"中文😀\"");
+                }
+                other => panic!("期望 Stmt，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        };
+    }
+}

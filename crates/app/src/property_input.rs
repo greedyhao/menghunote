@@ -52,7 +52,8 @@ pub struct PropertyInput {
 impl PropertyInput {
     /// 用 `initial` 建输入框并**全选**（点击属性即替换，Obsidian 行为）。
     pub fn new(initial: &str, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| RenameInput::new_cell_selected(initial, cx));
+        // 无框输入：外框由属性面板的整行字段提供（避免固定宽度的大盒子 + 框中框）。
+        let input = cx.new(|cx| RenameInput::new_cell_selected_frameless(initial, cx));
         let events = cx.subscribe(
             &input,
             |this: &mut Self, _input, event: &RenameEvent, cx| {
@@ -109,6 +110,9 @@ impl PropertyInput {
                 self.commit(text, cx);
             }
             RenameEvent::Cancel => self.cancel(cx),
+            // 点输入框外面由 `on_focus_out` 统一提交；候选下拉等弹层也在
+            // 输入框外面，这里不能抢跑（否则选候选项会先提交一次半截文本）。
+            RenameEvent::Blur => {}
             // 属性输入框不支持跳格；Tab 按 Enter 语义提交，行为可预期。
             RenameEvent::Advance { text, .. } => self.commit(text.clone(), cx),
         }

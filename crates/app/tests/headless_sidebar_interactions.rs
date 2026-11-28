@@ -850,3 +850,153 @@ async fn dragging_note_row_onto_folder_row_moves_it(cx: &mut TestAppContext) {
 
     close_shell(&host, cx);
 }
+
+// ---------- 4. 同文件夹重名：重命名 / 移动都拒绝 ----------
+
+/// 侧栏行内重命名改成同文件夹里已有笔记的名字：拒绝、保持编辑态、结构不变。
+#[gpui::test]
+async fn renaming_sidebar_row_to_an_existing_sibling_title_is_rejected(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("rename-duplicate-sidebar");
+    let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+    let first = writer.doc().create_note("甲", 1).expect("笔记 甲");
+    let second = writer.doc().create_note("乙", 2).expect("笔记 乙");
+    writer.commit("seed-duplicate").expect("结构提交失败");
+    write_body(&vault, &first.body_doc_id, "甲正文");
+    write_body(&vault, &second.body_doc_id, "乙正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    // 右键「甲」→ 重命名（与 headless_ui 同一路径）。
+    let row = render_row(&host, cx, "甲");
+    let bounds = bounds_of(cx, row);
+    cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename = bounds_of(cx, "menu-item-0");
+    cx.simulate_click(rename.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(is_renaming(&host, cx), "右键重命名必须进入编辑态");
+
+    cx.simulate_input("乙");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert!(is_renaming(&host, cx), "重名被拒绝后输入框必须留着");
+    let notice = notice_of(&host, cx).expect("重名必须给提示");
+    assert!(
+        notice.contains("同一文件夹") && notice.contains("乙"),
+        "提示要说清是哪篇同名笔记：{notice}"
+    );
+    let mut titles = cx.update(|_window, app| {
+        host.read(app)
+            .shell
+            .read(app)
+            .tree_snapshot()
+            .iter()
+            .map(|entry| entry.title.clone())
+            .collect::<Vec<_>>()
+    });
+    titles.sort();
+    assert_eq!(
+        titles,
+        vec!["乙".to_owned(), "甲".to_owned()],
+        "结构树不能被写脏"
+    );
+
+    // Esc 放弃，不保存。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!is_renaming(&host, cx), "Esc 必须退出重命名");
+    assert!(cx.update(|_window, app| {
+        host.read(app)
+            .shell
+            .read(app)
+            .tree_snapshot()
+            .iter()
+            .any(|entry| entry.title == "甲")
+    }));
+
+    close_shell(&host, cx);
+}
+
+/// 把根级笔记拖进已有同名笔记的文件夹：拒绝并给出提示，不写结构。
+#[gpui::test]
+async fn moving_note_into_a_folder_with_the_same_title_is_rejected(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("move-duplicate");
+    let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+    let folder = writer.doc().create_folder("文件夹", 1).expect("目录");
+    let root_note = writer.doc().create_note("同行", 2).expect("根级笔记");
+    let inner_note = writer.doc().create_note("同行", 3).expect("子笔记");
+    writer
+        .doc()
+        .move_node(&inner_note.node_id, Some(&folder), 4)
+        .expect("子笔记挂到目录");
+    writer.commit("seed-move-duplicate").expect("结构提交失败");
+    write_body(&vault, &root_note.body_doc_id, "根级正文");
+    write_body(&vault, &inner_note.body_doc_id, "子笔记正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    let head_before = load_head(&vault, "structure")
+        .expect("读取结构 head")
+        .head_seq;
+    move_to(&host, cx, &root_note.node_id, Some(&folder));
+
+    let notice = notice_of(&host, cx).expect("同名拒绝必须给提示");
+    assert!(
+        notice.contains("同名") && notice.contains("同行"),
+        "提示要说清冲突的是哪篇笔记：{notice}"
+    );
+    let parent = cx.update(|_window, app| {
+        host.read(app)
+            .shell
+            .read(app)
+            .tree_snapshot()
+            .iter()
+            .find(|entry| entry.node_id == root_note.node_id)
+            .and_then(|entry| entry.parent_id.clone())
+    });
+    assert_eq!(parent, None, "拒绝后节点必须留在根级");
+    let head_after = load_head(&vault, "structure")
+        .expect("读取结构 head")
+        .head_seq;
+    assert_eq!(head_before, head_after, "同名拒绝不能写结构");
+
+    close_shell(&host, cx);
+}
+
+/// 宿主（`AppRoot`）的底部动作行（vault 切换器 + 设置）绝对定位盖在侧栏底部：
+/// AppShell 必须给侧栏留出这块高度，否则提示文字会从两个按钮的缝隙里透出来
+/// （真机反馈"按钮背后不应该有字"）。
+#[cfg(feature = "sync-ui")]
+#[gpui::test]
+async fn host_bottom_action_row_reserves_sidebar_space(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("host-bottom-inset");
+    let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+    let note = writer.doc().create_note("笔记", 1).expect("新建笔记失败");
+    writer.commit("seed-host-inset").expect("结构提交失败");
+    write_body(&vault, &note.body_doc_id, "正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    // 直接构造 AppShell（没有宿主动作行）：空白区一直画到状态栏上边。
+    let blank = bounds_of(cx, "sidebar-tree-blank");
+    let status = bounds_of(cx, "status-bar");
+    let gap = (status.origin.y - (blank.origin.y + blank.size.height)).as_f32();
+    assert!(gap.abs() < 1.5, "没有宿主接管时侧栏不应留白：gap={gap}");
+
+    // 宿主接管：动作行顶边距窗口底部 62（底边 30 + 行高 32）。
+    let shell = cx.update(|_window, app| host.read(app).shell.clone());
+    cx.update(|_window, app| {
+        shell.update(app, |shell, cx| {
+            shell.set_host_bottom_overlay_top(62.0, cx);
+        });
+    });
+    cx.run_until_parked();
+    let blank = bounds_of(cx, "sidebar-tree-blank");
+    let status = bounds_of(cx, "status-bar");
+    let gap = (status.origin.y - (blank.origin.y + blank.size.height)).as_f32();
+    assert!(
+        (gap - 38.0).abs() < 1.5,
+        "侧栏必须给宿主动作行留出 38px（62 - 24 状态栏）：gap={gap}"
+    );
+
+    close_shell(&host, cx);
+}

@@ -766,6 +766,40 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   已知限制：header 固定不随正文滚动；面包屑只读；历史不跨重启；无多标签页。详见
   [`docs/notes/note-header-navigation.md`](docs/notes/note-header-navigation.md)。
 
+- **重命名输入：IME 光标 / 失焦即保存 / 同文件夹重名拒绝（2026-11-24）**：
+  真机反馈（截图 `任务gen'z.base` + 候选窗）三处修复，全部收敛在
+  `crates/app/src/sidebar_rename.rs` + `shell.rs`：
+  ① IME 组合在名字中间时 caret/候选窗跟着 preedit 内部光标（`GCS_CURSORPOS`），
+  不再画到整个名字末尾/输入框最左边；`bounds_for_range` 返回真实 caret 矩形，
+  组合/上屏/取消都 `invalidate_character_coordinates`；
+  ② 新增 `RenameEvent::Blur`：窗口**捕获阶段**检测"点在输入框外面"，宿主按"失焦即保存"
+  提交（标题 + 侧栏行内重命名），所以点 `.base` 表格/侧栏空白/状态栏都会立即落库，
+  不必切换笔记；`Esc` 仍只取消，组合中不提交；
+  ③ 同一文件夹下笔记标题唯一（trim + 小写；只比笔记，目录与笔记同名仍允许）：
+  标题/侧栏重命名与拖放移动都拒绝并保持编辑态/原位，新建去重函数统一同一口径。
+  测试：`sidebar_rename` 单测 + shell 单测、`headless_note_title` 3、
+  `headless_sidebar_interactions` 2；app 默认 **535** / `--features dev-sync` **695**
+  / `--no-default-features` **458**（`dev_identity::app_shell_uses_identity_peer_for_structure_and_session`
+  与 `onboarding_create_link::settings_show_api_version_and_public_pin` 是本机
+  Linux 基线既有失败，已用 stash 在 HEAD 上复现）。详见
+  [`docs/notes/rename-ime-and-duplicate-names.md`](docs/notes/rename-ime-and-duplicate-names.md)。
+
+- **属性行内编辑框 + 侧栏底部占位（2026-11-24）**：真机反馈两处 UI 修正：
+  ① 属性 value 编辑从"固定 300px、悬在行中间的浮层"改成 **Obsidian 式整行字段**
+  （`property-edit`：行宽 - 16、高 26、左侧类型图标 + key 只读 + 竖分隔线 + 右侧输入框；
+  输入框 `new_cell_selected_frameless` 不再自带白底/边框；List/Tags 的「逗号分隔」提示
+  留在字段右端）；补全下拉改为与值输入同左边界、右边缘拉到面板内边距；
+  key 编辑仍是 key 格上的小浮层。
+  ② `AppRoot` 的底部动作行（vault 切换器 + 设置）绝对定位盖在侧栏底部，
+  原来提示文字会从两按钮的 6px 缝隙透出；`AppRoot` 用
+  `AppShell::set_host_bottom_overlay_top(62)` 告知动作行顶边，AppShell 侧栏
+  `pb(62 - 24)`（自己状态栏 24）提前收住；直接构造 AppShell 不留白。
+  测试：`headless_properties` 16（新增 `value_editor_spans_the_row_instead_of_a_fixed_width_box`）、
+  `headless_sidebar_interactions` 13（新增 `host_bottom_action_row_reserves_sidebar_space`）；
+  fmt/clippy 三套 feature 干净。详见
+  [`docs/notes/note-properties.md`](docs/notes/note-properties.md) §3.2、
+  [`docs/notes/ui-refactor-settings-ribbon-sort.md`](docs/notes/ui-refactor-settings-ribbon-sort.md) §2。
+
 - **笔记本地编辑历史（ADR 0024 H1，2026-11-19）**：
   笔记右键「历史记录…」→ 本机时间线覆盖层（按时间倒序，来源/标题，只读预览）；
   「恢复为新笔记」创建根级 `原标题（历史）` 并整篇写正文，不覆盖当前、不改 CRDT 历史。
@@ -1204,8 +1238,14 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   测试：`cargo test -p menghunote-bases-core -p menghunote-bases-query` = **219 passed**
   （core 47+31+5+5；query 126+5）；fmt/clippy 干净。详见
   [`docs/notes/bases-m3.md`](docs/notes/bases-m3.md)。
-  **M3 未做（M3e/M3f）**：app 内 table 视图渲染与 `.base` 文档打开/源码切换、视图调整写回接线
-  （`body_seq` + 撤销组）、kanban 等价呈现（§6.3-A，最后实现）；列宽等无官方字段的调整不持久化。
+  **M3e 已完成（真机已验证：表格可见，2026-11-23 用户确认）**：app 内 table 视图（`crates/app/src/bases/{model,view}.rs` +
+  `AppShell` 接线）——Obsidian 风格工具条（视图选择器 / 结果计数 / 排序 / 分组 / 筛选 / 属性 /
+  搜索 / 新建）、表头 `ⓘ` + 列名 + 排序箭头、分组段 + 汇总行、源码模式与 EditorView 共享会话、
+  写回 `sort`/`filters`/`order` + `body_seq` 乐观校验；侧栏「＋ 数据库」快捷创建 `.base`；
+  筛选器结构化构建（属性选择器带搜索 / 12 种操作符 / 组合器 / 按属性的值选择器 /
+  列表可滚动，不手写条件）；app `bases` lib **71 passed** + `headless_bases` **18 passed**，
+  fmt/clippy 干净。**M3f（kanban）按用户裁定后置**（等 bases
+  其它功能做完再开发）；列宽等无官方字段的调整不持久化。
   **M4 起未做**：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
   导入导出互操作、真实社区 `.base` 差分；用户文档/差异清单定稿、性能 smoke。
 

@@ -567,7 +567,7 @@ impl DailyTemplatePicker {
             RenameEvent::Commit(_) => self.pick_selected(cx),
             RenameEvent::Cancel => cx.emit(DailyTemplatePickerEvent::Closed),
             // 单元格模式允许 Tab 提交；本选择器没有下一格，忽略。
-            RenameEvent::Blank | RenameEvent::Advance { .. } => {}
+            RenameEvent::Blank | RenameEvent::Blur | RenameEvent::Advance { .. } => {}
         }
     }
 
@@ -1039,7 +1039,10 @@ impl DailyNotesSettingsPanel {
                 self.notice = Some(ui_text::daily_notes_rejected());
                 cx.notify();
             }
-            RenameEvent::Cancel | RenameEvent::Changed | RenameEvent::Advance { .. } => {}
+            RenameEvent::Cancel
+            | RenameEvent::Changed
+            | RenameEvent::Blur
+            | RenameEvent::Advance { .. } => {}
         }
     }
 

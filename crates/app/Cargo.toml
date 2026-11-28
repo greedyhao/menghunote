@@ -45,6 +45,12 @@ menghunote-i18n = { path = "../i18n" }
 # 检索（S4-2b）：UI 只拿类型（Hit/SearchStatus），真正的 IndexManager 在后台线程里
 menghunote-search = { path = "../search" }
 menghunote-storage = { path = "../storage" }
+# ADR 0027 §3.2：`.base` 文档类型判定走唯一入口 `markdown::doc_kind`（app 不得自行猜后缀）。
+menghunote-markdown = { path = "../markdown" }
+# Bases（`.base` 文档，ADR 0027 M3e）：M3 引擎（config / table / writeback，纯 Rust，
+# 无 GPUI）+ core 的求值上下文类型（Clock / Rng / NoteView）。path 依赖，无新外部 crate。
+menghunote-bases-core = { path = "../bases-core" }
+menghunote-bases-query = { path = "../bases-query" }
 # 同步（ADR 0009）：**可选依赖**，只有 `sync` / `sync-ui` / `dev-sync` feature 打开才进依赖图。
 # 切片 1 只用它做 relay URL 策略校验与传输超时配置（`StdTcpTransport`），
 # 不做任何真实 Create/Join/SyncOnce（那是切片 4）。

@@ -753,3 +753,58 @@ async fn property_context_menu_splits_type_icon_and_key_targets(cx: &mut TestApp
     );
     close_shell(&host, cx);
 }
+
+/// 值编辑框是**整行字段**（Obsidian 式）：与行同宽、不溢出面板，高度就是行内 26px；
+/// 不是固定 300px、悬在行中间的浮层（真机反馈"超过文字长度"）。
+#[gpui::test]
+async fn value_editor_spans_the_row_instead_of_a_fixed_width_box(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("value-editor-width");
+    seed_note(&vault, "属性笔记", "---\nname: 短\n---\n正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+    open_first_note(&host, cx);
+
+    let panel = cx
+        .debug_bounds("note-properties")
+        .expect("属性面板必须可见");
+    let row = cx.debug_bounds("property-row-0").expect("属性行必须可见");
+    click_selector(cx, "property-value-0");
+    let edit = cx
+        .debug_bounds("property-edit")
+        .expect("点 value 必须出现行内编辑字段");
+
+    assert!(
+        (edit.size.width.as_f32() - (row.size.width.as_f32() - 16.0)).abs() < 1.5,
+        "编辑字段必须占满整行内容宽度（行宽 - 左右各 8px）：edit={edit:?} row={row:?}"
+    );
+    assert!(
+        edit.origin.x >= panel.origin.x,
+        "字段不能溢出面板左侧：edit={edit:?} panel={panel:?}"
+    );
+    assert!(
+        (edit.origin.x + edit.size.width).as_f32()
+            <= (panel.origin.x + panel.size.width).as_f32() + 0.5,
+        "字段不能溢出面板右侧：edit={edit:?} panel={panel:?}"
+    );
+    assert!(
+        (edit.size.height.as_f32() - 26.0).abs() < 1.0,
+        "字段高度 = 行高 - 2（26px），不再是浮动大盒子：{edit:?}"
+    );
+    // 字段里的 key 只读展示（不是又被输入框盖住）。
+    assert!(
+        edit.size.width.as_f32() >= 300.0,
+        "整行字段在宽面板里应明显宽于旧固定 300px 浮层：{edit:?}"
+    );
+
+    // Esc 取消后回到普通行。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("property-edit").is_none(),
+        "Esc 后编辑字段必须消失"
+    );
+    assert!(
+        cx.debug_bounds("property-value-0").is_some(),
+        "Esc 后必须回到普通 value 单元格"
+    );
+    close_shell(&host, cx);
+}

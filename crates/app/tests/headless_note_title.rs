@@ -124,6 +124,24 @@ fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+/// 按标题打开侧栏里的笔记行（行下标 = 树快照下标；测试里没有折叠）。
+///
+/// 侧栏默认排序不是创建顺序，不能假设 `tree-row-0` 就是第一篇。
+fn open_note_row(host: &Entity<ShellHost>, cx: &mut VisualTestContext, title: &str) {
+    let index = cx
+        .update(|_window, app| {
+            host.read(app)
+                .shell
+                .read(app)
+                .tree_snapshot()
+                .iter()
+                .position(|entry| entry.title == title)
+        })
+        .unwrap_or_else(|| panic!("树里没有「{title}」"));
+    let selector: &'static str = Box::leak(format!("tree-row-{index}").into_boxed_str());
+    click_selector(cx, selector);
+}
+
 /// 编辑态标题输入框的矩形（`note-title-edit` 与 `RenameElement` 共用左边界）。
 fn title_edit_bounds(cx: &mut VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
     cx.debug_bounds("note-title-edit")
@@ -844,5 +862,211 @@ async fn ime_composition_keeps_the_caret_solid_and_commit_restores_blinking(
     );
 
     cancel_title_edit(cx);
+    close_shell(&host, cx);
+}
+
+/// IME 在**带后缀的名字中间**组合（`任务|.base`）时，caret 与候选窗必须跟着
+/// preedit，而不是整个名字末尾/输入框最左边（真机截图反馈）。
+#[gpui::test]
+async fn ime_composition_in_the_middle_of_a_suffixed_title_follows_the_preedit(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, vault) = temp_vault("ime-middle-suffix");
+    seed_note(&vault, "任务.base", "正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+    click_selector(cx, "tree-row-0");
+    click_selector(cx, "note-title");
+
+    // 点进「任务」之后（第 2 个字符起点）：组合串要插在 `.base` **之前**。
+    let at = title_char_point(cx, 2);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        title_state(&host, cx).caret(),
+        "任务".len(),
+        "点击必须把光标放到「任务」之后"
+    );
+
+    let input = title_input(&host, cx);
+    // 走平台同一条 `EntityInputHandler` 入口；`new_selected_range` 是组合串内部光标。
+    cx.update(|window, app| {
+        input.update(app, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "gen'z", Some(5..5), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let state = title_state(&host, cx);
+    assert_eq!(state.display(), "任务gen'z.base", "preedit 插在后缀之前");
+    assert_eq!(
+        state.caret_display_byte(),
+        "任务gen'z".len(),
+        "组合中 caret 必须落在 preedit 之后，不是整个名字末尾"
+    );
+
+    // NoopTextSystem：每字符 0.6 × 28px = 16.8px。
+    let edit = title_edit_bounds(cx);
+    let caret_x = cx
+        .update(|_window, app| input.read(app).caret_x_last_frame())
+        .expect("组合中必须画 caret");
+    let expected_x = edit.origin.x + px(16.8 * 7.0);
+    assert!(
+        (caret_x.as_f32() - expected_x.as_f32()).abs() < 0.5,
+        "caret 必须画在「任务gen'z」之后：{caret_x:?} vs {expected_x:?}"
+    );
+    let title_end_x = edit.origin.x + px(16.8 * 12.0);
+    assert!(
+        (caret_x.as_f32() - title_end_x.as_f32()).abs() > 10.0,
+        "组合发生在名字中间时，caret 不能画到「.base」之后"
+    );
+
+    // 候选窗/组合窗矩形也必须贴组合起点，而不是整个标题框的左边缘。
+    let candidate = cx
+        .update(|window, app| {
+            input.update(app, |input, cx| {
+                input.bounds_for_range("任务".encode_utf16().count()..7, edit, window, cx)
+            })
+        })
+        .expect("有布局时必须返回候选窗矩形");
+    let expected_candidate_x = edit.origin.x + px(16.8 * 2.0);
+    assert!(
+        (candidate.origin.x.as_f32() - expected_candidate_x.as_f32()).abs() < 0.5,
+        "候选窗必须贴在「任务」之后：{:?} vs {expected_candidate_x:?}",
+        candidate.origin.x
+    );
+    assert!(
+        (candidate.origin.x.as_f32() - edit.origin.x.as_f32()).abs() > 10.0,
+        "候选窗不能停在输入框最左边（旧实现返回整个 element_bounds）"
+    );
+    assert_eq!(candidate.size.height, px(34.0), "大标题行高 34px");
+
+    cancel_title_edit(cx);
+    close_shell(&host, cx);
+}
+
+/// `.base` 文档里改标题后点表格区域：焦点移开就应该保存，
+/// 不能要求切换笔记才落库（真机反馈）。`Esc` 仍然只取消、不保存。
+#[gpui::test]
+async fn clicking_outside_the_title_commits_a_base_rename_until_switching_notes(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, vault) = temp_vault("title-blur-base");
+    seed_note(&vault, "书单.base", "views: []");
+    let (host, cx) = open_shell(cx, vault.clone());
+    click_selector(cx, "tree-row-0");
+    click_selector(cx, "note-title");
+
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("新书单");
+    cx.run_until_parked();
+    assert_eq!(title_state(&host, cx).text(), "新书单");
+
+    // 点 base 表格工具条上的结果计数（不会抢焦点、也不会切文档）。
+    click_selector(cx, "base-result-count");
+    assert!(
+        cx.update(|_window, app| host.read(app).shell.read(app).title_edit_input().is_none()),
+        "点输入框外面必须结束标题编辑"
+    );
+    assert_eq!(
+        active_title(&host, cx).as_deref(),
+        Some("新书单"),
+        "失焦即保存：不需要切换笔记，标题必须已经落库"
+    );
+    let notice = cx.update(|_window, app| {
+        host.read(app)
+            .shell
+            .read(app)
+            .notice_text()
+            .map(str::to_owned)
+    });
+    assert!(
+        notice
+            .as_deref()
+            .is_none_or(|notice| !notice.contains("同一文件夹")),
+        "正常提交不应留下重名错误：{notice:?}"
+    );
+
+    // `Esc` 仍是"取消"：改一半按 Esc，标题保持上一次提交值。
+    click_selector(cx, "note-title");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("临时名字");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| host.read(app).shell.read(app).title_edit_input().is_none()),
+        "Esc 必须退出标题编辑"
+    );
+    assert_eq!(
+        active_title(&host, cx).as_deref(),
+        Some("新书单"),
+        "Esc 取消不能保存"
+    );
+
+    close_shell(&host, cx);
+}
+
+/// 同一文件夹下不允许把笔记改成另一篇笔记的名字：拒绝并保持编辑态。
+#[gpui::test]
+async fn renaming_a_note_to_an_existing_sibling_title_is_rejected(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("rename-duplicate");
+    seed_note(&vault, "甲", "甲正文");
+    seed_note(&vault, "乙", "乙正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+    open_note_row(&host, cx, "甲");
+    click_selector(cx, "note-title");
+
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("乙");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| host.read(app).shell.read(app).title_edit_input().is_some()),
+        "重名被拒绝后必须保持标题编辑，便于用户改名字"
+    );
+    let notice = cx.update(|_window, app| {
+        host.read(app)
+            .shell
+            .read(app)
+            .notice_text()
+            .map(str::to_owned)
+    });
+    let notice = notice.expect("重名必须给提示");
+    assert!(
+        notice.contains("同一文件夹") && notice.contains("乙"),
+        "提示要说清是哪篇同名笔记：{notice}"
+    );
+    assert_eq!(
+        active_title(&host, cx).as_deref(),
+        Some("甲"),
+        "拒绝后标题不能变"
+    );
+    let titles = cx.update(|_window, app| {
+        host.read(app)
+            .shell
+            .read(app)
+            .tree_snapshot()
+            .iter()
+            .map(|entry| entry.title.clone())
+            .collect::<Vec<_>>()
+    });
+    let mut titles = titles;
+    titles.sort();
+    assert_eq!(
+        titles,
+        vec!["乙".to_owned(), "甲".to_owned()],
+        "结构树不能被写脏"
+    );
+
+    // 改回不冲突的名字可以正常提交。
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("丙");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(active_title(&host, cx).as_deref(), Some("丙"));
+
     close_shell(&host, cx);
 }

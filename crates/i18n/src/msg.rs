@@ -142,6 +142,8 @@ define_messages! {
         NOTES = "sidebar.notes";
         NEW_NOTE = "sidebar.new_note";
         NEW_FOLDER = "sidebar.new_folder";
+        // Bases（`.base` 表格）：侧栏动作行的「表格」快捷创建。
+        NEW_BASE = "sidebar.new_base";
         // 画布笔记（`.excalidraw`）：侧栏动作行的「画布」按钮。
         NEW_DRAWING = "sidebar.new_drawing";
         EXPORT = "sidebar.export";
@@ -192,6 +194,91 @@ define_messages! {
         DATE_HINT = "properties.date_hint";
         REMOVE = "properties.remove";
         TYPE_MENU = "properties.type_menu";
+    }
+
+    // Bases（`.base` 文档视图，ADR 0027 §6.3-D）：工具条 / 表格 / 错误条 / 空态固定文案。
+    //
+    // 动态数据（视图名 / 列名 / 错误原文 / 视图 type 原文）**不翻译**，由调用方用
+    // `t_with` 的 `{name}` 插值拼进模板（catalog 测试只放行已知占位符）。
+    bases {
+        EDIT_SOURCE = "bases.edit_source";
+        TABLE_VIEW = "bases.table_view";
+        ADD_FILTER = "bases.add_filter";
+        FILTERS_READ_ONLY = "bases.filters_read_only";
+        ERROR_TITLE = "bases.error_title";
+        WARNINGS_TITLE = "bases.warnings_title";
+        EMPTY_NO_VIEWS = "bases.empty.no_views";
+        EMPTY_KANBAN = "bases.empty.kanban";
+        EMPTY_UNSUPPORTED = "bases.empty.unsupported";
+        EMPTY_NO_ROWS = "bases.empty.no_rows";
+        EMPTY_NO_SEARCH_MATCH = "bases.empty.no_search_match";
+        SORT_ASC = "bases.sort.asc";
+        SORT_DESC = "bases.sort.desc";
+        SORT_EMPTY = "bases.sort.empty";
+        ADD_SORT = "bases.sort.add";
+        VIEW_SELECTOR = "bases.view_selector";
+        RESULT_COUNT = "bases.result_count";
+        ACTION_SORT = "bases.action.sort";
+        ACTION_GROUP = "bases.action.group";
+        ACTION_FILTER = "bases.action.filter";
+        ACTION_PROPERTIES = "bases.action.properties";
+        ACTION_SEARCH = "bases.action.search";
+        ACTION_NEW_NOTE = "bases.action.new_note";
+        PANEL_VIEW = "bases.panel.view";
+        PANEL_SORT = "bases.panel.sort";
+        PANEL_GROUP = "bases.panel.group";
+        PANEL_FILTER = "bases.panel.filter";
+        PANEL_PROPERTIES = "bases.panel.properties";
+        PANEL_SEARCH = "bases.panel.search";
+        CLEAR = "bases.clear";
+        PROPERTIES_EMPTY = "bases.properties.empty";
+        ADD_PROPERTY = "bases.properties.add";
+        FILTER_EMPTY = "bases.filter.empty";
+        GROUP_BY = "bases.group.by";
+        GROUP_NONE = "bases.group.none";
+        GROUP_READ_ONLY = "bases.group.read_only";
+        SEARCH_HINT = "bases.search.hint";
+
+        // ---- 结构化筛选器（组合器 / 属性 / 操作符 / 值）----
+        COMBINATOR_ALL = "bases.combinator.all";
+        COMBINATOR_ANY = "bases.combinator.any";
+        COMBINATOR_NONE = "bases.combinator.none";
+        FILTER_SEARCH_PROPERTY = "bases.filter.search_property";
+        FILTER_VALUE = "bases.filter.value";
+        FILTER_VALUE_SELECT = "bases.filter.select_value";
+        FILTER_VALUE_SEARCH = "bases.filter.search_value";
+        FILTER_VALUE_MANUAL = "bases.filter.manual_value";
+        FILTER_VALUE_EMPTY = "bases.filter.no_values";
+        PROPERTY_GROUP_FILE = "bases.property_group.file";
+        PROPERTY_GROUP_NOTE = "bases.property_group.note";
+        PROPERTY_GROUP_FORMULA = "bases.property_group.formula";
+        PROPERTY_FILE = "bases.property.file";
+        PROPERTY_NAME = "bases.property.name";
+        PROPERTY_BASENAME = "bases.property.basename";
+        PROPERTY_FULLNAME = "bases.property.fullname";
+        PROPERTY_PATH = "bases.property.path";
+        PROPERTY_FOLDER = "bases.property.folder";
+        PROPERTY_EXT = "bases.property.ext";
+        PROPERTY_SIZE = "bases.property.size";
+        PROPERTY_CTIME = "bases.property.ctime";
+        PROPERTY_MTIME = "bases.property.mtime";
+        PROPERTY_TAGS = "bases.property.tags";
+        PROPERTY_LINKS = "bases.property.links";
+        PROPERTY_EMBEDS = "bases.property.embeds";
+        PROPERTY_BACKLINKS = "bases.property.backlinks";
+        PROPERTY_PROPERTIES = "bases.property.properties";
+        OPERATOR_IS = "bases.operator.is";
+        OPERATOR_IS_NOT = "bases.operator.is_not";
+        OPERATOR_CONTAINS = "bases.operator.contains";
+        OPERATOR_DOES_NOT_CONTAIN = "bases.operator.does_not_contain";
+        OPERATOR_STARTS_WITH = "bases.operator.starts_with";
+        OPERATOR_ENDS_WITH = "bases.operator.ends_with";
+        OPERATOR_GREATER = "bases.operator.greater";
+        OPERATOR_LESS = "bases.operator.less";
+        OPERATOR_GREATER_OR_EQUAL = "bases.operator.greater_or_equal";
+        OPERATOR_LESS_OR_EQUAL = "bases.operator.less_or_equal";
+        OPERATOR_IS_EMPTY = "bases.operator.is_empty";
+        OPERATOR_IS_NOT_EMPTY = "bases.operator.is_not_empty";
     }
 
     editor_menu {
@@ -326,6 +413,7 @@ mod tests {
                     "editor.wiki_suggestions.",
                     "drawing.",
                     "properties.",
+                    "bases.",
                     "status.",
                     "templates.",
                     "daily_notes.",
@@ -353,6 +441,7 @@ mod tests {
         assert!(ALL.contains(&settings::SYNC_TITLE));
         assert!(ALL.contains(&sidebar::NOTES));
         assert!(ALL.contains(&editor_menu::TABLE));
+        assert!(ALL.contains(&bases::EDIT_SOURCE));
         assert!(ALL.contains(&status::SYNC));
         assert!(ALL.contains(&templates::TITLE));
         assert!(ALL.contains(&daily_notes::TITLE));

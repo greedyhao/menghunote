@@ -1680,8 +1680,13 @@ impl AppRoot {
     ///   [`crate::shell::AppShellEvent::OpenSyncSettings`]，不再打开组合设置页；
     /// - 订阅随 `main_shell_events` 保存：替换/关闭 Main 时 drop（旧订阅自动取消）。
     fn set_main_shell(&mut self, shell: Entity<AppShell>, cx: &mut Context<Self>) {
-        shell.update(cx, |shell, _cx| {
+        shell.update(cx, |shell, cx| {
             shell.set_settings_host_managed(true);
+            // 底部动作行（vault 切换器 + 设置）是绝对定位盖在侧栏底部的：
+            // 把它的顶边高度告诉 AppShell，让侧栏内容提前收住，避免提示文字
+            // 从两个按钮的缝隙里透出来。
+            shell
+                .set_host_bottom_overlay_top(SETTINGS_ENTRY_BOTTOM + BOTTOM_ACTIONS_ROW_HEIGHT, cx);
             // 全局快捷键（新建笔记/图谱）由 AppRoot 统一拦截：它能看见设置/管理
             // 仓库/切换菜单这些宿主覆盖层，避免 AppShell 根上再处理一遍造成误触。
             shell.set_global_shortcut_direct(false);
