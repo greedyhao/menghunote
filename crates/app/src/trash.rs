@@ -57,35 +57,6 @@ use menghunote_storage::{trashed_notes, NoteView, Value, Vault};
 
 use crate::editor::theme;
 
-/// 面板标题（ribbon 悬停提示复用同一文案）。
-pub const PANEL_TITLE: &str = "回收站";
-/// 空态文案。
-pub const EMPTY_TEXT: &str = "回收站是空的";
-/// 根级笔记的父级展示文案。
-pub const ROOT_LABEL: &str = "根目录";
-/// 行内「恢复」按钮文案。
-pub const RESTORE_LABEL: &str = "恢复";
-/// 「关闭」按钮文案。
-pub const CLOSE_LABEL: &str = "关闭";
-/// 恢复成功提示（宿主写到侧栏 notice）。
-pub const RESTORED_NOTICE: &str = "已恢复";
-/// 恢复失败兜底提示（`write_structure` 已经给出更具体文案时优先用它）。
-pub const RESTORE_FAILED_NOTICE: &str = "恢复失败（详见 stderr）";
-/// 同步在途时恢复被冻结的提示（与 `write_structure` 同一条门禁，文案针对恢复）。
-pub const RESTORE_SYNC_FROZEN_NOTICE: &str = "同步进行中，稍后再恢复";
-/// 结构提交成功但投影里找不到该节点（极少见；保留列表并显示错误）。
-pub const RESTORE_LIST_FAILED_NOTICE: &str = "恢复失败：笔记没有出现在侧栏";
-/// 读取删除列表失败时的前置提示（错误详情跟在后面）。
-pub const LOAD_FAILED_NOTICE: &str = "回收站加载失败";
-/// 行内「彻底删除」。
-pub const PURGE_LABEL: &str = "彻底删除";
-/// 二次确认态。
-pub const PURGE_CONFIRM_LABEL: &str = "确认彻底删除";
-/// 彻底删除成功提示。
-pub const PURGED_NOTICE: &str = "已彻底删除";
-/// 彻底删除失败兜底提示。
-pub const PURGE_FAILED_NOTICE: &str = "彻底删除失败（详见 stderr）";
-
 /// 回收站里的一行（打开面板时由投影数据 + 树路径快照组成）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashRow {
@@ -97,7 +68,7 @@ pub struct TrashRow {
     pub title: String,
     /// 最后更新时间（毫秒）。
     pub updated_at: i64,
-    /// 父级路径（`文件夹/子文件夹`；根级为 [`ROOT_LABEL`]）。
+    /// 父级路径（`文件夹/子文件夹`；根级为 [`crate::ui_text::trash_root_label`]）。
     pub parent_label: String,
     /// 恢复本行时需要**一并恢复的已删祖先目录**（根 → 父顺序）。
     ///
@@ -152,7 +123,7 @@ impl TrashPanel {
             Ok(rows) => rows,
             Err(message) => {
                 eprintln!("[menghunote] 读取回收站失败：{message}");
-                error = Some(format!("{LOAD_FAILED_NOTICE}：{message}"));
+                error = Some(crate::ui_text::trash_load_failed_detail(&message));
                 Vec::new()
             }
         };
@@ -224,7 +195,7 @@ impl TrashPanel {
             Err(message) => {
                 eprintln!("[menghunote] 读取回收站失败：{message}");
                 self.rows.clear();
-                self.error = Some(format!("{LOAD_FAILED_NOTICE}：{message}"));
+                self.error = Some(crate::ui_text::trash_load_failed_detail(&message));
             }
         }
         cx.notify();
@@ -285,7 +256,7 @@ impl TrashPanel {
             .text_size(px(11.0))
             .text_color(theme::status_bar_text())
             .hover(|style| style.bg(theme::sidebar_selected_bg()))
-            .child(SharedString::from(CLOSE_LABEL))
+            .child(SharedString::from(crate::ui_text::trash_close()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
@@ -365,7 +336,7 @@ impl TrashPanel {
                             .text_size(px(11.0))
                             .text_color(theme::text_color())
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
-                            .child(SharedString::from(RESTORE_LABEL))
+                            .child(SharedString::from(crate::ui_text::trash_restore()))
                             .on_click(cx.listener(move |panel, _event, _window, cx| {
                                 panel.request_restore(index, cx);
                             })),
@@ -392,9 +363,9 @@ impl TrashPanel {
                             })
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
                             .child(SharedString::from(if armed_purge == Some(index) {
-                                PURGE_CONFIRM_LABEL
+                                crate::ui_text::trash_purge_confirm()
                             } else {
-                                PURGE_LABEL
+                                crate::ui_text::trash_purge()
                             }))
                             .on_click(cx.listener(move |panel, _event, _window, cx| {
                                 panel.request_purge(index, cx);
@@ -438,7 +409,7 @@ impl Render for TrashPanel {
                     .p_2()
                     .text_size(px(12.0))
                     .text_color(theme::status_bar_text())
-                    .child(SharedString::from(EMPTY_TEXT)),
+                    .child(SharedString::from(crate::ui_text::trash_empty())),
             );
         }
 
@@ -478,7 +449,7 @@ impl Render for TrashPanel {
                             .text_ellipsis()
                             .text_size(px(13.0))
                             .text_color(theme::text_color())
-                            .child(SharedString::from(PANEL_TITLE)),
+                            .child(SharedString::from(crate::ui_text::trash_panel_title())),
                     )
                     .child(self.close_button(cx)),
             );
@@ -640,13 +611,13 @@ fn deleted_ancestors(parent_id: Option<&str>, tree: &[TreePathRow]) -> Vec<Strin
     ancestors
 }
 
-/// 父节点 ID → 展示路径（`文件夹/子文件夹`；根级/缺失父级 → [`ROOT_LABEL`]）。
+/// 父节点 ID → 展示路径（`文件夹/子文件夹`；根级/缺失父级 → 根目录文案）。
 fn parent_label(parent_id: Option<&str>, tree: &[TreePathRow]) -> String {
     let Some(parent_id) = parent_id else {
-        return ROOT_LABEL.to_owned();
+        return crate::ui_text::trash_root_label();
     };
     let Some(index) = tree.iter().position(|entry| entry.node_id == parent_id) else {
-        return ROOT_LABEL.to_owned();
+        return crate::ui_text::trash_root_label();
     };
     let mut titles = Vec::new();
     let mut cursor = Some(index);
@@ -662,7 +633,7 @@ fn parent_label(parent_id: Option<&str>, tree: &[TreePathRow]) -> String {
             .and_then(|parent| tree.iter().position(|entry| entry.node_id == parent));
     }
     if titles.is_empty() {
-        return ROOT_LABEL.to_owned();
+        return crate::ui_text::trash_root_label();
     }
     titles.reverse();
     titles.join("/")
@@ -680,7 +651,7 @@ fn format_updated_at(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{deleted_ancestors, format_updated_at, parent_label, TreePathRow, ROOT_LABEL};
+    use super::{deleted_ancestors, format_updated_at, parent_label, TreePathRow};
 
     fn entry(node_id: &str, title: &str, parent_id: Option<&str>) -> TreePathRow {
         TreePathRow {
@@ -700,13 +671,16 @@ mod tests {
 
     #[test]
     fn root_parent_uses_root_label() {
-        assert_eq!(parent_label(None, &[]), ROOT_LABEL);
+        // 根目录文案走 `ui_text`（跟随全局语言）：与其它语言测试串行。
+        let _guard = menghunote_i18n::lock_for_test();
+        assert_eq!(parent_label(None, &[]), "根目录");
     }
 
     #[test]
     fn missing_parent_falls_back_to_root_label() {
+        let _guard = menghunote_i18n::lock_for_test();
         let tree = [entry("a", "A", None)];
-        assert_eq!(parent_label(Some("missing"), &tree), ROOT_LABEL);
+        assert_eq!(parent_label(Some("missing"), &tree), "根目录");
     }
 
     #[test]

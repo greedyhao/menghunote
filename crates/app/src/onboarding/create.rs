@@ -90,13 +90,13 @@ pub enum CreateStage {
 }
 
 impl CreateStage {
-    /// 进度文案。
+    /// 进度文案（固定文案走 [`crate::ui_text`]；ADR 0020 §9.5）。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Genesis => "正在用一次性票据创建 vault（genesis + 初始恢复槽）…",
-            Self::PersistingIdentity => "正在持久化设备身份（受保护）…",
-            Self::PublishingBaseline => "正在自动发布初始基线（同步 + 两份 checkpoint）…",
+            Self::Genesis => crate::ui_text::onboarding_create_stage_genesis(),
+            Self::PersistingIdentity => crate::ui_text::onboarding_create_stage_persist_identity(),
+            Self::PublishingBaseline => crate::ui_text::onboarding_create_stage_publish_baseline(),
         }
     }
 }

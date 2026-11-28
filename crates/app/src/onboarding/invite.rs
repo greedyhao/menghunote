@@ -72,13 +72,13 @@ pub enum InviteStage {
 }
 
 impl InviteStage {
-    /// 进度文案。
+    /// 进度文案（固定文案走 [`crate::ui_text`]；ADR 0020 §9.5）。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Redeeming => "正在兑换邀请（relay 上只产生待批准设备）…",
-            Self::Checking => "正在检查批准状态并导入基线（bootstrap）…",
-            Self::PersistingIdentity => "正在持久化设备身份（受保护）…",
+            Self::Redeeming => crate::ui_text::onboarding_invite_stage_redeeming(),
+            Self::Checking => crate::ui_text::onboarding_invite_stage_checking(),
+            Self::PersistingIdentity => crate::ui_text::onboarding_invite_stage_persist_identity(),
         }
     }
 }
@@ -639,7 +639,3 @@ fn text_failure(kind: InviteFailureKind, detail: String) -> InviteEvent {
         security: None,
     }
 }
-
-/// 邀请输入为空时的固定提示。
-pub const INVITE_EMPTY_HINT: &str =
-    "粘贴邀请链接（mn-pair://join?...&pin=…#token=…）后不需要恢复码";

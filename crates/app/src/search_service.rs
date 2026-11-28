@@ -82,12 +82,12 @@ pub enum BuildPhase {
 }
 
 impl BuildPhase {
-    /// 阶段中文名（直接显示在浮层状态行）。
+    /// 阶段名（经 [`crate::ui_text`] 取文案，直接显示在浮层状态行）。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Materialize => "补齐正文",
-            Self::Index => "建立索引",
+            Self::Materialize => crate::ui_text::search_phase_materialize(),
+            Self::Index => crate::ui_text::search_phase_index(),
         }
     }
 }

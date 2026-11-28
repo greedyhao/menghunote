@@ -259,22 +259,117 @@ worker/配置/解析器返回的错误原文、公开 id、fingerprint 值、URL
 
 ### 9.5 未迁移清单（明确后置）
 
-- **同步面板内部**（`dev_sync/panel.rs`：设备/邀请/轮换/基线/最近错误等全部文案）；
-- **onboarding**：Welcome/Create/Join/InvitePending/Working/Backup/Error 页面、
-  relay 模式选择器（Create/Join/设置共用）、表单校验错误；
-- **图谱覆盖层**：标题、统计 hint、过滤器（文件夹/标签/无标签/未解析）、
-  搜索框、空态、复位/关闭按钮；
-- **编辑器**：外部链接确认框（`取消`/`打开`/`打开外部链接？`/记住 scheme）、
-  复制链接/复制 Markdown 的 notice、表格工具条（加行/加列/编辑源码等）、
-  图片/Mermaid 工具条、搜索浮层；
-- **侧栏其它**：重命名输入框错误、导入错误/提示、右键菜单项
-  （重命名/新建笔记/新建文件夹/删除）、导出过程的提示；
-- **设置页剩余**：V2 管理区标题（实验、默认隐藏）、fingerprint 明细行标签、
-  安全暂停类别、API 版本说明行、保存成功 notice、配置保存失败/找不到实例等
-  带动态值的错误提示（这些属“错误原文”边界）；
-- **编辑器空态**：`没有打开的笔记（从左侧选一篇）`；
-- 日期/数字/相对时间格式化、RTL、字体/CJK 换行、复数 `zero/few/many`、
-  插件运行时命名空间装载。
+- ~~**同步面板内部**~~ —— **已迁移（2026-11-27）**：`dev_sync/panel.rs` +
+  `dev_sync/state.rs` 的设备/邀请/轮换/基线/最近错误/状态行/命令名等固定文案
+  全部走 `sync_panel.*`（168 key / 25 子命名空间）；
+- ~~**onboarding**~~ —— **已迁移（2026-11-27）**：Welcome/Create/Join/
+  InvitePending/Working/Backup/Error 七页的固定文案走 `onboarding.*`（117 key）；
+  relay 模式说明与表单校验**原文**仍属错误原文边界；
+- ~~**图谱覆盖层**~~ —— **已迁移（2026-11-27）**：标题/范围/过滤器/搜索框/
+  空态/复位/关闭/统计 hint/notice 全部走 `graph.*`（26 key）；
+- ~~**搜索浮层**~~ —— **已迁移（2026-11-27）**：占位符/状态行/计数/命中/折叠/
+  整词开关/索引阶段名走 `search.*`（18 key）；
+- ~~**编辑器**~~ —— **已迁移（2026-11-27）**：外部链接确认框、复制链接/
+  复制 Markdown/图片/代码 notice、表格工具条（加行/加列/删除行/删除列/插入行/列）、
+  图片/画布/Mermaid 状态占位、附件链接保存、插入/粘贴提示、编辑器空态走
+  `editor.*`（47 key）；表格拖拽 ghost、links 物化错误原文、`.base` 加载占位
+  仍属错误原文/诊断边界；
+- ~~**侧栏其它**~~ —— **已迁移（2026-11-27）**：右键菜单（重命名/删除/
+  新建笔记/新建文件夹/历史记录…）、重命名错误与链接联动提示、导入/导出提示、
+  拖放移动结果、历史记录覆盖层、回收站覆盖层走 `sidebar.*` / `history.*` /
+  `trash.*`（86 key）；错误原文与 `eprintln!` 日志仍不译；
+- ~~**设置页剩余**~~ —— **已迁移（2026-11-27）**：V2 管理区标题（实验、默认
+  隐藏）、fingerprint 明细行标签、安全暂停类别、API 版本说明行、保存成功 notice、
+  配置保存失败/找不到实例等**固定前缀/标签**走 `settings.*`（65 key）；
+  带动态值的错误原文、仓库切换菜单、兜底库名仍不译；
+- ~~**编辑器空态**~~ —— **已迁移（2026-11-27）**：`editor.empty.no_note`
+  （`没有打开的笔记（从左侧选一篇）`）；
+- **非文案项（明确后置）**：日期/数字/相对时间格式化、RTL、字体/CJK 换行、
+  复数 `zero/few/many`、插件运行时命名空间装载——这些是格式化/布局/装载
+  基础设施，不属于「固定文案迁移」；见 §9.4 与各实现记录。
+
+> **2026-11-27 收口**：ADR §9.5 的**文案迁移项已全部完成**——图谱/搜索 44、
+> 同步面板 168、onboarding 117、编辑器 47、侧栏/历史/回收站 86、设置页/指纹 65，
+> 合计 **527** 个 key（中英各 527 条；catalog 总计 906 条/语言）。中文逐字不变、
+> 动态数据/错误原文/日志不译、`debug_selector` 未变；各切片测试与 app 默认
+> **1199** / dev-sync **1349** 全绿。剩余仅上列非文案项，以及各记录中标注的
+> 「错误原文边界」（`layout.rs` / `*FailureKind::hint` / `sanitize` 的 `{detail}` 等）。
+> **Windows 英文界面观感（表格按钮/菜单宽度/同步面板高度）待用户真机验收。**
+
+> **2026-11-27 实施记录**：图谱覆盖层 + 搜索浮层已迁出（`graph.*` 26 +
+> `search.*` 18 个 key，中英 catalog 各 44 条；占位符 ALLOWED 26→40，新增
+> `nodes/edges/unresolved/depth/shown_* /total_* /target/phase/done/total/label/percent`）。
+> 迁移走 `ui_text`（渲染与测试共用）；中文逐字保持不变，英文新增自然翻译；
+> 动态数据（标题/文件夹/标签/路径/错误原文）仍不翻译。搜索框占位在
+> `search_input.rs` 构造时取一次，已打开的浮层切语言后需重开才更新（旧实现同样
+> 不随语言变化，非回归）。测试：i18n **16**、`headless_graph` **17**、
+> `app --lib graph` **36**、app 全量 exit 0；fmt/clippy 干净。
+
+> **2026-11-27 实施记录（同步面板）**：`sync_panel.*` **168** key（25 个子命名空间），
+> 中英 catalog 各 168 条；`CommandKind/BusyReason/Phase/DevSyncState/CloseState::label`
+> 改走 `ui_text`（返回 `String`），`DevSyncPanel` 的按钮/状态行/错误行/设备/邀请/
+> 审批/轮换/移除确认区全部迁移；`task_label` 改为 `PanelTask` 枚举（不再拿译文当
+> 状态比较）；删除 6 个 `pub const` 文案常量。中文逐字不变（含状态行 `｜`/`：` 拼接，
+> lib 单测 `sync_panel_state_line_is_byte_exact` 固定）；设备名/id/指纹/路径/错误原文
+> 不翻译。占位符 ALLOWED 40→57。测试：i18n **16**、`dev_sync_ui`（dev-sync）**5**、
+> `app --lib dev_sync` **60**、app 默认 **1195** / dev-sync **1345** 全绿；fmt/clippy
+> （默认 + dev-sync）干净。英文面板比中文高约 98px（dev-sync 设置卡片内语言行余量
+> 约 5px）；再改英文文案需重跑 `headless_language_ui`。
+
+> **2026-11-27 实施记录（onboarding）**：`onboarding.*` **117** key（`welcome` 23 /
+> `common` 5 / `create` 16 / `join` 21 / `invite` 17 / `working` 8 / `backup` 19 /
+> `error` 8），中英各 117 条；七页渲染函数与直接 helper（`RetryKind`/`WorkingKind`/
+> `CreateStage`/`JoinStage`/`InviteStage::label`、`backup_invite_ttl_text`、
+> `join_dev_notice`、`welcome_action_card`、5 处 `FormInput` placeholder）改走
+> `ui_text`；`WorkingState.stage` 改 `Option<String>`；删除 `INVITE_EMPTY_HINT`。
+> 中文逐字不变（117/117 脚本对齐，含连续空格与 `·`/`｜`）；`debug_selector` 多重集
+> 92 个与迁移前一致。未迁：`layout.rs` 错误 Display、`*FailureKind::hint` 的
+> 「技术细节」原文、`invite_copy.rs`、`State::Opening`、设置页/指纹区（下一片）。
+> 测试：i18n **16**、`onboarding_create_link`(dev-sync) **8**、`sync_ui_product`
+> **11**、app 默认 **1196** / dev-sync **1346** 全绿；fmt/clippy（默认 + dev-sync）
+> 干净。
+
+> **2026-11-27 实施记录（编辑器）**：`editor.*` **47** key（image 3 / canvas 3 /
+> mermaid 3 / table 6 / copy 4 / attachment 5 / link 11 / insert 11 / empty 1），
+> 中英各 47 条；`TableStructureAction/TableDeleteAxis::label` 改走 `ui_text`
+> （返回 `String`），`{:?}` 两处改为 `{reason}` + 调用点 `format!("{:?}")`（输出
+> 逐字一致）；占位符 ALLOWED 57→60（`actual/wanted/live_rev`）。中文逐字不变
+> （47/47 回查）；`debug_selector` 多重集未变；`shell.rs` 只改空态一行。
+> 未迁：表格拖拽 ghost、links 物化错误原文、`.base` 加载占位、`eprintln!` 日志。
+> 注意：英文表格按钮文案（`+ Row`/`Delete row`）比中文宽，固定 34/46px 宽度可能
+> 裁剪，需 Windows 真机观感验收。测试：i18n **16**、`app --lib editor` **123**、
+> `headless_ui` **9**、app 默认 **1197** / dev-sync **1347** 全绿；fmt/clippy
+> （默认 + dev-sync）干净。
+
+> **2026-11-27 实施记录（侧栏/历史/回收站）**：`sidebar.*` **53** + `history.*` **22**
+> + `trash.*` **11** = **86** key（中英各 86 条）；侧栏菜单/重命名/导入/导出/
+> 拖放移动/结构门禁/标题编辑共用提示、历史记录覆盖层、回收站覆盖层全部走
+> `ui_text`；删除 `note_history.rs` 6 个与 `trash.rs` 14 个 `pub const` 文案常量，
+> 改为取文案函数（`render_menu` 的 `label` 参数改 `String`）；占位符 ALLOWED
+> 60→70（`duplicate/updated/links/failed/retry/source/refs/imported/stem/suffix`）。
+> 中文逐字不变（86/86 回查）；`debug_selector` 零改动；`sidebar_rename.rs` 未改
+> （输入组件只发事件，提示在 shell 渲染）。未迁：`write_structure` 动态 action
+> 失败模板、`ImportSource::label`（`editor/clipboard.rs`，切片外）、错误原文、
+> 未命名笔记标题（落库标题不翻译）。测试：i18n **16**、`headless_sidebar_sort`
+> **8**、`headless_ui` **9**、`headless_trash` **10**、app 默认 **1198** /
+> dev-sync **1348** 全绿；fmt/clippy（默认 + dev-sync）干净。英文菜单项比中文宽，
+> `MENU_WIDTH=148` 固定值可能贴边，**Windows 英文界面观感待验收**。
+
+> **2026-11-27 实施记录（设置页/指纹）**：`settings.*` 追加 **65** key
+> （vault_manager 21 / fingerprint 22 / v2 5 / save 4 / security 4 /
+> api_version 3 / copy 3 / templates+daily_notes+vault_path 3），中英各 65 条
+> （catalog 841→906）。`render_settings` / `render_vault_manager` /
+> `render_shortcuts_section` / `render_settings_fingerprint`、指纹明细行、
+> V2 实验区、保存/复制/安全暂停 notice 全部走 `ui_text`；删除
+> `fingerprint::{NOT_TRUSTED, FINGERPRINT_NOTICE}` 两个 `pub const`；
+> `settings_copy_public` 的 `label` 改 `&str`；占位符 ALLOWED 70→81
+> （`instance_id/display/api/creation/vault_id/origin/rev/hash/epoch/log_id/hint`）。
+> 中文逐字不变（57 条运行期字面量回查，含 13 连续空格与多行复制文本）；
+> `debug_selector` 零改动；`templates.rs` / `daily_notes.rs` 复核后无遗留 UI 文案
+> （剩余中文是落库默认目录名与日志）。未迁：`render_vault_menu`、兜底库名、
+> Error 页 public fields、表单校验错误原文、`sanitize` 的 `{detail}`。测试：
+> i18n **16**、`headless_ui` **9**、`headless_language_ui`(dev-sync) **1**、
+> app 默认 **1199** / dev-sync **1349** 全绿；fmt/clippy（默认 + dev-sync）干净。
 
 ### 9.6 测试与验证
 

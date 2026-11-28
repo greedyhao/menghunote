@@ -47,6 +47,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use gpui::{point, px, Pixels, Point, Size};
 use menghunote_storage::{Row, Value, Vault};
 
+use crate::ui_text;
+
 /// 模型坐标里的一个点（逻辑像素；只在内存里，不落库）。
 pub type GraphPoint = Point<f32>;
 
@@ -1014,58 +1016,65 @@ impl GraphModel {
     }
 }
 
-/// 头部统计行（纯函数；UI 与测试共用同一份文案）。
+/// 头部统计行（UI 与测试共用同一份文案；固定文案走 [`crate::ui_text`]）。
 ///
 /// 空图 / 正常 / 被上限截断 / 被过滤隐藏四种形态都写清楚：
-/// **只提示，不假装全部画完了**。
+/// **只提示，不假装全部画完了**。数量/深度是动态数据，用 `{name}` 插值；
+/// 中文默认文案与迁移前逐字一致（ADR 0020 §9.5 图谱条目的落地）。
 #[must_use]
 pub fn hint_line(model: &GraphModel) -> String {
     if model.is_empty() {
         if model.hidden_nodes() > 0 {
-            return format!(
-                "当前过滤下没有可显示的节点（整库 {} 篇）",
-                model.hidden_nodes()
-            );
+            return ui_text::graph_hint_empty_filtered(model.hidden_nodes() as u64);
         }
-        return "图谱是空的：先写一篇笔记，再用 [[双链]] 连起来".to_owned();
+        return ui_text::graph_hint_empty();
     }
     let scope = model.scope();
     let mut line = if scope.is_local() {
-        format!("局部 {} 跳", scope.clamped_depth())
+        ui_text::graph_hint_scope_local(
+            scope.clamped_depth() as u64,
+            model.node_count() as u64,
+            model.edge_count() as u64,
+            model.unresolved_links() as u64,
+        )
     } else {
-        "全库".to_owned()
+        ui_text::graph_hint_scope_full(
+            model.node_count() as u64,
+            model.edge_count() as u64,
+            model.unresolved_links() as u64,
+        )
     };
-    line.push_str(&format!(
-        " · 节点 {} · 边 {} · 未解析 {}",
-        model.node_count(),
-        model.edge_count(),
-        model.unresolved_links()
-    ));
     if model.self_links() > 0 {
-        line.push_str(&format!(" · 自环 {}（不画）", model.self_links()));
+        line.push_str(&ui_text::graph_hint_self_links(model.self_links() as u64));
     }
     if model.dangling_links() > 0 {
-        line.push_str(&format!(" · 悬空 {}（不画）", model.dangling_links()));
+        line.push_str(&ui_text::graph_hint_dangling(model.dangling_links() as u64));
     }
     if let Some(truncation) = model.truncation() {
-        let total = if scope.is_local() {
-            "范围内"
+        let segment = if scope.is_local() {
+            ui_text::graph_hint_truncated_local(
+                truncation.shown_nodes as u64,
+                truncation.shown_edges as u64,
+                truncation.total_nodes as u64,
+                truncation.total_edges as u64,
+            )
         } else {
-            "整库"
+            ui_text::graph_hint_truncated_full(
+                truncation.shown_nodes as u64,
+                truncation.shown_edges as u64,
+                truncation.total_nodes as u64,
+                truncation.total_edges as u64,
+            )
         };
-        line.push_str(&format!(
-            " · 超过显示上限，只画前 {} 个节点 / {} 条边（{total} {} / {}）",
-            truncation.shown_nodes,
-            truncation.shown_edges,
-            truncation.total_nodes,
-            truncation.total_edges
-        ));
+        line.push_str(&segment);
     }
     if model.hidden_nodes() > 0 {
-        line.push_str(&format!(" · 已隐藏 {} 个节点", model.hidden_nodes()));
+        line.push_str(&ui_text::graph_hint_hidden_nodes(
+            model.hidden_nodes() as u64
+        ));
     }
     if model.options().show_unresolved && model.ghost_count() > 0 {
-        line.push_str(&format!(" · 未解析占位 {}", model.ghost_count()));
+        line.push_str(&ui_text::graph_hint_ghosts(model.ghost_count() as u64));
     }
     line
 }
@@ -1577,6 +1586,35 @@ mod tests {
             .collect()
     }
 
+    /// 统计行文案（当前语言是进程级状态：与其它切换语言的测试串行，避免读到英文）。
+    fn hint(model: &GraphModel) -> String {
+        let _guard = menghunote_i18n::lock_for_test();
+        hint_line(model)
+    }
+
+    /// 中文统计行必须与迁移前**逐字一致**（ADR 0020 §9.5 图谱条目）。
+    #[test]
+    fn hint_line_chinese_text_is_byte_exact() {
+        let model = build(
+            vec![note("t1", "a", "A", None), note("t2", "b", "B", None)],
+            vec![
+                link("a", Some("a")),       // 自环
+                link("a", None),            // 未解析
+                link("a", Some("missing")), // 悬空
+                link("a", Some("b")),       // 正式边
+            ],
+        );
+        assert_eq!(
+            hint(&model),
+            "全库 · 节点 2 · 边 1 · 未解析 1 · 自环 1（不画） · 悬空 1（不画）"
+        );
+        let empty = build(Vec::new(), Vec::new());
+        assert_eq!(
+            hint(&empty),
+            "图谱是空的：先写一篇笔记，再用 [[双链]] 连起来"
+        );
+    }
+
     #[test]
     fn empty_graph_is_empty_and_has_no_layout() {
         let model = build(Vec::new(), vec![link("a", Some("b"))]);
@@ -1590,7 +1628,7 @@ mod tests {
             "没有活节点的库不该因为脏 links 行改变统计"
         );
         assert!(model.neighbors("a").is_empty());
-        assert!(hint_line(&model).contains("空的"));
+        assert!(hint(&model).contains("空的"));
         assert_eq!(model.ghost_count(), 0);
         assert_eq!(model.hidden_nodes(), 0);
     }
@@ -1697,7 +1735,7 @@ mod tests {
         assert_eq!(a.in_degree, 0, "自环不进度数");
         assert_eq!(model.neighbors("a").len(), 1);
         assert!(!model.are_adjacent(0, 0));
-        assert!(hint_line(&model).contains("自环 1"));
+        assert!(hint(&model).contains("自环 1"));
     }
 
     #[test]
@@ -1714,9 +1752,9 @@ mod tests {
         assert_eq!(model.unresolved_links(), 1);
         assert_eq!(model.dangling_links(), 1);
         assert_eq!(model.ghost_count(), 0, "默认不画未解析占位（G1 口径）");
-        let hint = hint_line(&model);
-        assert!(hint.contains("未解析 1"), "{hint}");
-        assert!(hint.contains("悬空 1"), "{hint}");
+        let line = hint(&model);
+        assert!(line.contains("未解析 1"), "{line}");
+        assert!(line.contains("悬空 1"), "{line}");
     }
 
     #[test]
@@ -1855,9 +1893,9 @@ mod tests {
         assert_eq!(truncation.total_edges, 3);
         assert_eq!(truncation.shown_nodes, 2);
         assert_eq!(truncation.shown_edges, 1);
-        let hint = hint_line(&model);
-        assert!(hint.contains("超过显示上限"), "{hint}");
-        assert!(hint.contains("整库 4 / 3"), "{hint}");
+        let line = hint(&model);
+        assert!(line.contains("超过显示上限"), "{line}");
+        assert!(line.contains("整库 4 / 3"), "{line}");
         // 度数只算保留下来的边（画面与数字一致）。
         assert_eq!(model.node("n0").expect("n0").out_degree, 1);
         assert_eq!(model.node("n1").expect("n1").in_degree, 1);
@@ -2005,7 +2043,7 @@ mod tests {
         assert_eq!(depth_one.edge_count(), 2);
         assert_eq!(depth_one.hidden_nodes(), 2);
         assert_eq!(depth_one.scope().clamped_depth(), 1);
-        assert!(hint_line(&depth_one).contains("局部 1 跳"));
+        assert!(hint(&depth_one).contains("局部 1 跳"));
         // 全库图不受影响。
         let full = build(notes, links);
         assert_eq!(full.node_count(), 5);
@@ -2026,7 +2064,7 @@ mod tests {
         );
         assert!(missing.is_empty());
         assert_eq!(missing.hidden_nodes(), 2);
-        assert!(hint_line(&missing).contains("没有可显示的节点"));
+        assert!(hint(&missing).contains("没有可显示的节点"));
         // 中心被文件夹过滤掉 → 空图（口径：过滤先于 BFS）。
         let filtered = build_with(
             notes,
@@ -2065,7 +2103,7 @@ mod tests {
         );
         assert_eq!(titles(&work), ["工作笔记"]);
         assert_eq!(work.hidden_nodes(), 2);
-        assert!(hint_line(&work).contains("已隐藏 2 个节点"));
+        assert!(hint(&work).contains("已隐藏 2 个节点"));
         // `Some("")` = 根级笔记。
         let root = build_with(
             notes,
@@ -2138,7 +2176,7 @@ mod tests {
         assert_eq!(shown.ghosts()[0].target, "未解析");
         assert_eq!(shown.edge_count(), 1, "占位不是正式边");
         assert_eq!(shown.node_count(), 2, "占位不是正式节点");
-        assert!(hint_line(&shown).contains("未解析占位 1"));
+        assert!(hint(&shown).contains("未解析占位 1"));
         // 确定性：同一输入两次派生坐标一致。
         let again = build_with(notes, Vec::new(), links, GraphScope::full(), options);
         assert_eq!(
@@ -2298,9 +2336,9 @@ mod tests {
         assert_eq!(truncation.total_nodes, 3, "total 是过滤后的范围内总数");
         assert_eq!(truncation.shown_nodes, 2);
         assert_eq!(model.hidden_nodes(), 1, "根笔记被过滤隐藏");
-        let hint = hint_line(&model);
-        assert!(hint.contains("整库 3 / 0"), "{hint}");
-        assert!(hint.contains("已隐藏 1 个节点"), "{hint}");
+        let line = hint(&model);
+        assert!(line.contains("整库 3 / 0"), "{line}");
+        assert!(line.contains("已隐藏 1 个节点"), "{line}");
     }
 
     #[test]

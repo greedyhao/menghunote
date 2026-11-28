@@ -111,17 +111,17 @@ pub struct SearchInput {
     state: RenameState,
     /// 焦点句柄。
     focus_handle: gpui::FocusHandle,
-    /// 占位符（空串时显示）。
-    placeholder: &'static str,
+    /// 占位符（空串时显示；由调用方从 [`crate::ui_text`] 取文案）。
+    placeholder: String,
 }
 
 impl SearchInput {
-    /// 新建一个空输入框。
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    /// 新建一个空输入框；`placeholder` 是空文本时的占位文案。
+    pub fn new(cx: &mut Context<Self>, placeholder: String) -> Self {
         Self {
             state: RenameState::selecting_all(""),
             focus_handle: cx.focus_handle(),
-            placeholder: "搜索笔记…",
+            placeholder,
         }
     }
 
@@ -320,7 +320,7 @@ impl EntityInputHandler for SearchInput {
 
 impl Render for SearchInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let placeholder = self.placeholder;
+        let placeholder = self.placeholder.clone();
         div()
             .w_full()
             .h(px(28.0))
@@ -345,7 +345,7 @@ impl Render for SearchInput {
 /// 只负责"画一行文本 + 选区 + 光标 + 注册输入处理器"的元素。
 struct SearchElement {
     input: Entity<SearchInput>,
-    placeholder: &'static str,
+    placeholder: String,
 }
 
 // gpui-pre 0.3.14 起 `Element` 有 blanket `IntoElement`（`impl<T: Element> IntoElement for T`），
@@ -402,7 +402,7 @@ impl Element for SearchElement {
         let display = state.display();
         let empty = display.is_empty();
         let text = if empty {
-            self.placeholder.to_owned()
+            self.placeholder.clone()
         } else {
             display.clone()
         };

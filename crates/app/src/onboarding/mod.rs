@@ -82,12 +82,11 @@ pub use create::{
 };
 pub use fingerprint::{
     load as load_pin_fingerprint, BootstrapFingerprint, FingerprintState, PinFingerprint,
-    FINGERPRINT_NOTICE, NOT_TRUSTED,
 };
 pub use input::{FormInput, FormInputEvent};
 pub use invite::{
     InviteCheckRequest, InviteEvent, InviteFailureKind, InviteJob, InviteOutcome,
-    InvitePendingFacts, InviteRedeemRequest, InviteStage, INVITE_EMPTY_HINT,
+    InvitePendingFacts, InviteRedeemRequest, InviteStage,
 };
 pub use invite_copy::{
     CopyInviteEvent, CopyInviteJob, CopyInviteRequest, CopyInviteStage, InviteCopyFailure,

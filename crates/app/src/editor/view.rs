@@ -149,11 +149,11 @@ enum TableStructureAction {
 }
 
 impl TableStructureAction {
-    /// 点击走到表格结构动作（加行 / 加列）的日志名。
-    const fn label(self) -> &'static str {
+    /// 表格结构动作（加行 / 加列）的日志名（跟随界面语言，经 `ui_text` 取文案）。
+    fn label(self) -> String {
         match self {
-            Self::Row => "加行",
-            Self::Column => "加列",
+            Self::Row => ui_text::editor_table_add_row(),
+            Self::Column => ui_text::editor_table_add_column(),
         }
     }
 }
@@ -171,11 +171,11 @@ enum TableDeleteAxis {
 }
 
 impl TableDeleteAxis {
-    /// 日志/提示用的中文名。
-    const fn label(self) -> &'static str {
+    /// 表格删除动作的日志名（跟随界面语言，经 `ui_text` 取文案）。
+    fn label(self) -> String {
         match self {
-            Self::Row => "删除行",
-            Self::Column => "删除列",
+            Self::Row => ui_text::editor_table_delete_row(),
+            Self::Column => ui_text::editor_table_delete_column(),
         }
     }
 }
@@ -1325,9 +1325,9 @@ impl EditorView {
             return alt;
         }
         match state {
-            ImageState::Loading => "图片加载中…".to_owned(),
-            ImageState::Missing => "图片缺失或待同步".to_owned(),
-            ImageState::Failed(_) => "图片无法预览".to_owned(),
+            ImageState::Loading => ui_text::editor_image_loading(),
+            ImageState::Missing => ui_text::editor_image_missing(),
+            ImageState::Failed(_) => ui_text::editor_image_failed(),
             ImageState::Ready(_) => String::new(),
         }
     }
@@ -1507,9 +1507,9 @@ impl EditorView {
             return text;
         }
         match state {
-            ImageState::Loading => "画布预览加载中…".to_owned(),
-            ImageState::Missing => "画布笔记不存在".to_owned(),
-            ImageState::Failed(_) => "画布预览失败".to_owned(),
+            ImageState::Loading => ui_text::editor_canvas_loading(),
+            ImageState::Missing => ui_text::editor_canvas_missing(),
+            ImageState::Failed(_) => ui_text::editor_canvas_failed(),
             ImageState::Ready(_) => String::new(),
         }
     }
@@ -1630,9 +1630,9 @@ impl EditorView {
     fn mermaid_label(state: &MermaidPreviewState) -> Option<String> {
         match state {
             MermaidPreviewState::Ready(_) => None,
-            MermaidPreviewState::Waiting => Some("等待光标移出后渲染…".to_owned()),
-            MermaidPreviewState::Loading => Some("Mermaid 渲染中…".to_owned()),
-            MermaidPreviewState::Failed(_) => Some("Mermaid 渲染失败".to_owned()),
+            MermaidPreviewState::Waiting => Some(ui_text::editor_mermaid_waiting()),
+            MermaidPreviewState::Loading => Some(ui_text::editor_mermaid_loading()),
+            MermaidPreviewState::Failed(_) => Some(ui_text::editor_mermaid_failed()),
         }
     }
 
@@ -1689,7 +1689,7 @@ impl EditorView {
                     MermaidPreviewState::Failed(_) => (
                         MermaidObjectState::Failed,
                         None,
-                        Some("Mermaid 渲染失败".to_owned()),
+                        Some(ui_text::editor_mermaid_failed()),
                     ),
                 };
                 let display = projection.object_display_range(mermaid.span());
@@ -4030,11 +4030,11 @@ impl EditorView {
             }
             LinkMenuAction::CopyLink => {
                 cx.write_to_clipboard(ClipboardItem::new_string(hit.dest));
-                self.link_notice = Some("已复制链接".to_owned());
+                self.link_notice = Some(ui_text::editor_copy_link());
             }
             LinkMenuAction::CopyMarkdown => {
                 cx.write_to_clipboard(ClipboardItem::new_string(hit.markdown));
-                self.link_notice = Some("已复制 Markdown".to_owned());
+                self.link_notice = Some(ui_text::editor_copy_markdown());
             }
         }
         cx.notify();
@@ -4167,7 +4167,7 @@ impl EditorView {
                 self.save_asset_link(&hash, markdown, cx);
             }
             LinkTarget::InvalidAsset => {
-                self.link_notice = Some("无效的附件链接（asset:// 需要 64 位小写哈希）".to_owned());
+                self.link_notice = Some(ui_text::editor_attachment_invalid_link());
             }
         }
         cx.notify();
@@ -4190,7 +4190,7 @@ impl EditorView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(SharedString::from("选择保存附件的文件夹")),
+            prompt: Some(SharedString::from(ui_text::editor_attachment_pick_folder())),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -4216,10 +4216,10 @@ impl EditorView {
                         .file_name()
                         .and_then(|name| name.to_str())
                         .unwrap_or(&display_name);
-                    format!("已保存附件：{actual}")
+                    ui_text::editor_attachment_saved(actual)
                 }
-                Ok(None) => "附件字节尚未下载到本机，请先同步".to_owned(),
-                Err(error) => format!("保存附件失败：{error}"),
+                Ok(None) => ui_text::editor_attachment_not_downloaded(),
+                Err(error) => ui_text::editor_attachment_save_failed(&error),
             };
             let _ = this.update(cx, |view, cx| {
                 view.link_notice = Some(notice);
@@ -4294,7 +4294,7 @@ impl EditorView {
                 cx.notify();
             }
             (None, None) => {
-                self.link_notice = Some("链接目标为空".to_owned());
+                self.link_notice = Some(ui_text::editor_link_target_empty());
                 cx.notify();
             }
         }
@@ -4304,7 +4304,7 @@ impl EditorView {
     fn scroll_to_heading(&mut self, heading: &str, cx: &mut Context<Self>) -> bool {
         let wanted = link::normalize_heading(heading);
         if wanted.is_empty() {
-            self.link_notice = Some("链接标题为空".to_owned());
+            self.link_notice = Some(ui_text::editor_link_heading_empty());
             cx.notify();
             return false;
         }
@@ -4320,7 +4320,7 @@ impl EditorView {
             }
         }
         let Some(start) = found else {
-            self.link_notice = Some(format!("未找到标题「{wanted}」"));
+            self.link_notice = Some(ui_text::editor_link_heading_not_found(&wanted));
             cx.notify();
             return false;
         };
@@ -4911,7 +4911,7 @@ impl EditorView {
             "[menghunote] 复制图片对象（行 {line}，{}，{byte_len} 字节）",
             import_format.extension()
         );
-        self.link_notice = Some("已复制图片".to_owned());
+        self.link_notice = Some(ui_text::editor_copy_image());
         cx.notify();
         true
     }
@@ -5339,7 +5339,7 @@ impl EditorView {
     /// `link_notice`（非阻塞、下一次点击/按键清掉）。
     pub(crate) fn copy_code_block(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.link_notice = Some("已复制代码".to_owned());
+        self.link_notice = Some(ui_text::editor_copy_code());
         self.swallow_mouse_up = true;
         cx.notify();
     }
@@ -5542,10 +5542,10 @@ impl EditorView {
         timeout: Duration,
     ) -> Result<usize, String> {
         if self.frozen_by_external_commit() {
-            return Err("同步持闸中，未改写当前笔记".to_owned());
+            return Err(ui_text::editor_insert_sync_gate_rewrite());
         }
         if self.is_composing() {
-            return Err("输入法组合中，未改写当前笔记".to_owned());
+            return Err(ui_text::editor_insert_ime_rewrite());
         }
         let source = self.controller.source_text();
         let renames = plan_wiki_link_renames(&source, old_title, new_title, linked_targets);
@@ -5557,14 +5557,17 @@ impl EditorView {
         let request = self
             .controller
             .compose_edits(edits.clone())
-            .map_err(|error| format!("构造链接改写请求失败：{error}"))?;
+            .map_err(|error| ui_text::editor_link_rewrite_compose_failed(&error.to_string()))?;
         let Some(outcome) = self.submit_request(Some(request)) else {
-            return Err("链接改写请求未被受理".to_owned());
+            return Err(ui_text::editor_link_rewrite_not_accepted());
         };
         let target_live_rev = match outcome {
             EditOutcome::Applied(applied) => applied.live_rev,
             EditOutcome::Rejected(rejected) => {
-                return Err(format!("链接改写被拒：{:?}", rejected.reason));
+                return Err(ui_text::editor_link_rewrite_denied(&format!(
+                    "{:?}",
+                    rejected.reason
+                )));
             }
             EditOutcome::Stale(stale) => {
                 return Err(format!(
@@ -7511,13 +7514,13 @@ impl EditorView {
     /// （它会按会话坐标插一段 Markdown 并落库引用）。
     fn import_blocked_reason(&mut self, allow_cell_text: bool) -> Option<String> {
         if self.frozen_by_external_commit() {
-            return Some("同步持闸中，暂不能粘贴/拖放导入".to_owned());
+            return Some(ui_text::editor_insert_sync_gate_paste());
         }
         if self.is_composing() {
-            return Some("输入法组合中：请先上屏或按 Esc".to_owned());
+            return Some(ui_text::editor_insert_ime_paste());
         }
         if !allow_cell_text && self.is_editing_table_cell() {
-            return Some("单元格编辑中：请先提交（Enter）或取消（Esc）".to_owned());
+            return Some(ui_text::editor_insert_cell_edit());
         }
         None
     }
@@ -7571,7 +7574,7 @@ impl EditorView {
                 eprintln!("[menghunote] {}：剪贴板里没有可导入的内容", source.label());
                 let report = ImportReport {
                     source,
-                    result: Err("剪贴板里没有可插入的内容".to_owned()),
+                    result: Err(ui_text::editor_insert_clipboard_empty()),
                 };
                 cx.emit(EditorEvent::ImportReported(Box::new(report)));
                 cx.notify();
@@ -7639,7 +7642,7 @@ impl EditorView {
             || self.current_source_offset()? != anchor
         {
             self.import_writer.rollback(&stored);
-            return Err("插入点已变化，请重试".to_owned());
+            return Err(ui_text::editor_insert_anchor_changed());
         }
         // 3) 一个编辑事务（整批 Markdown 一次替换 = 一个撤销组）。
         //
@@ -7653,7 +7656,7 @@ impl EditorView {
             Ok(request) => request,
             Err(error) => {
                 self.import_writer.rollback(&stored);
-                return Err(format!("插入失败：{error}"));
+                return Err(ui_text::editor_insert_failed(&error.to_string()));
             }
         };
         match self.submit_request(request) {
@@ -7681,12 +7684,12 @@ impl EditorView {
                 self.import_writer.rollback(&stored);
                 Err(match other {
                     Some(EditOutcome::Rejected(rejected)) => {
-                        format!("插入被拒（{:?}）", rejected.reason)
+                        ui_text::editor_insert_rejected(&format!("{:?}", rejected.reason))
                     }
                     Some(EditOutcome::Stale(stale)) => {
-                        format!("插入基准过期（当前 live_rev={}）", stale.current_live_rev.0)
+                        ui_text::editor_insert_stale(stale.current_live_rev.0)
                     }
-                    _ => "插入未生效（输入被冻结或编辑请求为空）".to_owned(),
+                    _ => ui_text::editor_insert_not_applied(),
                 })
             }
         }
@@ -9360,7 +9363,7 @@ impl EditorView {
             size(px(width), px(height)),
         ));
 
-        let button = |id: &'static str, label: &'static str, enabled: bool, min_width: f32| {
+        let button = |id: &'static str, label: String, enabled: bool, min_width: f32| {
             let mut element = div()
                 .id(id)
                 .debug_selector(move || id.to_string())
@@ -9385,16 +9388,24 @@ impl EditorView {
         };
 
         let target_line = line;
-        let add_row = button("table-insert-row", "+ 行", true, button_width).on_click(cx.listener(
-            move |view, _event: &ClickEvent, window, cx| {
-                view.insert_table_row(target_line, Some(window), cx);
-            },
-        ));
-        let add_column = button("table-insert-column", "+ 列", true, button_width).on_click(
-            cx.listener(move |view, _event: &ClickEvent, window, cx| {
-                view.insert_table_column(target_line, Some(window), cx);
-            }),
-        );
+        let add_row = button(
+            "table-insert-row",
+            ui_text::editor_table_insert_row(),
+            true,
+            button_width,
+        )
+        .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+            view.insert_table_row(target_line, Some(window), cx);
+        }));
+        let add_column = button(
+            "table-insert-column",
+            ui_text::editor_table_insert_column(),
+            true,
+            button_width,
+        )
+        .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+            view.insert_table_column(target_line, Some(window), cx);
+        }));
         let mut bar = div()
             .id("table-actions")
             .debug_selector(|| "table-actions".to_string())
@@ -9427,10 +9438,17 @@ impl EditorView {
         // 窄到放不下整条浮层时整组隐藏（见上面的 `delete_visible`）。
         if let Some((_, row, column)) = delete_cell.filter(|_| delete_visible) {
             if delete_row_available {
-                let delete_row = button("table-delete-row", "删除行", true, delete_button_width)
-                    .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                let delete_row = button(
+                    "table-delete-row",
+                    ui_text::editor_table_delete_row(),
+                    true,
+                    delete_button_width,
+                )
+                .on_click(cx.listener(
+                    move |view, _event: &ClickEvent, window, cx| {
                         view.delete_table_row(target_line, row, Some(window), cx);
-                    }));
+                    },
+                ));
                 bar = bar.child(delete_row);
             }
             // 「删除列」永远渲染（让用户知道有这个动作）；只剩 1 列时是禁用态，
@@ -9438,7 +9456,7 @@ impl EditorView {
             let column_enabled = delete_column_enabled;
             let delete_column = button(
                 "table-delete-column",
-                "删除列",
+                ui_text::editor_table_delete_column(),
                 column_enabled,
                 delete_button_width,
             )
@@ -9699,7 +9717,7 @@ impl EditorView {
             .text_size(px(12.0))
             .text_color(theme::object_toolbar_text())
             .hover(|style| style.bg(theme::sidebar_selected_bg()))
-            .child(SharedString::from("取消"))
+            .child(SharedString::from(ui_text::editor_link_confirm_cancel()))
             .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
                 view.close_link_confirm(cx);
@@ -9718,7 +9736,7 @@ impl EditorView {
             .text_color(theme::link_confirm_primary_text())
             .bg(theme::link_confirm_primary_bg())
             .hover(|style| style.opacity(0.9))
-            .child(SharedString::from("打开"))
+            .child(SharedString::from(ui_text::editor_link_confirm_open()))
             .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
                 view.confirm_link_open(cx);
@@ -9746,13 +9764,15 @@ impl EditorView {
                 div()
                     .text_size(px(14.0))
                     .text_color(theme::text_color())
-                    .child(SharedString::from("打开外部链接？")),
+                    .child(SharedString::from(ui_text::editor_link_confirm_title())),
             )
             .child(
                 div()
                     .text_size(px(12.0))
                     .text_color(theme::table_actions_text_disabled())
-                    .child(SharedString::from(format!("目标：{target}"))),
+                    .child(SharedString::from(ui_text::editor_link_confirm_target(
+                        &target,
+                    ))),
             );
         if rememberable {
             panel = panel.child(
@@ -9783,7 +9803,7 @@ impl EditorView {
                         div()
                             .text_size(px(12.0))
                             .text_color(theme::table_actions_text_disabled())
-                            .child(SharedString::from("记住此 scheme（仅本机）")),
+                            .child(SharedString::from(ui_text::editor_link_confirm_remember())),
                     ),
             );
         }

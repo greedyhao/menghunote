@@ -29,6 +29,7 @@ use super::search_input::{SearchInput, SearchInputEvent};
 use super::search_service::{
     is_latest, QueryOptions, SearchReply, SearchService, SearchStatus, DEFAULT_LIMIT,
 };
+use super::ui_text;
 
 /// 打开一条搜索结果：`(note_id, window, app)`。
 pub type OpenHandler = Rc<dyn Fn(&str, &mut Window, &mut App) + 'static>;
@@ -95,14 +96,14 @@ pub enum StatusLine {
     },
 }
 
-/// 根据索引状态与命中总数算状态行（**纯函数**）。
+/// 根据索引状态与命中总数算状态行（**纯函数**；固定文案走 [`super::ui_text`]）。
 #[must_use]
 pub fn status_line_for(status: &SearchStatus, total: usize) -> StatusLine {
     match status {
         SearchStatus::Failed(message) => StatusLine::Text(message.clone()),
-        SearchStatus::Degraded(reason) => StatusLine::Text(format!("索引降级：{reason}")),
+        SearchStatus::Degraded(reason) => StatusLine::Text(ui_text::search_status_degraded(reason)),
         SearchStatus::Preparing => StatusLine::Progress {
-            label: "索引准备中…".to_owned(),
+            label: ui_text::search_status_preparing(),
             percent: None,
         },
         SearchStatus::Progress {
@@ -111,10 +112,11 @@ pub fn status_line_for(status: &SearchStatus, total: usize) -> StatusLine {
             total: stage_total,
         } => {
             let percent = super::search_service::progress_percent(*done, *stage_total);
+            let phase_label = phase.label();
             let label = if *stage_total == 0 {
-                format!("{}…", phase.label())
+                ui_text::search_status_progress_unknown(&phase_label)
             } else {
-                format!("{} {done}/{stage_total}", phase.label())
+                ui_text::search_status_progress(&phase_label, *done as u64, *stage_total as u64)
             };
             StatusLine::Progress { label, percent }
         }
@@ -122,14 +124,10 @@ pub fn status_line_for(status: &SearchStatus, total: usize) -> StatusLine {
     }
 }
 
-/// 结果总数文案（**纯函数**）。
+/// 结果总数文案（**纯函数**；0 条显示空态文案，其余用单复数两条 key）。
 #[must_use]
 pub fn count_text(total: usize) -> String {
-    if total == 0 {
-        "没有匹配的笔记".to_owned()
-    } else {
-        format!("{total} 条结果")
-    }
+    ui_text::search_count(total as u64)
 }
 
 /// 点 `Aa` 开关后的选项（**纯函数**）。
@@ -185,19 +183,19 @@ pub fn visible_line_count(total_lines: usize, expanded: bool) -> usize {
     }
 }
 
-/// 头部右侧的命中计数文案（**纯函数**）。
+/// 头部右侧的命中计数文案（**纯函数**；英文单复数两条 key）。
 #[must_use]
 pub fn header_count_text(matched_lines: usize) -> String {
-    format!("{matched_lines} 处命中")
+    ui_text::search_hits(matched_lines as u64)
 }
 
-/// 折叠按钮文案（**纯函数**）。
+/// 折叠按钮文案（**纯函数**；`展开` / `收起`）。
 #[must_use]
-pub fn fold_button_text(expanded: bool) -> &'static str {
+pub fn fold_button_text(expanded: bool) -> String {
     if expanded {
-        "收起"
+        ui_text::search_fold_collapse()
     } else {
-        "展开"
+        ui_text::search_fold_expand()
     }
 }
 
@@ -209,7 +207,9 @@ pub fn collapsed_hint_text(matched_lines: usize, shown: usize, expanded: bool) -
     if expanded || matched_lines <= shown {
         return None;
     }
-    Some(format!("还有 {} 行，点标题展开", matched_lines - shown))
+    Some(ui_text::search_collapsed_hint(
+        (matched_lines - shown) as u64,
+    ))
 }
 
 /// 把一条 `Hit` 收敛成展示用分组（**纯函数**）。
@@ -297,7 +297,8 @@ impl SearchOverlay {
         on_close: CloseHandler,
     ) -> Self {
         // 自绘输入（带 `EntityInputHandler`）：组件 `Input` **没有 IME**，见 search_input.rs 文档。
-        let input = cx.new(SearchInput::new);
+        // 占位文案走 `ui_text`（与图谱搜索框共用同一条 key）。
+        let input = cx.new(|cx| SearchInput::new(cx, ui_text::search_placeholder()));
         let state = Rc::new(RefCell::new(OverlayState::default()));
 
         let service = SearchService::start(vault, peer_id);
@@ -626,7 +627,9 @@ impl SearchOverlay {
                             .text_size(px(12.0))
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(match percent {
-                                Some(pct) => format!("{label}（{pct}%）"),
+                                Some(pct) => {
+                                    ui_text::search_status_progress_percent(label, u64::from(*pct))
+                                }
                                 None => label.clone(),
                             })),
                     )
@@ -654,8 +657,12 @@ impl SearchOverlay {
         let options = self.state.borrow().options;
         let mut row = div().flex().flex_row().gap_2();
         for (label, active, is_case) in [
-            ("Aa", options.case_sensitive, true),
-            ("整词", options.whole_word, false),
+            ("Aa".to_owned(), options.case_sensitive, true),
+            (
+                ui_text::search_toggle_whole_word(),
+                options.whole_word,
+                false,
+            ),
         ] {
             let mut button = div()
                 .id(if is_case {
@@ -944,9 +951,11 @@ mod status_tests {
         count_text, status_line_for, toggle_case_sensitive, toggle_whole_word, StatusLine,
     };
     use crate::search_service::{BuildPhase, QueryOptions, SearchStatus};
+    use menghunote_i18n::lock_for_test;
 
     #[test]
     fn count_text_says_n_results_or_empty() {
+        let _i18n = lock_for_test();
         assert_eq!(count_text(0), "没有匹配的笔记");
         assert_eq!(count_text(1), "1 条结果");
         assert_eq!(count_text(42), "42 条结果");
@@ -954,6 +963,7 @@ mod status_tests {
 
     #[test]
     fn status_takes_priority_over_count() {
+        let _i18n = lock_for_test();
         // 准备中 → 进度行，不显示"0 条结果"
         let preparing = status_line_for(&SearchStatus::Preparing, 0);
         assert!(matches!(
@@ -997,6 +1007,7 @@ mod status_tests {
 
     #[test]
     fn unknown_total_never_shows_zero_percent() {
+        let _i18n = lock_for_test();
         let line = status_line_for(
             &SearchStatus::Progress {
                 phase: BuildPhase::Materialize,
@@ -1039,6 +1050,7 @@ mod grouping_tests {
         collapsed_hint_text, fold_button_text, group_from_hit, header_count_text,
         visible_line_count, HitGroup, SnippetLine, COLLAPSED_LINES,
     };
+    use menghunote_i18n::lock_for_test;
     use menghunote_search::{Hit, SnippetLine as SearchLine};
 
     fn hit_with(lines: usize, matched: usize) -> Hit {
@@ -1075,6 +1087,7 @@ mod grouping_tests {
 
     #[test]
     fn collapse_hint_only_when_lines_are_hidden() {
+        let _i18n = lock_for_test();
         assert_eq!(
             collapsed_hint_text(6, 3, false),
             Some("还有 3 行，点标题展开".to_owned())
@@ -1085,6 +1098,7 @@ mod grouping_tests {
 
     #[test]
     fn header_text_reports_total_hits_and_fold_button() {
+        let _i18n = lock_for_test();
         assert_eq!(header_count_text(6), "6 处命中");
         assert_eq!(header_count_text(1), "1 处命中");
         assert_eq!(fold_button_text(false), "展开");

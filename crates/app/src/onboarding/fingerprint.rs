@@ -14,7 +14,9 @@
 //!
 //! 短展示只用于界面；复制按钮给的是完整值（[`FingerprintState::public_text`]），
 //! 方便用户带外核对。换服务器/清 pin **永远不会自动发生**——文案见
-//! [`FINGERPRINT_NOTICE`]。
+//! [`crate::ui_text::settings_fingerprint_notice`]。
+//!
+//! 文案统一走 [`crate::ui_text`]（ADR 0020 §9.5）：本模块只投影公开值，不写字面量。
 
 use menghunote_storage::Vault;
 use menghunote_sync::control_pin::{BootstrapAnchorV1, PinV1};
@@ -22,14 +24,6 @@ use menghunote_sync::error::SyncError;
 use menghunote_sync::ids;
 
 use super::layout::RelayMode;
-
-/// 无 durable pin 时的固定文案（**不提供**自动信任/继续）。
-pub const NOT_TRUSTED: &str =
-    "未建立信任（NeedsTrust）：还没有 durable 控制 pin；不会自动信任，也不提供「信任并继续」。";
-
-/// 指纹区的固定说明（换服务器/清 pin 都不自动发生）。
-pub const FINGERPRINT_NOTICE: &str =
-    "换服务器 / 清 pin 都不会自动发生：它们是独立的新实例或重新 Join；本页只读。";
 
 /// bootstrap 锚的公开指纹（`{rev, hash, epoch, log_id}`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +79,7 @@ impl PinFingerprint {
     #[must_use]
     pub fn short_record_hash(&self) -> String {
         self.record_hash.as_deref().map_or_else(
-            || "（无 hash：只有 rev 下界，禁止前进/同 rev 校验）".to_owned(),
+            crate::ui_text::settings_fingerprint_no_record_hash,
             short_hex,
         )
     }
@@ -109,20 +103,25 @@ impl PinFingerprint {
     /// 复制按钮用的**完整公开文本**（无秘密；供带外核对）。
     #[must_use]
     pub fn public_text(&self) -> String {
-        let mut text = format!(
-            "relay 模式：{}\ncanonical origin：{}\nrelay instance：{}\nrecord：rev {} · hash {}\n",
+        let record_hash = self
+            .record_hash
+            .clone()
+            .unwrap_or_else(crate::ui_text::settings_fingerprint_copy_no_hash);
+        let mut text = crate::ui_text::settings_fingerprint_copy_text(
             self.mode.as_str(),
-            self.origin,
-            self.instance_id,
+            &self.origin,
+            &self.instance_id,
             self.record_rev,
-            self.record_hash.as_deref().unwrap_or("（无）"),
+            &record_hash,
         );
         match &self.bootstrap {
-            Some(bootstrap) => text.push_str(&format!(
-                "bootstrap：rev {} · epoch {} · log_id {} · hash {}\n",
-                bootstrap.rev, bootstrap.epoch, bootstrap.log_id, bootstrap.hash
+            Some(bootstrap) => text.push_str(&crate::ui_text::settings_fingerprint_copy_bootstrap(
+                bootstrap.rev,
+                bootstrap.epoch,
+                &bootstrap.log_id,
+                &bootstrap.hash,
             )),
-            None => text.push_str("bootstrap：无锚\n"),
+            None => text.push_str(&crate::ui_text::settings_fingerprint_copy_bootstrap_none()),
         }
         text
     }
@@ -166,12 +165,12 @@ impl FingerprintState {
     #[must_use]
     pub fn headline(&self) -> String {
         match self {
-            Self::NotTrusted => NOT_TRUSTED.to_owned(),
-            Self::Pin(_) => "已提交 durable 控制 pin（下面全部是公开值）".to_owned(),
-            Self::Corrupt(detail) => format!(
-                "控制 pin 损坏（PinCorrupt）：同步停止，不自动重建/清 pin；请人工核对（{detail}）"
-            ),
-            Self::Unavailable(detail) => format!("尚未读取 pin 指纹：{detail}"),
+            Self::NotTrusted => crate::ui_text::settings_fingerprint_not_trusted(),
+            Self::Pin(_) => crate::ui_text::settings_fingerprint_pin_headline(),
+            Self::Corrupt(detail) => crate::ui_text::settings_fingerprint_corrupt_headline(detail),
+            Self::Unavailable(detail) => {
+                crate::ui_text::settings_fingerprint_unavailable_headline(detail)
+            }
         }
     }
 
@@ -182,29 +181,40 @@ impl FingerprintState {
             return Vec::new();
         };
         let mut lines = vec![
-            ("模式".to_owned(), pin.mode.as_str().to_owned()),
-            ("canonical origin".to_owned(), pin.origin.clone()),
-            ("relay instance".to_owned(), pin.short_instance()),
             (
-                "record".to_owned(),
-                format!("rev {} · hash {}", pin.record_rev, pin.short_record_hash()),
+                crate::ui_text::settings_fingerprint_label_mode(),
+                pin.mode.as_str().to_owned(),
+            ),
+            (
+                crate::ui_text::settings_fingerprint_label_origin(),
+                pin.origin.clone(),
+            ),
+            (
+                crate::ui_text::settings_fingerprint_label_instance(),
+                pin.short_instance(),
+            ),
+            (
+                crate::ui_text::settings_fingerprint_label_record(),
+                crate::ui_text::settings_fingerprint_record_value(
+                    pin.record_rev,
+                    &pin.short_record_hash(),
+                ),
             ),
         ];
         if let Some(bootstrap) = &pin.bootstrap {
             lines.push((
-                "bootstrap".to_owned(),
-                format!(
-                    "rev {} · epoch {} · log_id {} · hash {}",
+                crate::ui_text::settings_fingerprint_label_bootstrap(),
+                crate::ui_text::settings_fingerprint_bootstrap_value(
                     bootstrap.rev,
                     bootstrap.epoch,
-                    pin.short_bootstrap_log_id().unwrap_or_default(),
-                    pin.short_bootstrap_hash().unwrap_or_default(),
+                    &pin.short_bootstrap_log_id().unwrap_or_default(),
+                    &pin.short_bootstrap_hash().unwrap_or_default(),
                 ),
             ));
         } else {
             lines.push((
-                "bootstrap".to_owned(),
-                "无锚（首次 genesis 还没有历史锚）".to_owned(),
+                crate::ui_text::settings_fingerprint_label_bootstrap(),
+                crate::ui_text::settings_fingerprint_no_anchor(),
             ));
         }
         lines
@@ -215,11 +225,11 @@ impl FingerprintState {
     pub fn public_text(&self) -> String {
         match self {
             Self::Pin(pin) => pin.public_text(),
-            Self::NotTrusted => NOT_TRUSTED.to_owned(),
-            Self::Corrupt(detail) => {
-                format!("控制 pin 损坏（PinCorrupt）：{detail}；不自动重建/清 pin")
+            Self::NotTrusted => crate::ui_text::settings_fingerprint_not_trusted(),
+            Self::Corrupt(detail) => crate::ui_text::settings_fingerprint_corrupt_copy(detail),
+            Self::Unavailable(detail) => {
+                crate::ui_text::settings_fingerprint_unavailable_copy(detail)
             }
-            Self::Unavailable(detail) => format!("尚未读取 pin 指纹：{detail}"),
         }
     }
 }
@@ -291,6 +301,7 @@ mod tests {
 
     #[test]
     fn no_pin_is_not_trusted_and_has_no_auto_trust_text() {
+        let _guard = menghunote_i18n::lock_for_test();
         let state =
             FingerprintState::from_result(RelayMode::LocalDev, "http://127.0.0.1:1", Ok(None));
         assert_eq!(state, FingerprintState::NotTrusted);
@@ -298,12 +309,16 @@ mod tests {
         assert!(state.headline().contains("未建立信任"));
         assert!(state.headline().contains("NeedsTrust"));
         assert!(state.display_lines().is_empty());
-        assert_eq!(state.public_text(), NOT_TRUSTED);
+        assert_eq!(
+            state.public_text(),
+            crate::ui_text::settings_fingerprint_not_trusted()
+        );
         assert!(state.public_text().contains("不会自动信任"));
     }
 
     #[test]
     fn pin_fingerprint_exposes_only_public_identity_fields() {
+        let _guard = menghunote_i18n::lock_for_test();
         let state = FingerprintState::from_result(
             RelayMode::RemoteTls,
             "https://relay.example",
@@ -347,6 +362,7 @@ mod tests {
 
     #[test]
     fn pin_without_record_hash_is_explicit_lower_bound() {
+        let _guard = menghunote_i18n::lock_for_test();
         let mut pin = pin_without_bootstrap();
         pin.record.hash = None;
         let state =
@@ -360,6 +376,7 @@ mod tests {
 
     #[test]
     fn unavailable_instance_is_not_reported_as_not_trusted() {
+        let _guard = menghunote_i18n::lock_for_test();
         let state = FingerprintState::Unavailable("该实例未打开".to_owned());
         assert!(!state.has_pin());
         assert!(state.headline().contains("尚未读取"));
@@ -369,6 +386,7 @@ mod tests {
 
     #[test]
     fn corrupt_pin_is_reported_as_error_not_as_missing_pin() {
+        let _guard = menghunote_i18n::lock_for_test();
         let state = FingerprintState::from_result(
             RelayMode::LocalDev,
             "http://127.0.0.1:1",

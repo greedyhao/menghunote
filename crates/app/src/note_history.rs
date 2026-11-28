@@ -2,7 +2,7 @@
 //!
 //! ## 用户路径
 //!
-//! 1. 侧栏笔记右键 →「历史记录…」（[`MENU_HISTORY_LABEL`]）→ 打开本覆盖层；
+//! 1. 侧栏笔记右键 →「历史记录…」（[`crate::ui_text::history_menu_label`]）→ 打开本覆盖层；
 //! 2. 左侧按时间倒序列出本机捕获的版本（时间、标题、来源，可选设备）；
 //! 3. 点击一行 → 右侧只读预览该版本正文（[`NoteHistoryPanel::preview_body`]）；
 //! 4. 「恢复为新笔记」→ 由宿主创建**根级新笔记**并把历史正文写进去；本覆盖层不碰
@@ -47,20 +47,6 @@ use menghunote_storage::{
 
 use crate::editor::theme;
 
-/// 右键菜单项文案（shell 渲染与测试共用一份）。
-pub const MENU_HISTORY_LABEL: &str = "历史记录…";
-
-/// 捕获失败提示（正文保存不受影响；app 侧写入 notice）。
-pub const CAPTURE_FAILED_NOTICE: &str = "历史版本写入失败（正文保存不受影响）";
-/// 恢复时结构新建成功但投影里看不到（极少见）。
-pub const RESTORE_LIST_FAILED_NOTICE: &str = "恢复失败：新笔记没有出现在列表里";
-/// 恢复时新笔记打不开。
-pub const RESTORE_OPEN_FAILED_NOTICE: &str = "恢复失败：无法打开新笔记";
-/// 捕获时标题回退（树里暂时找不到该笔记）。
-pub const NOTE_FALLBACK_TITLE: &str = "笔记";
-/// 恢复时历史标题为空（旧数据/异常）的回退基名。
-pub const EMPTY_HISTORY_TITLE_FALLBACK: &str = "历史笔记";
-
 /// 历史版本恢复后的新标题：普通笔记 `原标题（历史）`；画布笔记保留 `.excalidraw`
 /// 后缀（否则恢复出的 JSON 会被当普通正文显示，而不是画布）。
 #[must_use]
@@ -70,43 +56,57 @@ pub fn restore_title(historical_title: &str) -> String {
         let stem = &title[..title
             .len()
             .saturating_sub(crate::drawing::DRAWING_SUFFIX.len())];
-        format!("{stem}（历史）{}", crate::drawing::DRAWING_SUFFIX)
+        crate::ui_text::history_restore_title(stem, crate::drawing::DRAWING_SUFFIX)
     } else if title.is_empty() {
-        format!("{EMPTY_HISTORY_TITLE_FALLBACK}（历史）")
+        crate::ui_text::history_restore_title(&crate::ui_text::history_empty_title_fallback(), "")
     } else {
-        format!("{title}（历史）")
+        crate::ui_text::history_restore_title(title, "")
     }
 }
 
 /// 恢复成功提示（动态标题）。
 #[must_use]
 pub fn restored_notice(title: &str) -> String {
-    format!("已恢复为新笔记「{title}」")
+    crate::ui_text::history_restored(title)
 }
 
 /// 恢复失败提示：编辑器拒绝整篇替换（动态标题）。
 #[must_use]
 pub fn restore_rejected_notice(title: &str) -> String {
-    format!("恢复失败：「{title}」正文写入被拒绝")
+    crate::ui_text::history_restore_rejected(title)
 }
 
-/// 面板标题前缀。
-const PANEL_TITLE: &str = "历史记录";
-/// 空态：本机还没有任何版本。
-const EMPTY_TEXT: &str = "还没有本机历史版本（编辑停止约 2 秒后会自动记录）";
-/// 没选中版本时的预览提示。
-const PREVIEW_HINT: &str = "选择左侧版本以只读预览";
-/// 「恢复为新笔记」按钮。
-const RESTORE_LABEL: &str = "恢复为新笔记";
-/// 「关闭」按钮。
-const CLOSE_LABEL: &str = "关闭";
+/// 捕获时标题回退（树里暂时找不到该笔记）。
+#[must_use]
+pub fn note_fallback_title() -> String {
+    crate::ui_text::history_note_fallback_title()
+}
+
+/// 捕获失败提示（正文保存不受影响；app 侧写入 notice）。
+#[must_use]
+pub fn capture_failed_notice() -> String {
+    crate::ui_text::history_capture_failed()
+}
+
+/// 恢复时结构新建成功但投影里看不到（极少见）。
+#[must_use]
+pub fn restore_list_failed_notice() -> String {
+    crate::ui_text::history_restore_list_failed()
+}
+
+/// 恢复时新笔记打不开。
+#[must_use]
+pub fn restore_open_failed_notice() -> String {
+    crate::ui_text::history_restore_open_failed()
+}
+
 /// 来源展示名（未知来源原样展示）。
-fn source_label(source: &str) -> &str {
+fn source_label(source: &str) -> String {
     match source {
-        HISTORY_SOURCE_LOCAL => "本机",
-        "sync" => "同步",
-        "checkpoint" => "基线",
-        other => other,
+        HISTORY_SOURCE_LOCAL => crate::ui_text::history_source_local(),
+        "sync" => crate::ui_text::history_source_sync(),
+        "checkpoint" => crate::ui_text::history_source_checkpoint(),
+        other => other.to_owned(),
     }
 }
 
@@ -146,7 +146,10 @@ impl NoteHistoryPanel {
                 Ok(versions) => (versions, None),
                 Err(error) => {
                     eprintln!("[menghunote] 读取历史版本失败 note={note_id}：{error}");
-                    (Vec::new(), Some(format!("历史记录加载失败：{error}")))
+                    (
+                        Vec::new(),
+                        Some(crate::ui_text::history_load_failed(&error.to_string())),
+                    )
                 }
             };
         Self {
@@ -203,7 +206,7 @@ impl NoteHistoryPanel {
             }
             Ok(None) => {
                 self.preview = None;
-                self.error = Some("该历史版本已不存在".to_owned());
+                self.error = Some(crate::ui_text::history_version_missing());
             }
             Err(error) => {
                 eprintln!(
@@ -211,7 +214,9 @@ impl NoteHistoryPanel {
                     self.note_id, summary.version_id
                 );
                 self.preview = None;
-                self.error = Some(format!("读取历史版本失败：{error}"));
+                self.error = Some(crate::ui_text::history_read_version_failed(
+                    &error.to_string(),
+                ));
             }
         }
         cx.notify();
@@ -275,7 +280,7 @@ impl NoteHistoryPanel {
             .text_size(px(11.0))
             .text_color(theme::status_bar_text())
             .hover(|style| style.bg(theme::sidebar_selected_bg()))
-            .child(SharedString::from(CLOSE_LABEL))
+            .child(SharedString::from(crate::ui_text::history_close()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
@@ -296,7 +301,7 @@ impl NoteHistoryPanel {
                 let selected = self.selected == Some(row);
                 let time = format_captured_at(version.captured_at);
                 let title = version.title.clone();
-                let mut meta = source_label(&version.source).to_owned();
+                let mut meta = source_label(&version.source);
                 if let Some(device) = &version.device_id {
                     meta.push_str(" · ");
                     meta.push_str(device);
@@ -367,9 +372,11 @@ impl NoteHistoryPanel {
         });
         let body_text = match (&self.preview, &self.error) {
             (_, Some(error)) => error.clone(),
-            (Some(version), None) if version.body.is_empty() => "（该版本正文为空）".to_owned(),
+            (Some(version), None) if version.body.is_empty() => {
+                crate::ui_text::history_empty_body()
+            }
             (Some(version), None) => version.body.clone(),
-            (None, None) => PREVIEW_HINT.to_owned(),
+            (None, None) => crate::ui_text::history_preview_hint(),
         };
         let can_restore = self.preview.is_some();
         div()
@@ -389,7 +396,7 @@ impl NoteHistoryPanel {
                     .text_size(px(11.0))
                     .text_color(theme::status_bar_text())
                     .child(SharedString::from(
-                        header.unwrap_or_else(|| "只读预览".to_owned()),
+                        header.unwrap_or_else(crate::ui_text::history_read_only_preview),
                     )),
             )
             .child(
@@ -436,7 +443,7 @@ impl NoteHistoryPanel {
                             })
                             .when(can_restore, |this| this.cursor_pointer())
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
-                            .child(SharedString::from(RESTORE_LABEL))
+                            .child(SharedString::from(crate::ui_text::history_restore_label()))
                             .on_click(cx.listener(move |panel, _event, _window, cx| {
                                 panel.restore_selected(cx);
                                 cx.stop_propagation();
@@ -456,7 +463,11 @@ impl Render for NoteHistoryPanel {
             self.focus.focus(window, cx);
         }
         let focused = self.focus.clone();
-        let title = format!("{PANEL_TITLE} · {}", self.note_title);
+        let title = format!(
+            "{} · {}",
+            crate::ui_text::history_panel_title(),
+            self.note_title
+        );
         let rows = self.render_rows(cx);
         let mut list = div()
             .id("note-history-list")
@@ -480,7 +491,9 @@ impl Render for NoteHistoryPanel {
                     .text_size(px(11.0))
                     .text_color(theme::status_bar_text())
                     .child(SharedString::from(
-                        self.error.clone().unwrap_or_else(|| EMPTY_TEXT.to_owned()),
+                        self.error
+                            .clone()
+                            .unwrap_or_else(crate::ui_text::history_empty),
                     )),
             );
         }
@@ -576,8 +589,10 @@ fn format_captured_at(ms: i64) -> String {
 mod restore_title_tests {
     use super::restore_title;
 
+    /// 恢复标题经由 `ui_text`（跟随全局语言），与其它语言测试串行。
     #[test]
     fn drawing_history_restore_keeps_the_drawing_suffix() {
+        let _guard = menghunote_i18n::lock_for_test();
         assert_eq!(
             restore_title("流程图.excalidraw"),
             "流程图（历史）.excalidraw"

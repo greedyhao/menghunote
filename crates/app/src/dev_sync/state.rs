@@ -39,6 +39,8 @@ use menghunote_sync::dev_local::PublishedBaseline;
 use menghunote_sync::http_relay::MemberView;
 use menghunote_sync::DeviceId;
 
+use crate::ui_text;
+
 /// 一次操作/一张关闭票据的编号（进程内单调递增；**不是** durable 标识）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(u64);
@@ -302,24 +304,24 @@ impl CommandKind {
 
     /// 中文短标签（面板按钮/状态行用）。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Create => "创建",
-            Self::Join => "加入",
-            Self::SyncOnce => "同步一次",
-            Self::SyncTwoPhase => "同步一次（两阶段）",
-            Self::SyncOnceNoSession => "同步一次（无会话）",
-            Self::PublishInitialPair => "发布初始基线",
-            Self::ListDevices => "刷新设备",
-            Self::RevokeDevice => "移除设备",
-            Self::RenameDevice => "修改设备名",
-            Self::CreateInvite => "生成邀请",
-            Self::ApproveDevice => "批准设备",
-            Self::Rotate => "轮换",
-            Self::ApplyEpoch => "应用新 epoch",
-            Self::Resume => "恢复",
-            Self::Cancel => "取消",
-            Self::Stop => "停止",
+            Self::Create => ui_text::sync_panel_command_create(),
+            Self::Join => ui_text::sync_panel_command_join(),
+            Self::SyncOnce => ui_text::sync_panel_command_sync_once(),
+            Self::SyncTwoPhase => ui_text::sync_panel_command_sync_two_phase(),
+            Self::SyncOnceNoSession => ui_text::sync_panel_command_sync_once_no_session(),
+            Self::PublishInitialPair => ui_text::sync_panel_command_publish_initial_pair(),
+            Self::ListDevices => ui_text::sync_panel_command_list_devices(),
+            Self::RevokeDevice => ui_text::sync_panel_command_revoke_device(),
+            Self::RenameDevice => ui_text::sync_panel_command_rename_device(),
+            Self::CreateInvite => ui_text::sync_panel_command_create_invite(),
+            Self::ApproveDevice => ui_text::sync_panel_command_approve_device(),
+            Self::Rotate => ui_text::sync_panel_command_rotate(),
+            Self::ApplyEpoch => ui_text::sync_panel_command_apply_epoch(),
+            Self::Resume => ui_text::sync_panel_command_resume(),
+            Self::Cancel => ui_text::sync_panel_command_cancel(),
+            Self::Stop => ui_text::sync_panel_command_stop(),
         }
     }
 }
@@ -345,13 +347,13 @@ pub enum BusyReason {
 impl BusyReason {
     /// 中文说明（面板/日志用）。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::InFlight => "已有操作在途（单操作串行）",
-            Self::Closing => "正在关闭，不再接受新命令",
-            Self::WorkerStopped => "worker 已停止",
-            Self::Idle => "没有可取消的操作",
-            Self::Cancelling => "已超时/取消，等待 worker 真实收尾（不派发第二操作）",
+            Self::InFlight => ui_text::sync_panel_busy_in_flight(),
+            Self::Closing => ui_text::sync_panel_busy_closing(),
+            Self::WorkerStopped => ui_text::sync_panel_busy_worker_stopped(),
+            Self::Idle => ui_text::sync_panel_busy_idle(),
+            Self::Cancelling => ui_text::sync_panel_busy_cancelling(),
         }
     }
 }
@@ -376,8 +378,11 @@ impl Busy {
 impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.current {
-            Some(op) => write!(f, "{}（当前 {}）", self.reason.label(), op),
-            None => write!(f, "{}", self.reason.label()),
+            Some(op) => f.write_str(&ui_text::sync_panel_busy_with_current(
+                self.reason.label().as_str(),
+                op.to_string().as_str(),
+            )),
+            None => f.write_str(&self.reason.label()),
         }
     }
 }
@@ -441,9 +446,9 @@ impl CloseState {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
-            Self::Pending => "等待 durable 确认".to_owned(),
-            Self::Ready => "可关闭".to_owned(),
-            Self::Blocked(reason) => format!("不可关闭：{reason}"),
+            Self::Pending => ui_text::sync_panel_close_pending(),
+            Self::Ready => ui_text::sync_panel_close_ready(),
+            Self::Blocked(reason) => ui_text::sync_panel_close_blocked(reason),
         }
     }
 }
@@ -468,14 +473,14 @@ pub enum Phase {
 impl Phase {
     /// 中文短标签。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Preparing => "准备",
-            Self::Transport => "传输",
-            Self::Pushing => "推送",
-            Self::Pulling => "拉取",
-            Self::Integrating => "整合",
-            Self::Durability => "落盘",
+            Self::Preparing => ui_text::sync_panel_phase_preparing(),
+            Self::Transport => ui_text::sync_panel_phase_transport(),
+            Self::Pushing => ui_text::sync_panel_phase_pushing(),
+            Self::Pulling => ui_text::sync_panel_phase_pulling(),
+            Self::Integrating => ui_text::sync_panel_phase_integrating(),
+            Self::Durability => ui_text::sync_panel_phase_durability(),
         }
     }
 }
@@ -771,13 +776,9 @@ impl InviteLinkView {
     pub fn ttl_text(&self, now: u64) -> String {
         let left = self.expires_in(now);
         if left == 0 {
-            "邀请已过期：请重新生成".to_owned()
+            ui_text::sync_panel_invite_ttl_expired()
         } else {
-            format!(
-                "邀请 {} 分 {} 秒内有效（一次性；含令牌，关闭面板即丢）",
-                left / 60,
-                left % 60
-            )
+            ui_text::sync_panel_invite_ttl_remaining(left / 60, left % 60)
         }
     }
 
@@ -1068,21 +1069,29 @@ impl DevSyncState {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
-            Self::Uninitialized => "未初始化".to_owned(),
-            Self::Setup => "初始化中".to_owned(),
-            Self::WaitingBackup => "等待恢复码备份确认".to_owned(),
-            Self::Ready => "就绪".to_owned(),
-            Self::WaitingIME => "等待输入法结束".to_owned(),
-            Self::Flushing => "等待落盘".to_owned(),
-            Self::Busy { op_id, kind } => format!("执行中：{} {op_id}", kind.label()),
-            Self::Reconciling => "对账中".to_owned(),
-            Self::Cancelling { op_id } => {
-                format!("取消中：等待 worker 真实收尾（{op_id}，闸门保持持有）")
+            Self::Uninitialized => ui_text::sync_panel_state_uninitialized(),
+            Self::Setup => ui_text::sync_panel_state_setup(),
+            Self::WaitingBackup => ui_text::sync_panel_state_waiting_backup(),
+            Self::Ready => ui_text::sync_panel_state_ready(),
+            Self::WaitingIME => ui_text::sync_panel_state_waiting_ime(),
+            Self::Flushing => ui_text::sync_panel_state_flushing(),
+            Self::Busy { op_id, kind } => {
+                ui_text::sync_panel_state_busy(kind.label().as_str(), op_id.to_string().as_str())
             }
-            Self::Paused { reason } => format!("已暂停：{reason}"),
-            Self::Failed { reason } => format!("失败：{reason}"),
-            Self::Closing => "关闭中".to_owned(),
+            Self::Reconciling => ui_text::sync_panel_state_reconciling(),
+            Self::Cancelling { op_id } => {
+                ui_text::sync_panel_state_cancelling(op_id.to_string().as_str())
+            }
+            Self::Paused { reason } => ui_text::sync_panel_state_paused(reason),
+            Self::Failed { reason } => ui_text::sync_panel_state_failed(reason),
+            Self::Closing => ui_text::sync_panel_state_closing(),
         }
+    }
+
+    /// 是否已请求关闭（状态行据此显示关闭门禁；**不**依赖文案）。
+    #[must_use]
+    pub const fn is_closing(&self) -> bool {
+        matches!(self, Self::Closing)
     }
 }
 
@@ -1599,11 +1608,11 @@ impl SyncState {
                             summary,
                             devices_refreshed,
                         } => OpResult::Ok {
-                            summary: format!("{summary}（超时后真实收尾，未丢弃）"),
+                            summary: ui_text::sync_panel_result_late(&summary),
                             devices_refreshed,
                         },
                         OpResult::Failed { message } => OpResult::Failed {
-                            message: format!("{message}（超时后真实收尾，未丢弃）"),
+                            message: ui_text::sync_panel_result_late(&message),
                         },
                     };
                     self.deadline_exceeded = None;
@@ -1619,7 +1628,7 @@ impl SyncState {
                             // 本切片的 runner 是同步调用，取消不能真正打断：
                             // 只把"用户按过取消"如实呈现在状态里，不谎称已撤销结果。
                             self.state = DevSyncState::Paused {
-                                reason: "已请求取消（执行体不可中断，操作已结束）".to_owned(),
+                                reason: ui_text::sync_panel_state_cancel_requested(),
                             };
                         } else {
                             self.state = match in_flight.kind {
@@ -1661,9 +1670,7 @@ impl SyncState {
                 self.deadline_exceeded = None;
                 if self.close_target.is_some() {
                     // 在途 op 的 durable 确认没等到就让 worker 停了：宁可 Blocked。
-                    self.close = CloseState::Blocked(
-                        "worker 已停止，在途操作的 durable 确认未到达".to_owned(),
-                    );
+                    self.close = CloseState::Blocked(ui_text::sync_panel_close_worker_stopped());
                     self.close_target = None;
                 }
                 self.state = DevSyncState::Closing;
@@ -1738,7 +1745,7 @@ impl SyncState {
         self.close = match result {
             OpResult::Ok { .. } => CloseState::Ready,
             OpResult::Failed { message } => {
-                CloseState::Blocked(format!("目标 durable 未确认：{message}"))
+                CloseState::Blocked(ui_text::sync_panel_close_target_unconfirmed(message))
             }
         };
     }

@@ -67,6 +67,8 @@ use crate::search_input::{SearchInput, SearchInputEvent};
 use crate::shortcuts::{self, CommandId};
 use crate::sidebar_rename::{RenameEvent, RenameInput};
 use crate::templates::{self, TemplatePicker, TemplatePickerEvent, TemplatePickerPurpose};
+// 图谱/搜索覆盖层的固定文案统一走 `ui_text`（渲染与测试共用同一入口）。
+use crate::ui_text;
 
 // 回收站覆盖层（P0：查看 + 恢复已删除笔记）。
 //
@@ -1213,10 +1215,9 @@ impl AppShell {
             .tree
             .iter()
             .find(|entry| entry.note_id.as_deref() == Some(note_id.as_str()))
-            .map_or_else(
-                || crate::note_history::NOTE_FALLBACK_TITLE.to_owned(),
-                |entry| entry.title.clone(),
-            );
+            .map_or_else(crate::note_history::note_fallback_title, |entry| {
+                entry.title.clone()
+            });
         match menghunote_storage::capture_note_version(
             &self.vault,
             &note_id,
@@ -1237,7 +1238,7 @@ impl AppShell {
             Err(error) => {
                 eprintln!("[menghunote] 历史版本写入失败 note={note_id}：{error}");
                 if self.notice.is_none() {
-                    self.notice = Some(crate::note_history::CAPTURE_FAILED_NOTICE.to_owned());
+                    self.notice = Some(crate::note_history::capture_failed_notice());
                     cx.notify();
                 }
             }
@@ -1315,7 +1316,7 @@ impl AppShell {
         self.selected_node_id = Some(node_id.clone());
         let Some(index) = self.tree.iter().position(|entry| entry.node_id == node_id) else {
             eprintln!("[menghunote] 恢复历史：新建笔记没有出现在结构树里");
-            self.notice = Some(crate::note_history::RESTORE_LIST_FAILED_NOTICE.to_owned());
+            self.notice = Some(crate::note_history::restore_list_failed_notice());
             cx.notify();
             return;
         };
@@ -1325,7 +1326,7 @@ impl AppShell {
             .as_ref()
             .is_some_and(|active| active.node_id == node_id);
         if !opened {
-            self.notice = Some(crate::note_history::RESTORE_OPEN_FAILED_NOTICE.to_owned());
+            self.notice = Some(crate::note_history::restore_open_failed_notice());
             cx.notify();
             return;
         }
@@ -1440,8 +1441,9 @@ impl AppShell {
         #[cfg(feature = "sync-ui")]
         if self.dev_sync_sync.is_some() {
             eprintln!("[menghunote] 恢复被拒绝：dev-sync 同步进行中（结构写入已冻结）");
-            self.notice = Some(trash::RESTORE_SYNC_FROZEN_NOTICE.to_owned());
-            self.set_trash_error(trash::RESTORE_SYNC_FROZEN_NOTICE, cx);
+            let message = crate::ui_text::trash_restore_sync_frozen();
+            self.notice = Some(message.clone());
+            self.set_trash_error(message, cx);
             return;
         }
         let now = now_millis();
@@ -1461,7 +1463,7 @@ impl AppShell {
             let message = self
                 .notice
                 .clone()
-                .unwrap_or_else(|| trash::RESTORE_FAILED_NOTICE.to_owned());
+                .unwrap_or_else(crate::ui_text::trash_restore_failed);
             self.set_trash_error(message, cx);
             return;
         };
@@ -1469,13 +1471,14 @@ impl AppShell {
         if self.tree.iter().any(|entry| entry.node_id == node_id) {
             self.selected_node_id = Some(node_id.clone());
             self.close_trash(cx);
-            self.notice = Some(trash::RESTORED_NOTICE.to_owned());
+            self.notice = Some(crate::ui_text::trash_restored());
             eprintln!("[menghunote] 已从回收站恢复「{title}」（node={node_id}）");
             cx.notify();
         } else {
             eprintln!("[menghunote] 恢复后侧栏里找不到 node={node_id}（「{title}」）");
-            self.notice = Some(trash::RESTORE_LIST_FAILED_NOTICE.to_owned());
-            self.set_trash_error(trash::RESTORE_LIST_FAILED_NOTICE, cx);
+            let message = crate::ui_text::trash_restore_list_failed();
+            self.notice = Some(message.clone());
+            self.set_trash_error(message, cx);
         }
     }
 
@@ -1484,7 +1487,7 @@ impl AppShell {
         #[cfg(feature = "sync-ui")]
         if self.dev_sync_sync.is_some() {
             eprintln!("[menghunote] 彻底删除被拒绝：dev-sync 同步进行中（结构写入已冻结）");
-            self.set_trash_error(trash::PURGE_FAILED_NOTICE, cx);
+            self.set_trash_error(crate::ui_text::trash_purge_failed(), cx);
             return;
         }
         let purged = self.write_structure("彻底删除笔记", |writer| {
@@ -1495,20 +1498,20 @@ impl AppShell {
             let message = self
                 .notice
                 .clone()
-                .unwrap_or_else(|| trash::PURGE_FAILED_NOTICE.to_owned());
+                .unwrap_or_else(crate::ui_text::trash_purge_failed);
             self.set_trash_error(message, cx);
             return;
         }
         if let Err(error) = menghunote_storage::purge_note_rows(&self.vault, &node_id) {
             eprintln!("[menghunote] 彻底删除「{title}」清理投影失败：{error:?}");
-            self.set_trash_error(trash::PURGE_FAILED_NOTICE, cx);
+            self.set_trash_error(crate::ui_text::trash_purge_failed(), cx);
             return;
         }
         self.refresh_tree();
         if let Some(panel) = self.trash_panel.clone() {
             panel.update(cx, |panel, cx| panel.reload(self.vault.clone(), cx));
         }
-        self.notice = Some(trash::PURGED_NOTICE.to_owned());
+        self.notice = Some(crate::ui_text::trash_purged());
         eprintln!("[menghunote] 已彻底删除「{title}」（node={node_id}）");
         cx.notify();
     }
@@ -1619,7 +1622,7 @@ impl AppShell {
                     view.zoom
                 );
                 // 自绘输入框（带 IME）：组件 `Input` 没有 `EntityInputHandler`，见 search_input.rs。
-                let search_input = cx.new(SearchInput::new);
+                let search_input = cx.new(|cx| SearchInput::new(cx, ui_text::search_placeholder()));
                 let search_events = cx.subscribe_in(
                     &search_input,
                     window,
@@ -1650,7 +1653,7 @@ impl AppShell {
             }
             Err(error) => {
                 eprintln!("[menghunote] 构建图谱失败：{error:?}");
-                self.notice = Some(format!("图谱构建失败：{error}"));
+                self.notice = Some(ui_text::graph_error_build_failed(&error.to_string()));
                 cx.notify();
             }
         }
@@ -1700,7 +1703,7 @@ impl AppShell {
             .position(|entry| entry.note_id.as_deref() == Some(note_id.as_str()))
         else {
             eprintln!("[menghunote] 图谱节点已失效 note={note_id}（结构树里找不到）");
-            self.notice = Some("笔记已不存在".to_owned());
+            self.notice = Some(ui_text::graph_notice_note_missing());
             self.close_graph(window, cx);
             return;
         };
@@ -1740,7 +1743,7 @@ impl AppShell {
         }
         if local {
             let Some(note_id) = self.active.as_ref().map(|active| active.note_id.clone()) else {
-                self.notice = Some("没有打开的笔记，已显示全库图".to_owned());
+                self.notice = Some(ui_text::graph_notice_no_active_note());
                 cx.notify();
                 return;
             };
@@ -1849,7 +1852,7 @@ impl AppShell {
                 .as_ref()
                 .is_some_and(|state| state.search.is_active())
             {
-                self.notice = Some("没有匹配的笔记".to_owned());
+                self.notice = Some(ui_text::graph_search_no_match());
                 cx.notify();
             }
             return;
@@ -1965,7 +1968,7 @@ impl AppShell {
                     .map(|ghost| ghost.target.clone());
                 if let Some(target) = target {
                     eprintln!("[menghunote] 图谱未解析占位：{target}（不自动建笔记）");
-                    self.notice = Some(format!("未解析链接：{target}（不会自动建笔记）"));
+                    self.notice = Some(ui_text::graph_notice_unresolved_link(&target));
                 }
                 cx.notify();
             }
@@ -2656,7 +2659,7 @@ impl AppShell {
             opened = self.open_entry_with_history(index, true, cx);
         }
         if !opened {
-            self.notice = Some("新建成功，但列表里暂时看不到（稍后刷新）".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_create_not_visible());
             cx.notify();
             return;
         }
@@ -2668,7 +2671,7 @@ impl AppShell {
             });
         }
         self.reload_base_view(cx);
-        self.notice = Some(format!("已创建「{title}」"));
+        self.notice = Some(crate::ui_text::sidebar_create_base_created(&title));
         cx.notify();
     }
 
@@ -2695,7 +2698,7 @@ impl AppShell {
         match self.import_base_file_inner(path, cx) {
             Ok(title) => {
                 eprintln!("[menghunote] 导入 .base「{}」→「{title}」", path.display());
-                self.notice = Some(format!("已导入「{title}」"));
+                self.notice = Some(crate::ui_text::sidebar_import_base_imported(&title));
                 cx.notify();
                 Ok(title)
             }
@@ -2707,7 +2710,9 @@ impl AppShell {
                 // `write_structure` 已经把「同步中/结构写入失败」写进 notice：不要用
                 // 更模糊的文案覆盖它；其它失败（读文件/校验/正文）用本层具体消息。
                 if !matches!(error, BaseImportError::CreateNote { .. }) {
-                    self.notice = Some(format!("导入 .base 失败：{error}"));
+                    self.notice = Some(crate::ui_text::sidebar_import_base_failed(
+                        &error.to_string(),
+                    ));
                 }
                 cx.notify();
                 Err(error)
@@ -2826,9 +2831,9 @@ impl AppShell {
         }
         if candidates.len() > 1 {
             self.notice = Some(if failed == 0 {
-                format!("已导入 {imported} 个 .base 文件")
+                crate::ui_text::sidebar_import_base_batch(imported)
             } else {
-                format!("导入完成：成功 {imported} 个，失败 {failed} 个")
+                crate::ui_text::sidebar_import_base_batch_mixed(imported, failed)
             });
         }
         cx.notify();
@@ -2867,7 +2872,7 @@ impl AppShell {
             opened = self.open_entry_with_history(index, true, cx);
         } else {
             eprintln!("[menghunote] 新建的笔记没有出现在结构树里（投影滞后？）");
-            self.notice = Some("新建成功，但列表里暂时看不到（稍后刷新）".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_create_not_visible());
         }
         if opened {
             self.begin_title_edit_selected(window, cx);
@@ -2939,7 +2944,7 @@ impl AppShell {
         self.selected_node_id = Some(node_id.clone());
         if !self.open_node_by_id(&node_id, cx) {
             eprintln!("[menghunote] 新建的画布没有出现在结构树里（投影滞后？）");
-            self.notice = Some("新建成功，但列表里暂时看不到（稍后刷新）".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_create_not_visible());
         }
         cx.notify();
     }
@@ -3808,7 +3813,7 @@ impl AppShell {
     /// 避免大库卡住 UI。完成后用侧栏提示给出导出路径与成功/失败计数。
     fn export_all(&mut self, cx: &mut Context<Self>) {
         if self.exporting {
-            self.notice = Some("导出正在进行中…".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_export_in_progress());
             cx.notify();
             return;
         }
@@ -3818,7 +3823,7 @@ impl AppShell {
             .parent()
             .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
         else {
-            self.notice = Some("找不到库所在目录，无法导出".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_export_no_vault_dir());
             cx.notify();
             return;
         };
@@ -3845,7 +3850,7 @@ impl AppShell {
         let vault = self.vault.clone();
         let target = root.clone();
         self.exporting = true;
-        self.notice = Some("正在导出…".to_owned());
+        self.notice = Some(crate::ui_text::sidebar_export_starting());
         trace_menu!("[menghunote] 开始导出 → {}", root.display());
         cx.notify();
 
@@ -3853,10 +3858,14 @@ impl AppShell {
             let started = std::time::Instant::now();
             let outcome = cx
                 .background_spawn(async move {
-                    std::fs::create_dir_all(&target)
-                        .map_err(|error| format!("建导出目录失败 {}：{error}", target.display()))?;
+                    std::fs::create_dir_all(&target).map_err(|error| {
+                        crate::ui_text::sidebar_export_create_dir_failed(
+                            &target.display().to_string(),
+                            &error.to_string(),
+                        )
+                    })?;
                     crate::export::export_vault(&vault, &target)
-                        .map_err(|error| format!("导出失败：{error}"))
+                        .map_err(|error| crate::ui_text::sidebar_export_failed(&error.to_string()))
                 })
                 .await;
             let elapsed = started.elapsed();
@@ -3874,16 +3883,16 @@ impl AppShell {
                         for failure in report.failures.iter().take(3) {
                             eprintln!("[menghunote]   失败：{failure}");
                         }
-                        let suffix = if report.failures.is_empty() {
-                            String::new()
+                        let path = report.root.display().to_string();
+                        shell.notice = Some(if report.failures.is_empty() {
+                            crate::ui_text::sidebar_export_done(report.succeeded, &path)
                         } else {
-                            format!("，失败 {} 条", report.failures.len())
-                        };
-                        shell.notice = Some(format!(
-                            "已导出 {} 篇到 {}{suffix}",
-                            report.succeeded,
-                            report.root.display()
-                        ));
+                            crate::ui_text::sidebar_export_done_with_failures(
+                                report.succeeded,
+                                &path,
+                                report.failures.len(),
+                            )
+                        });
                     }
                     Err(message) => {
                         eprintln!("[menghunote] 导出失败：{message}");
@@ -3914,7 +3923,7 @@ impl AppShell {
                     shell.commit_rename(title.clone(), cx);
                 }
                 RenameEvent::Blank => {
-                    shell.notice = Some("标题不能为空".to_owned());
+                    shell.notice = Some(crate::ui_text::sidebar_rename_blank_title());
                     cx.notify();
                 }
                 RenameEvent::Cancel => shell.cancel_rename(cx),
@@ -3938,7 +3947,8 @@ impl AppShell {
             .and_then(|entry| entry.note_id.as_deref())
             .and_then(|note_id| list_backlinks(&self.vault, note_id).ok())
             .map_or(0, |links| links.len());
-        self.notice = (link_count > 0).then(|| format!("将同时更新 {link_count} 条链接"));
+        self.notice =
+            (link_count > 0).then(|| crate::ui_text::sidebar_rename_links_pending(link_count));
         self.editing = Some(Editing { node_id, input });
         cx.notify();
     }
@@ -3992,7 +4002,7 @@ impl AppShell {
                 trace_menu!(
                     "[menghunote] 拒绝重命名 node={node_id} → {title:?}：同文件夹已有「{duplicate}」"
                 );
-                self.notice = Some(format!("同一文件夹里已有笔记「{duplicate}」，请换个名字"));
+                self.notice = Some(crate::ui_text::sidebar_rename_duplicate(&duplicate));
                 cx.notify();
                 return false;
             }
@@ -4090,9 +4100,7 @@ impl AppShell {
             Ok(sources) => sources,
             Err(error) => {
                 eprintln!("[menghunote] 重命名联动：读取待更新链接失败 note={note_id}：{error}");
-                self.notice = Some(format!(
-                    "已重命名为「{new_title}」；读取待更新链接失败（详见 stderr）"
-                ));
+                self.notice = Some(crate::ui_text::sidebar_rename_links_read_failed(new_title));
                 return;
             }
         };
@@ -4160,11 +4168,14 @@ impl AppShell {
         let retry = if totals.notes_failed == 0 {
             String::new()
         } else {
-            "（可重试）".to_owned()
+            crate::ui_text::sidebar_rename_retry_suffix()
         };
-        self.notice = Some(format!(
-            "已重命名为「{new_title}」；更新 {} 篇 / {} 条链接，失败 {} 篇{retry}",
-            totals.notes_updated, totals.links_rewritten, totals.notes_failed
+        self.notice = Some(crate::ui_text::sidebar_rename_links_rewritten(
+            new_title,
+            totals.notes_updated,
+            totals.links_rewritten,
+            totals.notes_failed,
+            &retry,
         ));
     }
 
@@ -4178,7 +4189,7 @@ impl AppShell {
         };
         let title = editing.input.read(cx).text().trim().to_owned();
         if title.is_empty() {
-            self.notice = Some("标题不能为空".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_rename_blank_title());
             cx.notify();
             return false;
         }
@@ -4277,7 +4288,7 @@ impl AppShell {
             .find(|entry| entry.node_id == node_id)
             .cloned()
         else {
-            self.notice = Some("要移动的节点已不在列表里".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_move_node_missing());
             cx.notify();
             return;
         };
@@ -4288,31 +4299,28 @@ impl AppShell {
                 .find(|entry| entry.node_id == *parent_id)
                 .cloned()
             else {
-                self.notice = Some("目标文件夹已不存在".to_owned());
+                self.notice = Some(crate::ui_text::sidebar_move_target_missing());
                 cx.notify();
                 return;
             };
             if !target.is_folder() {
-                self.notice = Some(format!(
-                    "「{}」不是文件夹，不能作为拖放目标（可拖到文件夹或侧栏空白处）",
-                    target.title
-                ));
+                self.notice = Some(crate::ui_text::sidebar_move_not_folder(&target.title));
                 cx.notify();
                 return;
             }
             if target.node_id == entry.node_id {
-                self.notice = Some("不能把节点拖到它自己上面".to_owned());
+                self.notice = Some(crate::ui_text::sidebar_move_onto_self());
                 cx.notify();
                 return;
             }
             if self.is_descendant_of(&target.node_id, &entry.node_id) {
-                self.notice = Some(format!("不能把「{}」移进它自己的子文件夹", entry.title));
+                self.notice = Some(crate::ui_text::sidebar_move_into_descendant(&entry.title));
                 cx.notify();
                 return;
             }
         }
         if entry.parent_id == parent {
-            self.notice = Some(format!("「{}」已经在该位置", entry.title));
+            self.notice = Some(crate::ui_text::sidebar_move_already_there(&entry.title));
             cx.notify();
             return;
         }
@@ -4321,7 +4329,7 @@ impl AppShell {
             if let Some(duplicate) =
                 self.same_folder_note_title(&node_id, parent.as_deref(), &entry.title)
             {
-                self.notice = Some(format!("目标文件夹里已有同名笔记「{duplicate}」，不能移动"));
+                self.notice = Some(crate::ui_text::sidebar_move_duplicate(&duplicate));
                 cx.notify();
                 return;
             }
@@ -4384,7 +4392,7 @@ impl AppShell {
             }
         }
         if wanted.is_empty() {
-            self.notice = Some("要移动的节点已不在列表里".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_move_node_missing());
             cx.notify();
             return;
         }
@@ -4395,15 +4403,12 @@ impl AppShell {
                 .find(|entry| entry.node_id == *parent_id)
                 .cloned()
             else {
-                self.notice = Some("目标文件夹已不存在".to_owned());
+                self.notice = Some(crate::ui_text::sidebar_move_target_missing());
                 cx.notify();
                 return;
             };
             if !target.is_folder() {
-                self.notice = Some(format!(
-                    "「{}」不是文件夹，不能作为拖放目标（可拖到文件夹或侧栏空白处）",
-                    target.title
-                ));
+                self.notice = Some(crate::ui_text::sidebar_move_not_folder(&target.title));
                 cx.notify();
                 return;
             }
@@ -4412,9 +4417,9 @@ impl AppShell {
                     || self.is_descendant_of(&target.node_id, &entry.node_id)
             }) {
                 let reason = if target.node_id == blocked.node_id {
-                    format!("不能把「{}」拖到它自己上面", blocked.title)
+                    crate::ui_text::sidebar_move_onto_self()
                 } else {
-                    format!("不能把「{}」移进它自己的子文件夹", blocked.title)
+                    crate::ui_text::sidebar_move_into_descendant(&blocked.title)
                 };
                 self.notice = Some(reason);
                 cx.notify();
@@ -4427,7 +4432,7 @@ impl AppShell {
             .filter(|entry| entry.parent_id != parent)
             .collect();
         if pending.is_empty() {
-            self.notice = Some("选中的节点都已经在该位置".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_move_all_there());
             cx.notify();
             return;
         }
@@ -4439,7 +4444,7 @@ impl AppShell {
             if let Some(duplicate) =
                 self.same_folder_note_title(&entry.node_id, parent.as_deref(), &entry.title)
             {
-                self.notice = Some(format!("目标文件夹里已有同名笔记「{duplicate}」，不能移动"));
+                self.notice = Some(crate::ui_text::sidebar_move_duplicate(&duplicate));
                 cx.notify();
                 return;
             }
@@ -4448,10 +4453,7 @@ impl AppShell {
                 .iter()
                 .any(|earlier| earlier.is_note() && normalize_title(&earlier.title) == normalized)
             {
-                self.notice = Some(format!(
-                    "要移动的笔记里有两篇同名「{}」，先把名字区分开",
-                    entry.title
-                ));
+                self.notice = Some(crate::ui_text::sidebar_move_batch_duplicate(&entry.title));
                 cx.notify();
                 return;
             }
@@ -4480,7 +4482,7 @@ impl AppShell {
         self.refresh_tree();
         // 选中跟随整组（多选集合里这些 ID 还在，刷新后 prune 不会拆散它）。
         self.selected_node_id = ids.last().cloned();
-        self.notice = Some(format!("已移动 {moved} 项"));
+        self.notice = Some(crate::ui_text::sidebar_move_moved(moved));
         eprintln!(
             "[menghunote] 批量移动 {moved} 项 → {}",
             parent.as_deref().unwrap_or("根级")
@@ -4520,7 +4522,7 @@ impl AppShell {
     /// 宿主收到编辑器的 F2 事件：重命名侧栏当前选中的节点。
     fn on_rename_requested(&mut self, cx: &mut Context<Self>) {
         let Some(node_id) = self.selected_node_id.clone() else {
-            self.notice = Some("先在左侧选中一行，再按 F2".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_rename_select_first());
             cx.notify();
             return;
         };
@@ -4530,7 +4532,7 @@ impl AppShell {
             .find(|entry| entry.node_id == node_id)
             .map(|entry| entry.title.clone())
         else {
-            self.notice = Some("选中的节点已不在列表里".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_rename_selection_missing());
             cx.notify();
             return;
         };
@@ -4576,7 +4578,7 @@ impl AppShell {
             );
             if report.timed_out {
                 self.active = Some(active);
-                self.notice = Some("保存未完成，稍后再删除".to_owned());
+                self.notice = Some(crate::ui_text::sidebar_delete_save_pending());
                 eprintln!("[menghunote] 保存未完成，中止删除");
                 cx.notify();
                 return false;
@@ -4653,7 +4655,7 @@ impl AppShell {
                 "[menghunote] 删除文件夹「{}」失败：侧栏里找不到 node={}",
                 entry.title, entry.node_id
             );
-            self.notice = Some("删除失败：侧栏树里找不到该目录".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_delete_folder_missing());
             cx.notify();
             return;
         }
@@ -4683,12 +4685,9 @@ impl AppShell {
             }
             self.selected_node_id = None;
             self.notice = Some(if note_count == 0 {
-                format!("已删除文件夹「{}」", entry.title)
+                crate::ui_text::sidebar_delete_folder(&entry.title)
             } else {
-                format!(
-                    "已删除文件夹「{}」（{note_count} 篇笔记已移入回收站）",
-                    entry.title
-                )
+                crate::ui_text::sidebar_delete_folder_with_notes(&entry.title, note_count)
             });
             self.refresh_tree();
         }
@@ -4712,7 +4711,7 @@ impl AppShell {
         #[cfg(feature = "sync-ui")]
         if self.dev_sync_sync.is_some() {
             eprintln!("[menghunote] {action}被拒绝：dev-sync 同步进行中（结构写入已冻结）");
-            self.notice = Some("同步进行中，稍后再改结构".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_structure_sync_frozen());
             return None;
         }
         // dev-sync：结构提交与 intent 同一个 A 事务；默认路径 sync = None（零变化）。
@@ -4768,7 +4767,7 @@ impl AppShell {
             }
             Err(error) => {
                 eprintln!("[menghunote] 读取侧栏树失败：{error:?}");
-                self.notice = Some("读取笔记树失败（详见 stderr）".to_owned());
+                self.notice = Some(crate::ui_text::sidebar_tree_load_failed());
             }
         }
     }
@@ -6242,7 +6241,7 @@ impl AppShell {
                     shell.commit_title_rename(title.clone(), cx);
                 }
                 RenameEvent::Blank => {
-                    shell.notice = Some("标题不能为空".to_owned());
+                    shell.notice = Some(crate::ui_text::sidebar_rename_blank_title());
                     cx.notify();
                 }
                 RenameEvent::Cancel => {
@@ -6277,7 +6276,7 @@ impl AppShell {
         };
         let title = input.read(cx).text().trim().to_owned();
         if title.is_empty() {
-            self.notice = Some("标题不能为空".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_rename_blank_title());
             cx.notify();
             return false;
         }
@@ -6314,17 +6313,19 @@ impl AppShell {
         match &report.result {
             Ok(summary) => {
                 self.import_error = None;
-                self.import_notice = Some(format!(
-                    "已{} {} 个附件（{} 字节，引用 {} 条）",
+                self.import_notice = Some(crate::ui_text::sidebar_import_attachments(
                     report.source.label(),
                     summary.items,
                     summary.byte_len,
-                    summary.refs
+                    summary.refs,
                 ));
             }
             Err(reason) => {
                 self.import_notice = None;
-                self.import_error = Some(format!("{}失败：{reason}", report.source.label()));
+                self.import_error = Some(crate::ui_text::sidebar_import_failed(
+                    report.source.label(),
+                    reason,
+                ));
             }
         }
         cx.notify();
@@ -6744,7 +6745,7 @@ impl AppShell {
             .enumerate()
             .find(|(_, entry)| entry.note_id.as_deref() == Some(link.from_note_id.as_str()))
         else {
-            self.notice = Some("来源笔记已不存在".to_owned());
+            self.notice = Some(crate::ui_text::sidebar_backlinks_source_missing());
             cx.notify();
             return;
         };
@@ -6821,7 +6822,7 @@ impl AppShell {
                 Some("sidebar-trash"),
                 "ribbon-trash",
                 icons::TRASH,
-                trash::PANEL_TITLE.to_owned(),
+                crate::ui_text::trash_panel_title(),
                 cx,
                 |shell, window, cx| shell.open_trash(window, cx),
             ))
@@ -7307,7 +7308,7 @@ impl AppShell {
         // 笔记：重命名/历史记录/删除）。
         // 菜单项本身不挂鼠标监听：点击由遮罩的几何命中统一处理（见 `menu_hit`），
         // selector 只是给测试读矩形用。
-        let item = |slot: usize, label: &'static str, color: gpui::Rgba, action: MenuAction| {
+        let item = |slot: usize, label: String, color: gpui::Rgba, action: MenuAction| {
             div()
                 .id(SharedString::from(format!("menu-item-{}", action.label())))
                 // 测试元数据（只读断言用）：`menu-item-<渲染下标>`。
@@ -7421,24 +7422,29 @@ impl AppShell {
                                 .text_ellipsis()
                                 .child(SharedString::from(menu.title.clone())),
                         )
-                        .child(item(0, "重命名", theme::text_color(), MenuAction::Rename))
+                        .child(item(
+                            0,
+                            crate::ui_text::sidebar_menu_rename(),
+                            theme::text_color(),
+                            MenuAction::Rename,
+                        ))
                         .when(is_folder, |this| {
                             // 目录：重命名 / 新建笔记 / 新建文件夹 / 删除。
                             // 删除是**整棵子树**（两步确认），确认态把范围写进标签。
                             let label = if self.menu_delete_armed {
-                                "确认删除文件夹"
+                                crate::ui_text::sidebar_menu_confirm_delete_folder()
                             } else {
-                                "删除"
+                                crate::ui_text::sidebar_menu_delete()
                             };
                             this.child(item(
                                 1,
-                                "新建笔记",
+                                crate::ui_text::sidebar_menu_new_note(),
                                 theme::text_color(),
                                 MenuAction::NewNote,
                             ))
                             .child(item(
                                 2,
-                                "新建文件夹",
+                                crate::ui_text::sidebar_menu_new_folder(),
                                 theme::text_color(),
                                 MenuAction::NewFolder,
                             ))
@@ -7452,13 +7458,13 @@ impl AppShell {
                         .when(!is_folder, |this| {
                             // 两步确认：未确认显示「删除」，确认态显示「确认删除」（都是红色）
                             let label = if self.menu_delete_armed {
-                                "确认删除"
+                                crate::ui_text::sidebar_menu_confirm_delete()
                             } else {
-                                "删除"
+                                crate::ui_text::sidebar_menu_delete()
                             };
                             this.child(item(
                                 1,
-                                crate::note_history::MENU_HISTORY_LABEL,
+                                crate::ui_text::history_menu_label(),
                                 theme::text_color(),
                                 MenuAction::History,
                             ))
@@ -7824,7 +7830,7 @@ impl AppShell {
                         div()
                             .text_size(px(13.0))
                             .text_color(theme::text_color())
-                            .child(SharedString::from("图谱")),
+                            .child(SharedString::from(ui_text::graph_title())),
                     )
                     .child(
                         div()
@@ -7849,7 +7855,7 @@ impl AppShell {
                 .child(
                     graph_chip(
                         "graph-scope-local".to_owned(),
-                        "局部".to_owned(),
+                        ui_text::graph_scope_local(),
                         scope.is_local(),
                     )
                     .on_click(cx.listener(
@@ -7862,7 +7868,7 @@ impl AppShell {
                 .child(
                     graph_chip(
                         "graph-scope-full".to_owned(),
-                        "全库".to_owned(),
+                        ui_text::graph_scope_full(),
                         !scope.is_local(),
                     )
                     .on_click(cx.listener(
@@ -7923,20 +7929,20 @@ impl AppShell {
                     .gap_2()
                     .flex_shrink_0()
                     .child(
-                        graph_button("graph-reset", "复位", false).on_click(cx.listener(
-                            |shell, _event: &ClickEvent, _window, cx| {
+                        graph_button("graph-reset", &ui_text::graph_reset(), false).on_click(
+                            cx.listener(|shell, _event: &ClickEvent, _window, cx| {
                                 shell.graph_reset(cx);
                                 cx.stop_propagation();
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
-                        graph_button("graph-close", "关闭", true).on_click(cx.listener(
-                            |shell, _event: &ClickEvent, window, cx| {
+                        graph_button("graph-close", &ui_text::graph_close(), true).on_click(
+                            cx.listener(|shell, _event: &ClickEvent, window, cx| {
                                 shell.close_graph(window, cx);
                                 cx.stop_propagation();
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             );
 
@@ -7975,12 +7981,12 @@ impl AppShell {
                     .text_size(px(11.0))
                     .text_color(theme::status_bar_text())
                     .flex_shrink_0()
-                    .child(SharedString::from("文件夹")),
+                    .child(SharedString::from(ui_text::graph_filter_folder())),
             )
             .child(
                 graph_chip(
                     "graph-folder-all".to_owned(),
-                    "全部".to_owned(),
+                    ui_text::graph_filter_all(),
                     options.folder.is_none(),
                 )
                 .on_click(cx.listener(
@@ -8027,7 +8033,7 @@ impl AppShell {
                     .text_size(px(11.0))
                     .text_color(theme::status_bar_text())
                     .flex_shrink_0()
-                    .child(SharedString::from("标签")),
+                    .child(SharedString::from(ui_text::graph_filter_tags())),
             );
         if tags.is_empty() {
             // 当前 app 没有打标签入口（schema 有 tags/note_tags，projector 会写），
@@ -8037,13 +8043,13 @@ impl AppShell {
                     .text_size(px(11.0))
                     .text_color(theme::graph_edge_dim())
                     .flex_shrink_0()
-                    .child(SharedString::from("无标签")),
+                    .child(SharedString::from(ui_text::graph_filter_no_tags())),
             );
         } else {
             filter_bar = filter_bar.child(
                 graph_chip(
                     "graph-tag-all".to_owned(),
-                    "全部".to_owned(),
+                    ui_text::graph_filter_all(),
                     options.tag.is_none(),
                 )
                 .on_click(cx.listener(
@@ -8077,7 +8083,7 @@ impl AppShell {
             .child(
                 graph_chip(
                     "graph-toggle-unresolved".to_owned(),
-                    "未解析".to_owned(),
+                    ui_text::graph_filter_unresolved(),
                     options.show_unresolved,
                 )
                 .on_click(cx.listener(
@@ -8090,7 +8096,7 @@ impl AppShell {
             .child(
                 graph_chip(
                     "graph-toggle-arrows".to_owned(),
-                    "方向".to_owned(),
+                    ui_text::graph_filter_arrows(),
                     options.show_arrows,
                 )
                 .on_click(cx.listener(
@@ -8678,7 +8684,7 @@ impl AppShell {
                         .justify_center()
                         .text_size(px(13.0))
                         .text_color(theme::status_bar_text())
-                        .child(SharedString::from("没有打开的笔记（从左侧选一篇）")),
+                        .child(SharedString::from(ui_text::editor_empty_no_note())),
                 )
             });
         let drawing = self.render_drawing_overlay();
@@ -12692,11 +12698,7 @@ fn overlay_click_closes(elapsed_since_open: std::time::Duration) -> bool {
 
 /// 图谱工具条上的小按钮（纯样式；事件由调用方挂，便于每个按钮自己的动作）。
 #[must_use]
-fn graph_button(
-    selector: &'static str,
-    label: &'static str,
-    primary: bool,
-) -> gpui::Stateful<gpui::Div> {
+fn graph_button(selector: &'static str, label: &str, primary: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(selector)
         // 测试元数据（只读断言用）：`graph-reset` / `graph-close`。

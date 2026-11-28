@@ -83,12 +83,12 @@ pub enum JoinStage {
 }
 
 impl JoinStage {
-    /// 进度文案。
+    /// 进度文案（固定文案走 [`crate::ui_text`]；ADR 0020 §9.5）。
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Bootstrap => "正在用恢复码自批设备并导入基线（bootstrap）…",
-            Self::PersistingIdentity => "正在持久化设备身份（受保护）…",
+            Self::Bootstrap => crate::ui_text::onboarding_join_stage_bootstrap(),
+            Self::PersistingIdentity => crate::ui_text::onboarding_join_stage_persist_identity(),
         }
     }
 }

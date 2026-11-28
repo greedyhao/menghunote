@@ -38,12 +38,10 @@ use gpui::{
 use menghunote_app::dev_sync::gate::DevSyncConfig;
 use menghunote_app::dev_sync::service::ServiceConfig;
 use menghunote_app::dev_sync::setup::{self, SetupMode, SetupSecrets};
-use menghunote_app::dev_sync::{
-    DevIdentityStore, DevSyncPanel, SyncOnceReport, APPLY_CONFIRM_TEXT, ROTATE_CONFIRM_TEXT,
-    ROTATE_NO_RECOVERY_WARNING, ROTATE_RECOVERY_EMPTY_WARNING, ROTATE_STAGES_TEXT,
-};
+use menghunote_app::dev_sync::{DevIdentityStore, DevSyncPanel, SyncOnceReport};
 use menghunote_app::dev_vault;
 use menghunote_app::shell::AppShell;
+use menghunote_app::ui_text;
 use menghunote_dev_relay::DevRelay;
 use menghunote_storage::{
     list_tree, list_tree_sorted, load_body_doc, outbox_rows, SyncContext, SyncOutboxRow,
@@ -734,8 +732,9 @@ async fn rotation_freezes_input_structure_and_switch_and_failure_keeps_old_state
     // 切片 6b：轮换中的**阶段文案**（申请/候选/激活/推广）必须可见；两个入口此刻
     // 单操作在途 → 都给原因（而不是允许展开第二个确认区）。
     let stage = rotation_stage(&mut cx, &host).expect("轮换在途必须有阶段文案");
+    let stages_prefix = ui_text::sync_panel_rotate_stages();
     assert!(
-        stage.starts_with(ROTATE_STAGES_TEXT),
+        stage.starts_with(stages_prefix.as_str()),
         "阶段文案必须含固定四段：{stage:?}"
     );
     assert!(
@@ -986,22 +985,16 @@ fn recovery_is_secret(cx: &mut VisualTestContext, host: &Entity<ShellHost>) -> b
     cx.update(|_window, app| panel.read(app).rotate_recovery_is_secret(app))
 }
 
-fn rotate_warning(cx: &mut VisualTestContext, host: &Entity<ShellHost>) -> Option<&'static str> {
+fn rotate_warning(cx: &mut VisualTestContext, host: &Entity<ShellHost>) -> Option<String> {
     let panel = panel_entity(cx, host);
     cx.update(|_window, app| panel.read(app).rotate_warning_text(app))
 }
 
-fn rotate_block_reason(
-    cx: &mut VisualTestContext,
-    host: &Entity<ShellHost>,
-) -> Option<&'static str> {
+fn rotate_block_reason(cx: &mut VisualTestContext, host: &Entity<ShellHost>) -> Option<String> {
     read_panel(cx, host, DevSyncPanel::rotate_block_reason)
 }
 
-fn apply_block_reason(
-    cx: &mut VisualTestContext,
-    host: &Entity<ShellHost>,
-) -> Option<&'static str> {
+fn apply_block_reason(cx: &mut VisualTestContext, host: &Entity<ShellHost>) -> Option<String> {
     read_panel(cx, host, DevSyncPanel::apply_block_reason)
 }
 
@@ -1200,9 +1193,10 @@ async fn ui_rotate_then_apply_keeps_both_sides_editing(cx: &mut TestAppContext) 
     ] {
         expect_selector(&mut cx_a, selector);
     }
+    let rotate_confirm = ui_text::sync_panel_rotate_confirm_text();
     assert!(
-        ROTATE_CONFIRM_TEXT.contains("轮换会用新密钥重新加密整库"),
-        "固定确认文案不得改字：{ROTATE_CONFIRM_TEXT}"
+        rotate_confirm.contains("轮换会用新密钥重新加密整库"),
+        "固定确认文案不得改字：{rotate_confirm}"
     );
     assert_eq!(disk_epoch(&pair.a_path), 1, "只展开确认不得写身份/epoch");
     assert!(!rotation_in_progress(&mut cx_a, &host_a));
@@ -1236,7 +1230,7 @@ async fn ui_rotate_then_apply_keeps_both_sides_editing(cx: &mut TestAppContext) 
     ));
     assert_eq!(
         rotate_warning(&mut cx_a, &host_a),
-        Some(ROTATE_NO_RECOVERY_WARNING),
+        Some(ui_text::sync_panel_rotate_no_recovery_warning()),
         "未勾选重封装必须有固定警告"
     );
     expect_missing(
@@ -1289,9 +1283,10 @@ async fn ui_rotate_then_apply_keeps_both_sides_editing(cx: &mut TestAppContext) 
         read_panel(&mut cx_b, &host_b, DevSyncPanel::apply_confirm_open),
         "点「应用轮换」必须展开二次确认"
     );
+    let apply_confirm = ui_text::sync_panel_apply_confirm_text();
     assert!(
-        APPLY_CONFIRM_TEXT.contains("导入基线") && APPLY_CONFIRM_TEXT.contains("输入会冻结"),
-        "固定确认文案不得改字：{APPLY_CONFIRM_TEXT}"
+        apply_confirm.contains("导入基线") && apply_confirm.contains("输入会冻结"),
+        "固定确认文案不得改字：{apply_confirm}"
     );
     for selector in ["dev-sync-apply-confirm", "dev-sync-apply-cancel"] {
         expect_selector(&mut cx_b, selector);
@@ -1416,7 +1411,7 @@ async fn ui_recovery_reissue_controls_whether_new_devices_can_join(cx: &mut Test
     assert_eq!(recovery_len(&mut cx, &host), 0);
     assert_eq!(
         rotate_warning(&mut cx, &host),
-        Some(ROTATE_RECOVERY_EMPTY_WARNING)
+        Some(ui_text::sync_panel_rotate_recovery_empty_warning())
     );
     ui_click(&mut cx, "dev-sync-rotate-confirm");
     assert!(
@@ -1511,7 +1506,7 @@ async fn ui_recovery_reissue_controls_whether_new_devices_can_join(cx: &mut Test
     ui_click(&mut cx, "dev-sync-rotate-reissue");
     assert_eq!(
         rotate_warning(&mut cx, &host),
-        Some(ROTATE_NO_RECOVERY_WARNING)
+        Some(ui_text::sync_panel_rotate_no_recovery_warning())
     );
     ui_click(&mut cx, "dev-sync-rotate-confirm");
     drive(&mut cx, &host);
@@ -1889,7 +1884,7 @@ async fn ui_removed_device_apply_epoch_reports_error_and_keeps_identity(cx: &mut
     ui_click(&mut cx_a, "dev-sync-rotate-reissue");
     assert_eq!(
         rotate_warning(&mut cx_a, &host_a),
-        Some(ROTATE_NO_RECOVERY_WARNING)
+        Some(ui_text::sync_panel_rotate_no_recovery_warning())
     );
     ui_click(&mut cx_a, "dev-sync-rotate-confirm");
     drive(&mut cx_a, &host_a);

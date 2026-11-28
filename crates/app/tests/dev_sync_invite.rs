@@ -496,7 +496,9 @@ async fn join_device_has_no_invite_or_approve_entry(cx: &mut TestAppContext) {
     // 邀请按钮：明确置灰 + 原因（缺管理密钥）。
     let reason = read_panel(&mut cx, &host, |panel| panel.invite_block_reason());
     assert!(
-        reason.is_some_and(|reason| reason.contains("管理密钥")),
+        reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("管理密钥")),
         "Join 设备必须说明缺管理密钥：{reason:?}"
     );
     click_selector(&mut cx, "dev-sync-invite");

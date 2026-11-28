@@ -144,11 +144,11 @@ use crate::shell::{AppShell, RIBBON_WIDTH};
 use crate::shortcuts::{CommandId, KeyCombo};
 
 use super::create::{CreateEvent, CreateJob, CreateOutcome, CreateRequest, CREATE_PUMP_INTERVAL};
-use super::fingerprint::{FingerprintState, FINGERPRINT_NOTICE};
+use super::fingerprint::FingerprintState;
 use super::input::{FormInput, FormInputEvent};
 use super::invite::{
     InviteCheckRequest, InviteEvent, InviteJob, InviteOutcome, InvitePendingFacts,
-    InviteRedeemRequest, INVITE_EMPTY_HINT,
+    InviteRedeemRequest,
 };
 use super::invite_copy::{CopyInviteEvent, CopyInviteJob, CopyInviteRequest, CopyInviteStage};
 use super::join::{JoinEvent, JoinJob, JoinOutcome, JoinRequest};
@@ -290,13 +290,14 @@ enum RetryKind {
 }
 
 impl RetryKind {
-    const fn label(self) -> &'static str {
+    /// 重试按钮文案（固定文案走 [`crate::ui_text`]；ADR 0020 §9.5）。
+    fn label(self) -> String {
         match self {
-            Self::ReloadConfig => "重新读取配置",
-            Self::OpenInstance => "重试打开",
-            Self::SaveProfile => "重试保存",
-            Self::CreateForm => "返回表单重试",
-            Self::None => "返回欢迎页",
+            Self::ReloadConfig => crate::ui_text::onboarding_error_retry_reload_config(),
+            Self::OpenInstance => crate::ui_text::onboarding_error_retry_open_instance(),
+            Self::SaveProfile => crate::ui_text::onboarding_error_retry_save_profile(),
+            Self::CreateForm => crate::ui_text::onboarding_error_retry_create_form(),
+            Self::None => crate::ui_text::onboarding_error_back_welcome(),
         }
     }
 }
@@ -451,28 +452,21 @@ enum WorkingKind {
 }
 
 impl WorkingKind {
-    const fn title(self) -> &'static str {
+    /// 进度页标题（固定文案走 [`crate::ui_text`]；ADR 0020 §9.5）。
+    fn title(self) -> String {
         match self {
-            Self::Create => "正在创建同步实例…",
-            Self::Join => "正在加入同步实例…",
-            Self::Invite => "正在处理邀请加入…",
+            Self::Create => crate::ui_text::onboarding_working_title_create(),
+            Self::Join => crate::ui_text::onboarding_working_title_join(),
+            Self::Invite => crate::ui_text::onboarding_working_title_invite(),
         }
     }
 
-    const fn hint(self) -> &'static str {
+    /// 进度页提示（说明关窗/收尾语义；不含秘密）。
+    fn hint(self) -> String {
         match self {
-            Self::Create => {
-                "genesis/身份落盘都在专用线程；UI 不冻结。关窗会被拦截，\
-                 等真实收尾后成功仍会展示恢复码。"
-            }
-            Self::Join => {
-                "恢复码自批/bootstrap/身份落盘都在专用线程；UI 不冻结。\
-                 关窗会被拦截，等真实收尾（成功直接进入主界面）。"
-            }
-            Self::Invite => {
-                "邀请兑换/检查都在专用线程；兑换只产生待批准设备（PENDING），\
-                 不会自动获得数据访问权。关窗会被拦截，等真实收尾。"
-            }
+            Self::Create => crate::ui_text::onboarding_working_hint_create(),
+            Self::Join => crate::ui_text::onboarding_working_hint_join(),
+            Self::Invite => crate::ui_text::onboarding_working_hint_invite(),
         }
     }
 }
@@ -481,8 +475,8 @@ impl WorkingKind {
 #[derive(Debug, Clone)]
 struct WorkingState {
     kind: WorkingKind,
-    /// 当前阶段的固定文案（不含秘密）。
-    stage: Option<&'static str>,
+    /// 当前阶段的固定文案（不含秘密；走 `ui_text`，切语言后下一阶段即更新）。
+    stage: Option<String>,
     cancel_requested: bool,
     /// 本次操作的开始时刻（用于"逻辑超出 120s 预算"的提示，**不**中断 worker）。
     started: Instant,
@@ -1019,9 +1013,13 @@ impl AppRoot {
             input
         });
         let sync_link = cx.new(|cx| {
-            FormInput::new("粘贴 mn-pair://create 或 mn-pair://join 链接", true, cx)
-                .selector("welcome-sync-link")
-                .click_to_focus()
+            FormInput::new(
+                crate::ui_text::onboarding_welcome_sync_link_placeholder(),
+                true,
+                cx,
+            )
+            .selector("welcome-sync-link")
+            .click_to_focus()
         });
         let sync_dir_input = cx.new(|cx| {
             let mut input = FormInput::new(sync_dir_text.clone(), false, cx)
@@ -1486,8 +1484,10 @@ impl AppRoot {
 
     /// 后台操作当前阶段的固定文案（没有进度时 `None`）。
     #[must_use]
-    pub fn working_label(&self) -> Option<&'static str> {
-        self.working.as_ref().and_then(|working| working.stage)
+    pub fn working_label(&self) -> Option<&str> {
+        self.working
+            .as_ref()
+            .and_then(|working| working.stage.as_deref())
     }
 
     /// 后台操作种类（测试断言"现在在 Join 还是 Create"）。
@@ -2156,16 +2156,16 @@ impl AppRoot {
                 .border_t_1()
                 .border_color(theme::sidebar_border())
                 .child(section_text(if self.settings_management_open {
-                    "管理（实验：V2 控制面 / 通道 A 双签，已展开）"
+                    crate::ui_text::settings_v2_title_expanded()
                 } else {
-                    "管理（实验：V2 控制面 / 通道 A 双签，默认收起）"
+                    crate::ui_text::settings_v2_title_collapsed()
                 }))
                 .child(action_button(
                     "settings-toggle-management",
                     if self.settings_management_open {
-                        "收起"
+                        crate::ui_text::settings_v2_collapse()
                     } else {
-                        "展开"
+                        crate::ui_text::settings_v2_expand()
                     },
                     false,
                     false,
@@ -2176,9 +2176,7 @@ impl AppRoot {
                 if let Some(panel) = management_panel {
                     block = block.child(div().w_full().child(panel));
                 } else {
-                    block = block.child(hint_text(
-                        "管理面板不可用：当前实例没有真实库路径/管理执行体",
-                    ));
+                    block = block.child(hint_text(crate::ui_text::settings_v2_unavailable()));
                 }
             }
             Some(block.into_any_element())
@@ -2279,9 +2277,8 @@ impl AppRoot {
             .iter_mut()
             .find(|entry| entry.instance_id == active.instance_id)
         else {
-            self.set_settings_error(format!(
-                "配置里找不到 active 实例「{}」；请重新打开设置（不自动改配置）",
-                active.instance_id
+            self.set_settings_error(crate::ui_text::settings_save_instance_missing(
+                &active.instance_id,
             ));
             cx.notify();
             return;
@@ -2290,9 +2287,8 @@ impl AppRoot {
         entry.relay_mode = mode;
         entry.relay_url = relay.clone();
         if let Err(error) = self.store.save(&profile) {
-            self.set_settings_error(format!(
-                "配置保存失败：{error}；库/身份/pin 都没有被改动，也没有重建实例。\
-                 修正配置目录权限后可重试保存（不要重新 Create/Join）"
+            self.set_settings_error(crate::ui_text::settings_save_config_failed(
+                &error.to_string(),
             ));
             cx.notify();
             return;
@@ -2305,15 +2301,9 @@ impl AppRoot {
             settings.active = Some(updated.clone());
             settings.error = None;
             settings.notice = Some(if changed_mode {
-                format!(
-                    "relay 模式已保存为 {}：重启后生效（当前窗口仍是旧模式/旧地址，不热切换）。\
-                     不会清 pin、不会自动信任新服务器；换 relay instance 请建新实例或重新 Join。",
-                    mode.as_str()
-                )
+                crate::ui_text::settings_save_mode_saved(mode.as_str())
             } else {
-                "relay 已保存：重启后生效。当前窗口仍使用旧 relay（不热切换 Vault/worker）；\
-                 实例没有重建，pin 没有被清。"
-                    .to_owned()
+                crate::ui_text::settings_save_saved()
             });
             // 保存后 active 已经是我们刚写的模式；指纹的 mode/origin 也跟着更新
             // （pin 本身不变，因此 rev/hash 保持不变）。
@@ -2391,9 +2381,9 @@ impl AppRoot {
             // 没有配置文件时保留内存里的列表（不把刚打开实例的公开信息清掉）。
             Ok(None) => {}
             Err(error) => {
-                self.vault_manager_notice = Some(format!(
-                    "配置读取失败：{error}；先按内存里的列表显示，不自动重建、不改写配置"
-                ));
+                self.vault_manager_notice = Some(
+                    crate::ui_text::settings_vault_manager_config_read_failed(&error.to_string()),
+                );
             }
         }
         self.vault_manager_open = true;
@@ -2443,11 +2433,10 @@ impl AppRoot {
             .into_iter()
             .map(|entry| VaultManagerRow {
                 name: entry.effective_name(),
-                meta: format!(
-                    "API {} · {} · vault_id {}",
+                meta: crate::ui_text::settings_vault_manager_row_meta(
                     entry.api_version.as_str(),
                     entry.relay_mode.as_str(),
-                    short_public_id(&entry.vault_id)
+                    &short_public_id(&entry.vault_id),
                 ),
                 instance_id: entry.instance_id.clone(),
                 path: entry.vault_path.clone(),
@@ -2512,7 +2501,9 @@ impl AppRoot {
             .and_then(|profile| profile.find(instance_id))
             .cloned()
         else {
-            self.vault_manager_notice = Some(format!("实例不存在：{instance_id}；配置没有被改动"));
+            self.vault_manager_notice = Some(
+                crate::ui_text::settings_vault_manager_instance_missing(instance_id),
+            );
             cx.notify();
             return;
         };
@@ -2569,10 +2560,7 @@ impl AppRoot {
         }
         if let Err(error) = self.store.save(&profile) {
             self.set_vault_rename_error(
-                format!(
-                    "配置保存失败：{error}；名称没有被改动（磁盘原样保留），\
-                     可修正后重试（不会动实例目录/库/实例锁）"
-                ),
+                crate::ui_text::settings_vault_manager_rename_save_failed(&error.to_string()),
                 cx,
             );
             return;
@@ -2592,13 +2580,8 @@ impl AppRoot {
             .map(InstanceEntry::effective_name)
             .unwrap_or_else(|| instance_id.clone());
         self.vault_manager_notice = Some(match &normalized {
-            Some(_) => format!(
-                "已保存仓库名称「{display}」到 sync.json：只改显示，\
-                 目录/库路径/实例锁/同步 worker 都没有变化。"
-            ),
-            None => format!(
-                "已清除自定义名称：显示回退为目录名「{display}」（只改显示，目录/路径没有变化）。"
-            ),
+            Some(_) => crate::ui_text::settings_vault_manager_renamed(&display),
+            None => crate::ui_text::settings_vault_manager_rename_cleared(&display),
         });
         cx.notify();
     }
@@ -2692,9 +2675,8 @@ impl AppRoot {
             .and_then(|profile| profile.find(instance_id))
             .cloned()
         else {
-            self.vault_manager_notice = Some(format!(
-                "实例不存在：{instance_id}；配置没有被改动，请重新打开管理仓库"
-            ));
+            self.vault_manager_notice =
+                Some(crate::ui_text::settings_vault_manager_instance_missing_reopen(instance_id));
             cx.notify();
             return;
         };
@@ -2709,15 +2691,13 @@ impl AppRoot {
             self.vault_menu_open = false;
             self.vault_menu_focused_once = false;
             if from_manager {
-                self.vault_manager_notice = Some(format!(
-                    "「{}」已经是当前打开的 vault：不重建、不重新加载。",
-                    entry.instance_id
-                ));
+                self.vault_manager_notice = Some(
+                    crate::ui_text::settings_vault_manager_already_open(&entry.instance_id),
+                );
             } else {
                 self.pending_focus_restore = self.main.is_some();
-                self.notice = Some(format!(
-                    "「{}」已经是当前打开的 vault：不重建、不重新加载（当前库保持不变）。",
-                    entry.instance_id
+                self.notice = Some(crate::ui_text::settings_vault_manager_already_open_notice(
+                    &entry.instance_id,
                 ));
             }
             cx.notify();
@@ -2742,7 +2722,9 @@ impl AppRoot {
         }
         let mut profile = self.profile.clone().unwrap_or_default();
         let Some(entry) = profile.find(instance_id).cloned() else {
-            self.vault_manager_notice = Some(format!("实例不存在：{instance_id}；配置没有被改动"));
+            self.vault_manager_notice = Some(
+                crate::ui_text::settings_vault_manager_instance_missing(instance_id),
+            );
             cx.notify();
             return;
         };
@@ -2750,9 +2732,9 @@ impl AppRoot {
         if !already {
             profile.active_instance = Some(instance_id.to_owned());
             if let Err(error) = self.store.save(&profile) {
-                self.vault_manager_notice = Some(format!(
-                    "配置保存失败：{error}；active 没有被改动，可修正后重试（不会动实例目录）"
-                ));
+                self.vault_manager_notice = Some(
+                    crate::ui_text::settings_vault_manager_set_default_failed(&error.to_string()),
+                );
                 cx.notify();
                 return;
             }
@@ -2761,17 +2743,9 @@ impl AppRoot {
         // 兑现「重启后生效」：下次启动走同步入口（即使当前停在本地模式）。
         self.remember_startup_mode(StartupMode::Sync);
         self.vault_manager_notice = Some(if already {
-            format!(
-                "「{}」已经是默认实例：重启后生效（仍会打开它；当前界面不变）。\
-                 要立刻切换请点同一行的「打开」（关旧开新，不重启）。",
-                entry.instance_id
-            )
+            crate::ui_text::settings_vault_manager_already_default(&entry.instance_id)
         } else {
-            format!(
-                "已将「{}」设为默认：重启后生效；当前主界面保持不变，不热切换 Vault/worker。\
-                 要立刻切换请点同一行的「打开」（关旧开新，不重启）。",
-                entry.instance_id
-            )
+            crate::ui_text::settings_vault_manager_default_set(&entry.instance_id)
         });
         cx.notify();
     }
@@ -2788,10 +2762,7 @@ impl AppRoot {
         self.ensure_welcome_forms(cx);
         self.reset_welcome_sync_form(cx);
         self.welcome_open_action(WelcomeAction::SyncRemote, cx);
-        self.notice = Some(
-            "同步远程仓库：粘贴 mn-pair://create（创建票据）或 mn-pair://join（邀请加入）             链接，自动识别；不再需要手填 relay/vault_id/恢复码。"
-                .to_owned(),
-        );
+        self.notice = Some(crate::ui_text::settings_vault_manager_sync_remote_notice());
         cx.notify();
     }
 
@@ -2844,10 +2815,7 @@ impl AppRoot {
             welcome.expanded = None;
             welcome.error = None;
         }
-        self.notice = had_main.then(|| {
-            "已返回欢迎页：当前笔记库已关闭（已 flush），实例列表仍在；可重新打开、新建或加入 vault。"
-                .to_owned()
-        });
+        self.notice = had_main.then(crate::ui_text::settings_vault_manager_back_welcome_notice);
         cx.notify();
     }
 
@@ -2951,22 +2919,14 @@ impl AppRoot {
     }
 
     /// 复制**公开值**（`vault_id` / `device_id` / 库路径）到剪贴板并提示风险。
-    pub fn settings_copy_public(
-        &mut self,
-        value: String,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn settings_copy_public(&mut self, value: String, label: &str, cx: &mut Context<Self>) {
         if self.settings.is_none() {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(value));
         if let Some(settings) = &mut self.settings {
             settings.error = None;
-            settings.notice = Some(format!(
-                "已复制 {label}（公开标识，可给协作者）；不要分享 setup secret、恢复码、\
-                 根密钥或设备私钥。"
-            ));
+            settings.notice = Some(crate::ui_text::settings_copy_public_notice(label));
         }
         cx.notify();
     }
@@ -2993,7 +2953,7 @@ impl AppRoot {
             Ok(vault_id) => vault_id,
             Err(_) => {
                 return FingerprintState::Corrupt(
-                    "配置里的 vault_id 不是 32 位十六进制，无法读取 pin".to_owned(),
+                    crate::ui_text::settings_fingerprint_invalid_vault_id(),
                 )
             }
         };
@@ -3020,19 +2980,14 @@ impl AppRoot {
     /// 复制安全指纹的**完整公开文本**（无 token/秘密）。
     pub fn settings_copy_fingerprint(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.settings_fingerprint_state() else {
-            self.set_settings_error(
-                "安全指纹不可复制：设置面板未打开（不改配置/不联网）".to_owned(),
-            );
+            self.set_settings_error(crate::ui_text::settings_copy_fingerprint_unavailable());
             cx.notify();
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(state.public_text()));
         if let Some(settings) = &mut self.settings {
             settings.error = None;
-            settings.notice = Some(
-                "已复制安全指纹（公开值：模式/origin/instance/rev/hash）；它不含 token/恢复码/主密钥，可给协作者带外核对。换服务器/清 pin 不会自动发生。"
-                    .to_owned(),
-            );
+            settings.notice = Some(crate::ui_text::settings_copy_fingerprint_notice());
         }
         cx.notify();
     }
@@ -3042,7 +2997,7 @@ impl AppRoot {
     /// 不清 durable pin/信任、不改配置；本轮仍完整校验 TLS/控制链（失败会重新暂停）。
     pub fn settings_security_retry(&mut self, cx: &mut Context<Self>) {
         let Some(shell) = self.main.as_ref() else {
-            self.set_settings_error("安全暂停重试不可用：当前没有打开的实例".to_owned());
+            self.set_settings_error(crate::ui_text::settings_security_retry_unavailable());
             cx.notify();
             return;
         };
@@ -3053,10 +3008,7 @@ impl AppRoot {
             Ok(()) => {
                 if let Some(settings) = &mut self.settings {
                     settings.error = None;
-                    settings.notice = Some(
-                        "已按你的核对结果重试同步：本轮仍完整校验 TLS/安全指纹；不会自动清 pin/信任。"
-                            .to_owned(),
-                    );
+                    settings.notice = Some(crate::ui_text::settings_security_retry_notice());
                 }
             }
             Err(error) => self.set_settings_error(error),
@@ -3083,9 +3035,13 @@ impl AppRoot {
             .unwrap_or_default();
         // 创建链接含一次性票据：遮罩 + 禁复制 + 允许粘贴（与秘密字段同一控件）。
         let link = cx.new(|cx| {
-            FormInput::new("粘贴创建链接 mn-pair://create?...", true, cx)
-                .selector("app-root-create-link-input")
-                .click_to_focus()
+            FormInput::new(
+                crate::ui_text::onboarding_create_link_placeholder(),
+                true,
+                cx,
+            )
+            .selector("app-root-create-link-input")
+            .click_to_focus()
         });
         // 预填真实值（不是 placeholder）：用户不点「浏览」也能直接提交默认目录。
         let dir_default = default_dir.clone();
@@ -3388,20 +3344,32 @@ impl AppRoot {
                 .click_to_focus()
         });
         let vault_id = cx.new(|cx| {
-            FormInput::new("32 位十六进制 vault_id", false, cx)
-                .selector("app-root-vault-id-input")
-                .click_to_focus()
+            FormInput::new(
+                crate::ui_text::onboarding_join_vault_id_placeholder(),
+                false,
+                cx,
+            )
+            .selector("app-root-vault-id-input")
+            .click_to_focus()
         });
         let recovery_code = cx.new(|cx| {
-            FormInput::new("恢复码 mnrec1…", true, cx)
-                .selector("app-root-recovery-input")
-                .click_to_focus()
+            FormInput::new(
+                crate::ui_text::onboarding_join_recovery_placeholder(),
+                true,
+                cx,
+            )
+            .selector("app-root-recovery-input")
+            .click_to_focus()
         });
         // 邀请链接含一次性 token：遮罩 + 禁复制 + 允许粘贴（与秘密字段同一控件）。
         let invite = cx.new(|cx| {
-            FormInput::new(INVITE_EMPTY_HINT, true, cx)
-                .selector("app-root-invite-input")
-                .click_to_focus()
+            FormInput::new(
+                crate::ui_text::onboarding_join_invite_placeholder(),
+                true,
+                cx,
+            )
+            .selector("app-root-invite-input")
+            .click_to_focus()
         });
         // 预填真实值（不是 placeholder）：与 Create 同一默认根，可直接提交或再浏览。
         let dir_default = default_dir.clone();
@@ -5417,13 +5385,9 @@ impl AppRoot {
         let now = menghunote_sync::http_relay::SystemClock.now_secs();
         let left = invite.expires_at.saturating_sub(now);
         Some(if left == 0 {
-            "邀请已过期：请重新点「复制邀请链接」生成新的".to_owned()
+            crate::ui_text::onboarding_backup_invite_ttl_expired()
         } else {
-            format!(
-                "邀请 {} 分 {} 秒内有效（一次性；链接含 token，只私发给要加入的设备）",
-                left / 60,
-                left % 60
-            )
+            crate::ui_text::onboarding_backup_invite_ttl_remaining(left / 60, left % 60)
         })
     }
 
@@ -6255,9 +6219,7 @@ fn join_dev_notice() -> Option<gpui::Div> {
             .text_size(px(11.0))
             .text_color(theme::caret_color())
             .child(SharedString::from(
-                "DEV 状态：relay 初始化已接线（local_dev / remote_tls；production TLS + \
-                 受限初始化，未在真实 relay / Windows 上验证）。不会忽略证书，\
-                 也不提供私有 CA 导入（请自行安装系统根）。",
+                crate::ui_text::onboarding_join_dev_notice(),
             )),
     )
 }
@@ -6494,12 +6456,14 @@ where
 /// Welcome 右栏的一张操作卡（点整行展开/收起，不整页跳走）。
 fn welcome_action_card(
     selector: &'static str,
-    title: &'static str,
-    hint: &'static str,
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
     expanded: bool,
     action: WelcomeAction,
     cx: &mut Context<AppRoot>,
 ) -> gpui::Stateful<gpui::Div> {
+    let title: SharedString = title.into();
+    let hint: SharedString = hint.into();
     div()
         .id(selector)
         .debug_selector(move || selector.to_string())
@@ -6536,7 +6500,7 @@ fn welcome_action_card(
                         .min_w(px(0.0))
                         .text_size(px(14.0))
                         .text_color(theme::text_color())
-                        .child(SharedString::from(title)),
+                        .child(title),
                 )
                 .child(
                     div()
@@ -6552,7 +6516,7 @@ fn welcome_action_card(
                 .min_w(px(0.0))
                 .text_size(px(11.0))
                 .text_color(theme::status_bar_text())
-                .child(SharedString::from(hint)),
+                .child(hint),
         )
         .on_click(
             cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
@@ -7088,10 +7052,7 @@ impl AppRoot {
             .flex_col()
             .gap_1();
         if rows.is_empty() {
-            list = list.child(
-                hint_text("还没有已保存的 vault；可以点「同步远程仓库…」粘贴创建/邀请链接。")
-                    .w_full(),
-            );
+            list = list.child(hint_text(crate::ui_text::settings_vault_manager_empty()).w_full());
         }
         for (index, row) in rows.iter().enumerate() {
             let row_selector = format!("vault-manager-instance-{index}");
@@ -7112,7 +7073,11 @@ impl AppRoot {
                 // 「打开」= 关旧开新（不重启）；当前实例 = no-op。
                 .child(action_button(
                     open_selector,
-                    if row.opened { "已打开" } else { "打开" },
+                    if row.opened {
+                        crate::ui_text::settings_vault_manager_opened()
+                    } else {
+                        crate::ui_text::settings_vault_manager_open()
+                    },
                     row.opened,
                     false,
                     cx,
@@ -7122,9 +7087,9 @@ impl AppRoot {
                 .child(action_button(
                     default_selector,
                     if row.is_active {
-                        "当前默认"
+                        crate::ui_text::settings_active_now()
                     } else {
-                        "设为默认"
+                        crate::ui_text::settings_set_active()
                     },
                     false,
                     row.is_active,
@@ -7304,7 +7269,7 @@ impl AppRoot {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(title_text("管理仓库"))
+                    .child(title_text(crate::ui_text::settings_vault_manager_title()))
                     .child(div().flex_1())
                     .child(action_button(
                         "vault-manager-close",
@@ -7315,14 +7280,7 @@ impl AppRoot {
                         |root, cx| root.close_vault_manager(cx),
                     )),
             )
-            .child(
-                hint_text(
-                    "切换 = 先 flush 关闭当前库并释放实例锁，再打开目标 vault；\
-                     不重启应用、不热切换 worker。「重命名」只改显示名（sync.json），\
-                     不移动目录、不改库路径、不碰实例锁。",
-                )
-                .w_full(),
-            )
+            .child(hint_text(crate::ui_text::settings_vault_manager_hint()).w_full())
             .child(
                 div()
                     .debug_selector(|| "vault-manager-actions".to_string())
@@ -7335,7 +7293,7 @@ impl AppRoot {
                     .gap_2()
                     .child(action_button(
                         "vault-manager-sync-remote",
-                        "同步远程仓库…",
+                        crate::ui_text::settings_vault_manager_sync_remote(),
                         true,
                         false,
                         cx,
@@ -7343,7 +7301,7 @@ impl AppRoot {
                     ))
                     .child(action_button(
                         "vault-manager-back-welcome",
-                        "返回欢迎页",
+                        crate::ui_text::settings_vault_manager_back_welcome(),
                         false,
                         false,
                         cx,
@@ -7707,14 +7665,19 @@ impl AppRoot {
                             .w_full()
                             .text_size(px(11.0))
                             .text_color(theme::text_color())
-                            .child(SharedString::from(format!(
-                                "API 面：{}（{}；面在创建时固定，v1/v2 不能混用）",
-                                entry.api_version.as_str(),
-                                match entry.api_version {
-                                    RelayApiVersion::V1 => "setup secret 创建",
-                                    RelayApiVersion::V2 => "一次性票据创建",
-                                }
-                            ))),
+                            .child(SharedString::from(
+                                crate::ui_text::settings_api_version_line(
+                                    entry.api_version.as_str(),
+                                    &match entry.api_version {
+                                        RelayApiVersion::V1 => {
+                                            crate::ui_text::settings_api_version_v1_creation()
+                                        }
+                                        RelayApiVersion::V2 => {
+                                            crate::ui_text::settings_api_version_v2_creation()
+                                        }
+                                    },
+                                ),
+                            )),
                     )
                     .child(
                         div()
@@ -7805,7 +7768,11 @@ impl AppRoot {
                                     let value = root
                                         .settings_active_entry()
                                         .map_or_else(String::new, |entry| entry.vault_path);
-                                    root.settings_copy_public(value, "库路径", cx);
+                                    root.settings_copy_public(
+                                        value,
+                                        &crate::ui_text::settings_vault_path_label(),
+                                        cx,
+                                    );
                                 },
                             )),
                     )
@@ -7906,13 +7873,17 @@ impl AppRoot {
             SettingsSection::Templates => {
                 content = match self.templates_settings.clone() {
                     Some(panel) => content.child(div().w_full().child(panel)),
-                    None => content.child(hint_text("模板设置尚未初始化（重新打开设置页）")),
+                    None => {
+                        content.child(hint_text(crate::ui_text::settings_templates_uninitialized()))
+                    }
                 };
             }
             SettingsSection::DailyNotes => {
                 content = match self.daily_notes_settings.clone() {
                     Some(panel) => content.child(div().w_full().child(panel)),
-                    None => content.child(hint_text("日记设置尚未初始化（重新打开设置页）")),
+                    None => content.child(hint_text(
+                        crate::ui_text::settings_daily_notes_uninitialized(),
+                    )),
                 };
             }
             SettingsSection::Sync => {
@@ -8637,12 +8608,11 @@ impl AppRoot {
                     theme::status_bar_text()
                 })
                 .child(SharedString::from(match security {
-                    Some(category) => format!(
-                        "错误类别：安全暂停（{}）· {}",
+                    Some(category) => crate::ui_text::settings_security_category_paused(
                         category.label(),
-                        category.hint()
+                        category.hint(),
                     ),
-                    None => "错误类别：无安全暂停（换服务器/清 pin 都不会自动发生）".to_owned(),
+                    None => crate::ui_text::settings_security_category_none(),
                 })),
         );
         // 安全暂停的唯一人工出口：用户核对指纹后显式重试一次（不清 pin/信任）。
@@ -8659,13 +8629,13 @@ impl AppRoot {
         section = section
             .child(action_button(
                 "settings-copy-fingerprint",
-                "复制安全指纹（公开值）",
+                crate::ui_text::settings_fingerprint_copy(),
                 false,
                 false,
                 cx,
                 |root, cx| root.settings_copy_fingerprint(cx),
             ))
-            .child(hint_text(FINGERPRINT_NOTICE));
+            .child(hint_text(crate::ui_text::settings_fingerprint_notice()));
         section.into_any_element()
     }
 
@@ -8696,8 +8666,10 @@ impl AppRoot {
             let Some(welcome) = &self.welcome else {
                 return page_column()
                     .debug_selector(|| "app-root-welcome".to_string())
-                    .child(title_text("Welcome 控件未就绪"))
-                    .child(hint_text("内部状态不一致：请返回欢迎页重试。"));
+                    .child(title_text(
+                        crate::ui_text::onboarding_welcome_controls_not_ready(),
+                    ))
+                    .child(hint_text(crate::ui_text::onboarding_common_state_mismatch()));
             };
             (
                 welcome.expanded,
@@ -8777,7 +8749,9 @@ impl AppRoot {
                                         .flex_shrink_0()
                                         .text_size(px(10.0))
                                         .text_color(theme::status_bar_text())
-                                        .child("上次使用"),
+                                        .child(SharedString::from(
+                                            crate::ui_text::onboarding_common_last_used(),
+                                        )),
                                 )
                             }),
                     )
@@ -8801,7 +8775,8 @@ impl AppRoot {
         }
         if let Some(path) = local_row {
             let is_active = startup_mode == Some(StartupMode::Local);
-            let name = vault_directory_name(&path).unwrap_or_else(|| "本地仓库".to_owned());
+            let name = vault_directory_name(&path)
+                .unwrap_or_else(crate::ui_text::onboarding_welcome_local_vault_fallback);
             let path_text = path.display().to_string();
             list = list.child(
                 div()
@@ -8847,7 +8822,9 @@ impl AppRoot {
                                     } else {
                                         theme::text_color()
                                     })
-                                    .child(SharedString::from(format!("本地仓库 · {name}"))),
+                                    .child(SharedString::from(
+                                        crate::ui_text::onboarding_welcome_local_vault_row(&name),
+                                    )),
                             )
                             .when(is_active, |this| {
                                 this.child(
@@ -8855,7 +8832,9 @@ impl AppRoot {
                                         .flex_shrink_0()
                                         .text_size(px(10.0))
                                         .text_color(theme::status_bar_text())
-                                        .child("上次使用"),
+                                        .child(SharedString::from(
+                                            crate::ui_text::onboarding_common_last_used(),
+                                        )),
                                 )
                             }),
                     )
@@ -8879,8 +8858,7 @@ impl AppRoot {
             );
         }
         if entries.is_empty() && !has_local_row {
-            list =
-                list.child(hint_text("还没有仓库：从右侧新建本地仓库，或同步远程仓库。").w_full());
+            list = list.child(hint_text(crate::ui_text::onboarding_welcome_empty()).w_full());
         }
         let left = div()
             .id("welcome-vault-scroll")
@@ -8896,7 +8874,9 @@ impl AppRoot {
             .flex()
             .flex_col()
             .gap_2()
-            .child(section_text("已保存的仓库"))
+            .child(section_text(
+                crate::ui_text::onboarding_welcome_saved_vaults(),
+            ))
             .child(list);
 
         // ---- 右栏：大标题 + 三行操作卡 ----
@@ -8917,14 +8897,16 @@ impl AppRoot {
                     .text_color(theme::text_color())
                     .child("menghunote"),
             )
-            .child(section_text("仓库"))
+            .child(section_text(
+                crate::ui_text::onboarding_welcome_section_vault(),
+            ))
             .when_some(banner_text(), |this, banner| this.child(banner));
 
         // 1) 新建本地仓库
         right = right.child(welcome_action_card(
             "welcome-new-local",
-            "新建本地仓库",
-            "选择一个目录，在其中创建空的 vault.sqlite3（不播种演示内容）",
+            crate::ui_text::onboarding_welcome_new_local_title(),
+            crate::ui_text::onboarding_welcome_new_local_hint(),
             expanded == Some(WelcomeAction::NewLocal),
             WelcomeAction::NewLocal,
             cx,
@@ -8942,7 +8924,7 @@ impl AppRoot {
                     .border_1()
                     .border_color(theme::input_border())
                     .child(label_text(
-                        "目录（绝对路径；将在其中创建 vault.sqlite3；已有库请改用「打开本地仓库」）",
+                        crate::ui_text::onboarding_welcome_new_local_dir_label(),
                     ))
                     .child(
                         div()
@@ -8965,31 +8947,29 @@ impl AppRoot {
                             )
                             .child(action_button(
                                 "welcome-new-local-browse",
-                                "浏览…",
+                                crate::ui_text::onboarding_common_browse(),
                                 false,
                                 false,
                                 cx,
                                 |root, cx| root.welcome_browse_new_local(cx),
                             )),
                     )
-                    .child(
-                        div().flex().flex_row().gap_2().child(action_button(
-                            "welcome-new-local-confirm",
-                            "创建并打开",
-                            true,
-                            false,
-                            cx,
-                            |root, cx| root.welcome_confirm_new_local(cx),
-                        )),
-                    ),
+                    .child(div().flex().flex_row().gap_2().child(action_button(
+                        "welcome-new-local-confirm",
+                        crate::ui_text::onboarding_welcome_new_local_create(),
+                        true,
+                        false,
+                        cx,
+                        |root, cx| root.welcome_confirm_new_local(cx),
+                    ))),
             );
         }
 
         // 2) 打开本地仓库
         right = right.child(welcome_action_card(
             "welcome-open-local",
-            "打开本地仓库",
-            "打开已有的 vault.sqlite3；缺失时明确报错，不会新建",
+            crate::ui_text::onboarding_welcome_open_local_title(),
+            crate::ui_text::onboarding_welcome_open_local_hint(),
             expanded == Some(WelcomeAction::OpenLocal),
             WelcomeAction::OpenLocal,
             cx,
@@ -9007,7 +8987,7 @@ impl AppRoot {
                     .border_1()
                     .border_color(theme::input_border())
                     .child(label_text(
-                        "库文件（vault.sqlite3；也可以选目录，提交时自动补 vault.sqlite3）",
+                        crate::ui_text::onboarding_welcome_open_local_file_label(),
                     ))
                     .child(
                         div()
@@ -9030,7 +9010,7 @@ impl AppRoot {
                             )
                             .child(action_button(
                                 "welcome-open-local-browse",
-                                "浏览…",
+                                crate::ui_text::onboarding_common_browse(),
                                 false,
                                 false,
                                 cx,
@@ -9039,7 +9019,7 @@ impl AppRoot {
                     )
                     .child(div().flex().flex_row().gap_2().child(action_button(
                         "welcome-open-local-confirm",
-                        "打开",
+                        crate::ui_text::onboarding_welcome_open_local_open(),
                         true,
                         false,
                         cx,
@@ -9051,8 +9031,8 @@ impl AppRoot {
         // 3) 同步远程仓库（只收一条链接；自动识别 create/join）
         right = right.child(welcome_action_card(
             "welcome-sync-remote",
-            "同步远程仓库",
-            "粘贴 mn-pair://create 或 mn-pair://join 链接；自动识别创建/加入，不用手填 relay/vault/恢复码",
+            crate::ui_text::onboarding_welcome_sync_remote_title(),
+            crate::ui_text::onboarding_welcome_sync_remote_hint(),
             expanded == Some(WelcomeAction::SyncRemote),
             WelcomeAction::SyncRemote,
             cx,
@@ -9069,7 +9049,7 @@ impl AppRoot {
                 .border_1()
                 .border_color(theme::input_border())
                 .child(label_text(
-                    "链接（只粘贴一条；创建票据 mn-pair://create 或邀请链接 mn-pair://join）",
+                    crate::ui_text::onboarding_welcome_sync_remote_link_label(),
                 ))
                 .child(
                     div()
@@ -9083,10 +9063,10 @@ impl AppRoot {
                         .child(sync_link),
                 )
                 .child(hint_text(
-                    "链接严格解析：不是 mn-pair://create / mn-pair://join 的形式、票据/令牌不合法时会在本页内联报错，不联网、不建文件。",
+                    crate::ui_text::onboarding_welcome_sync_remote_link_hint(),
                 ))
                 .child(label_text(
-                    "实例目录（绝对路径；默认在用户文档目录，可修改/浏览；目录内固定 vault.sqlite3）",
+                    crate::ui_text::onboarding_welcome_sync_remote_dir_label(),
                 ))
                 .child(
                     div()
@@ -9109,7 +9089,7 @@ impl AppRoot {
                         )
                         .child(action_button(
                             "welcome-sync-dir-browse",
-                            "浏览…",
+                            crate::ui_text::onboarding_common_browse(),
                             false,
                             false,
                             cx,
@@ -9117,10 +9097,11 @@ impl AppRoot {
                         )),
                 )
                 // 可选「仓库名称」：只影响左下角/菜单/管理仓库的显示，不改路径。
-                .child(label_text(format!(
-                    "{}（可选；只影响显示，不改变实例目录）",
-                    crate::ui_text::vault_name_label()
-                )))
+                .child(label_text(
+                    crate::ui_text::onboarding_welcome_sync_remote_name_label(
+                        &crate::ui_text::vault_name_label(),
+                    ),
+                ))
                 .child(
                     div()
                         .w_full()
@@ -9138,7 +9119,7 @@ impl AppRoot {
                 form = form.child(checkbox_row(
                     "welcome-sync-consent",
                     sync_consent,
-                    "我理解这是开发同步（DEV ONLY / localhost / 非生产），并同意继续",
+                    crate::ui_text::onboarding_welcome_sync_remote_consent(),
                     cx,
                     |root, cx| {
                         let next = !root.welcome_sync_consent();
@@ -9150,7 +9131,7 @@ impl AppRoot {
             let _ = sync_consent;
             form = form.child(div().flex().flex_row().gap_2().child(action_button(
                 "welcome-sync-confirm",
-                "继续",
+                crate::ui_text::onboarding_welcome_sync_remote_continue(),
                 true,
                 false,
                 cx,
@@ -9195,8 +9176,8 @@ impl AppRoot {
         let Some(form) = self.form.as_ref() else {
             return page_column()
                 .debug_selector(|| "app-root-create-form".to_string())
-                .child(title_text("没有待填写的创建表单"))
-                .child(hint_text("内部状态不一致：请返回欢迎页重试。"));
+                .child(title_text(crate::ui_text::onboarding_create_empty()))
+                .child(hint_text(crate::ui_text::onboarding_common_state_mismatch()));
         };
         // 「同意开发同步」只在 dev-sync 构建渲染/校验；产品构建没有这个勾选。
         #[cfg(feature = "dev-sync")]
@@ -9212,10 +9193,10 @@ impl AppRoot {
             .as_ref()
             .map(|link| (link.relay.clone(), link.vault_id_hex.clone()));
         let ticket_mode = link_facts.is_some();
-        let title = "用创建链接创建同步实例（v2 一次性票据）";
+        let title = crate::ui_text::onboarding_create_title();
         let mut content = content_column()
             .child(section_text(
-                "创建链接（粘贴 mn-pair://create?…&vault=…#ticket=… 后点「应用创建链接」）",
+                crate::ui_text::onboarding_create_link_section(),
             ))
             .child(
                 div()
@@ -9235,7 +9216,7 @@ impl AppRoot {
                     .gap_2()
                     .child(action_button(
                         "app-root-create-link-apply",
-                        "应用创建链接",
+                        crate::ui_text::onboarding_create_apply_link(),
                         false,
                         false,
                         cx,
@@ -9244,7 +9225,7 @@ impl AppRoot {
                     .when(ticket_mode, |this| {
                         this.child(action_button(
                             "app-root-create-link-clear",
-                            "移除链接",
+                            crate::ui_text::onboarding_create_clear_link(),
                             false,
                             false,
                             cx,
@@ -9261,9 +9242,7 @@ impl AppRoot {
                         .text_size(px(11.0))
                         .text_color(theme::caret_color())
                         .child(SharedString::from(
-                            "一次性票据（默认 15 分钟内有效）：只在内存里提交一次；不写配置/日志，\
-                             失败不消费票据，但本次界面里的票据会随提交移除（可重新粘贴同一链接）。\
-                             创建成功后会先到备份页（恢复码只显示一次），配置写入 api_version=2。",
+                            crate::ui_text::onboarding_create_ticket_warning(),
                         )),
                 )
                 .child(
@@ -9272,8 +9251,8 @@ impl AppRoot {
                         .w_full()
                         .text_size(px(11.0))
                         .text_color(theme::text_color())
-                        .child(SharedString::from(format!(
-                            "relay：{relay}   ·   vault_id：{vault_id}   ·   API 面：v2"
+                        .child(SharedString::from(crate::ui_text::onboarding_create_facts(
+                            &relay, &vault_id,
                         ))),
                 );
             // DEV 状态标注只在 dev-sync 构建出现；产品构建不渲染任何 DEV 文案。
@@ -9286,23 +9265,16 @@ impl AppRoot {
                         .text_size(px(11.0))
                         .text_color(theme::caret_color())
                         .child(SharedString::from(
-                            "DEV 状态：remote_tls 初始化已接线（production TLS + 受限初始化，\
-                             未在真实 relay / Windows 上验证）。不会忽略证书，也不提供私有 \
-                             CA 导入（请自行安装系统根）。",
+                            crate::ui_text::onboarding_create_dev_notice(),
                         )),
                 );
             }
         } else {
-            content = content.child(hint_text(
-                "尚未应用创建链接：创建授权只来自链接 fragment 里的一次性票据；App 不接收\
-                 管理凭证/setup secret，也不需要填 vault_id/TTL。",
-            ));
+            content = content.child(hint_text(crate::ui_text::onboarding_create_no_link_hint()));
         }
 
         content = content
-            .child(label_text(
-                "实例目录（绝对路径；默认在用户文档目录，可修改/浏览；目录内固定 vault.sqlite3 / dev-identity.bin）",
-            ))
+            .child(label_text(crate::ui_text::onboarding_create_dir_label()))
             .child(
                 div()
                     .w_full()
@@ -9324,7 +9296,7 @@ impl AppRoot {
                     )
                     .child(action_button(
                         "app-root-dir-browse",
-                        "浏览…",
+                        crate::ui_text::onboarding_common_browse(),
                         false,
                         false,
                         cx,
@@ -9337,7 +9309,7 @@ impl AppRoot {
             content = content.child(checkbox_row(
                 "app-root-consent",
                 consent,
-                "我理解这是开发同步（DEV ONLY / localhost / 非生产），并同意创建",
+                crate::ui_text::onboarding_create_consent(),
                 cx,
                 |root, cx| {
                     let next = root.form.as_ref().is_some_and(|form| !form.consent);
@@ -9362,7 +9334,7 @@ impl AppRoot {
                     .gap_2()
                     .child(action_button(
                         "app-root-submit",
-                        "用一次性票据创建",
+                        crate::ui_text::onboarding_create_submit(),
                         true,
                         false,
                         cx,
@@ -9370,7 +9342,7 @@ impl AppRoot {
                     ))
                     .child(action_button(
                         "app-root-back",
-                        "返回",
+                        crate::ui_text::onboarding_common_back(),
                         false,
                         false,
                         cx,
@@ -9399,8 +9371,8 @@ impl AppRoot {
         let Some(form) = self.join_form.as_ref() else {
             return page_column()
                 .debug_selector(|| "app-root-join-form".to_string())
-                .child(title_text("没有待填写的加入表单"))
-                .child(hint_text("内部状态不一致：请返回欢迎页重试。"));
+                .child(title_text(crate::ui_text::onboarding_join_empty()))
+                .child(hint_text(crate::ui_text::onboarding_common_state_mismatch()));
         };
         let relay = form.relay.clone();
         let vault_id = form.vault_id.clone();
@@ -9409,11 +9381,10 @@ impl AppRoot {
         let dir = form.dir.clone();
         let form_error = form.error.clone();
         // 模式不再手选：提交时按 relay 地址推断；这里只展示只读约束。
-        let relay_label =
-            "relay 地址（按地址自动识别：https → remote_tls；http loopback → local_dev，仅 dev-sync）";
+        let relay_label = crate::ui_text::onboarding_join_relay_label();
         let column = page_column()
             .debug_selector(|| "app-root-join-form".to_string())
-            .child(title_text("加入已有同步实例（Join）"))
+            .child(title_text(crate::ui_text::onboarding_join_title()))
             .when_some(banner_text(), |this, banner| this.child(banner))
             .child(
                 content_column()
@@ -9423,12 +9394,9 @@ impl AppRoot {
                             .w_full()
                             .text_size(px(12.0))
                             .text_color(theme::caret_color())
-                            .child(SharedString::from(
-                                "本机没有这个设备身份：这是「加入」，不是登录——会用恢复码/邀请\
-                                 自批一个新的普通设备身份（没有管理私钥），不会覆盖创建者或其它设备。",
-                            )),
+                            .child(SharedString::from(crate::ui_text::onboarding_join_intro())),
                     )
-                    .child(label_text("① 粘贴邀请链接（推荐；创建者「复制邀请链接」得到）"))
+                    .child(label_text(crate::ui_text::onboarding_join_invite_label()))
                     .child(
                         div()
                             .w_full()
@@ -9440,12 +9408,8 @@ impl AppRoot {
                             .rounded_sm()
                             .child(invite),
                     )
-                    .child(hint_text(
-                        "邀请只到「待批准」：创建者必须在设备管理里核对指纹并批准，本机才拿到数据；\
-                         链接含一次性令牌，兑换后输入框立即清空、不落盘、不进日志。\
-                         粘贴邀请后只需要再确认实例目录，relay/vault_id/恢复码可留空。",
-                    ))
-                    .child(hint_text("—— 或者手动输入以下信息（恢复码加入）——"))
+                    .child(hint_text(crate::ui_text::onboarding_join_invite_hint()))
+                    .child(hint_text(crate::ui_text::onboarding_join_manual_divider()))
                     .child(label_text(relay_label))
                     .child(
                         div()
@@ -9459,14 +9423,11 @@ impl AppRoot {
                             .child(relay),
                     )
                     .child(
-                        hint_text(
-                            "remote_tls 只接受 HTTPS canonical origin；local_dev 只允许明文 loopback（仅 dev-sync）。\
-                             非法地址内联报错，不联网。",
-                        )
-                        .debug_selector(|| "app-root-join-relay-hint".to_string())
-                        .w_full(),
+                        hint_text(crate::ui_text::onboarding_join_relay_hint())
+                            .debug_selector(|| "app-root-join-relay-hint".to_string())
+                            .w_full(),
                     )
-                    .child(label_text("vault_id（32 位十六进制；创建者实例的公开标识）"))
+                    .child(label_text(crate::ui_text::onboarding_join_vault_id_label()))
                     .child(
                         div()
                             .w_full()
@@ -9478,10 +9439,8 @@ impl AppRoot {
                             .rounded_sm()
                             .child(vault_id),
                     )
-                    .child(hint_text(
-                        "vault_id 是公开标识，不遮罩；恢复码才是秘密，千万不要贴进这个框。",
-                    ))
-                    .child(label_text("恢复码（走恢复码加入时填写；mnrec1…、遮罩、不落盘）"))
+                    .child(hint_text(crate::ui_text::onboarding_join_vault_id_hint()))
+                    .child(label_text(crate::ui_text::onboarding_join_recovery_label()))
                     .child(
                         div()
                             .w_full()
@@ -9493,13 +9452,8 @@ impl AppRoot {
                             .rounded_sm()
                             .child(recovery_code),
                     )
-                    .child(hint_text(
-                        "可粘贴（Ctrl+V / Shift+Insert）、可全选（Ctrl+A）、Tab 切换字段；\
-                         提交后输入框立即清空，只在后台线程内存里存在。",
-                    ))
-                    .child(label_text(
-                        "实例目录（绝对路径；默认在用户文档目录，可修改/浏览；必须尚不存在或空目录；目录内固定 vault.sqlite3 / dev-identity.bin）",
-                    ))
+                    .child(hint_text(crate::ui_text::onboarding_join_recovery_hint()))
+                    .child(label_text(crate::ui_text::onboarding_join_dir_label()))
                     .child(
                         div()
                             .w_full()
@@ -9521,16 +9475,14 @@ impl AppRoot {
                             )
                             .child(action_button(
                                 "app-root-join-dir-browse",
-                                "浏览…",
+                                crate::ui_text::onboarding_common_browse(),
                                 false,
                                 false,
                                 cx,
                                 |root, cx| root.join_form_browse_dir(cx),
                             )),
                     )
-                    .child(hint_text(
-                        "与 Create 同一套目录校验与实例锁：已有库/身份/其它文件一律拒绝，不覆盖。",
-                    ))
+                    .child(hint_text(crate::ui_text::onboarding_join_dir_hint()))
                     .when_some(form_error, |this, error| {
                         this.child(
                             div()
@@ -9548,7 +9500,7 @@ impl AppRoot {
                             .gap_2()
                             .child(action_button(
                                 "app-root-join-submit",
-                                "加入",
+                                crate::ui_text::onboarding_join_submit(),
                                 true,
                                 false,
                                 cx,
@@ -9556,7 +9508,7 @@ impl AppRoot {
                             ))
                             .child(action_button(
                                 "app-root-join-back",
-                                "返回",
+                                crate::ui_text::onboarding_common_back(),
                                 false,
                                 false,
                                 cx,
@@ -9584,25 +9536,26 @@ impl AppRoot {
         let Some(invite) = self.invite.as_ref() else {
             return page_column()
                 .debug_selector(|| "app-root-invite-pending".to_string())
-                .child(title_text("没有等待批准的邀请"))
-                .child(hint_text("内部状态不一致：请返回欢迎页重新粘贴邀请链接。"));
+                .child(title_text(crate::ui_text::onboarding_invite_empty()))
+                .child(hint_text(crate::ui_text::onboarding_invite_state_mismatch()));
         };
         let facts = &invite.facts;
         let busy = invite.busy;
-        let status = invite.message.clone().unwrap_or_else(|| {
-            "等待创建者批准：请在创建端设备面板核对指纹后点「批准…」".to_owned()
-        });
+        let status = invite
+            .message
+            .clone()
+            .unwrap_or_else(crate::ui_text::onboarding_invite_default_status);
         let expires_left = facts
             .expires_at
             .saturating_sub(menghunote_sync::http_relay::SystemClock.now_secs());
         let mut column = page_column()
             .debug_selector(|| "app-root-invite-pending".to_string())
-            .child(title_text("等待创建者批准（邀请加入）"))
+            .child(title_text(crate::ui_text::onboarding_invite_title()))
             .when_some(banner_text(), |this, banner| this.child(banner))
             .child(
                 content_column()
                     .child(section_text(
-                        "当前状态：待批准（PENDING）——本机还没有数据访问权，也没有写入身份/配置",
+                        crate::ui_text::onboarding_invite_pending_section(),
                     ))
                     .child(
                         div()
@@ -9625,30 +9578,34 @@ impl AppRoot {
                             .gap_0p5()
                             .text_size(px(10.0))
                             .text_color(theme::status_bar_text())
-                            .child(SharedString::from(format!(
-                                "relay：{}（{}）",
-                                facts.relay_url,
-                                facts.relay_mode.as_str()
-                            )))
-                            .child(SharedString::from(format!("vault：{}", facts.vault_id)))
-                            .child(SharedString::from(format!("本机设备：{}", facts.device_id)))
-                            .child(SharedString::from(format!(
-                                "设备指纹：{}（与创建端确认框逐字核对）",
-                                facts.fingerprint
-                            )))
-                            .child(SharedString::from(format!(
-                                "sign 短 hash：{}｜hpke 短 hash：{}",
-                                facts.sign_short, facts.hpke_short
-                            )))
-                            .child(SharedString::from(format!(
-                                "邀请有效期：约 {} 分钟（过期只影响兑换；已经兑换的等待不受影响）",
-                                expires_left / 60
-                            ))),
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_invite_facts_relay(
+                                    &facts.relay_url,
+                                    facts.relay_mode.as_str(),
+                                ),
+                            ))
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_invite_facts_vault(&facts.vault_id),
+                            ))
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_invite_facts_device(&facts.device_id),
+                            ))
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_invite_facts_fingerprint(
+                                    &facts.fingerprint,
+                                ),
+                            ))
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_invite_facts_hashes(
+                                    &facts.sign_short,
+                                    &facts.hpke_short,
+                                ),
+                            ))
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_invite_facts_ttl(expires_left / 60),
+                            )),
                     )
-                    .child(hint_text(
-                        "PENDING 已 durable 保存：关闭窗口后再粘贴同一链接可继续等待/检查，\
-                         不会重复兑换；身份与配置只会在 bootstrap 成功后写入。",
-                    ))
+                    .child(hint_text(crate::ui_text::onboarding_invite_pending_hint()))
                     .child(
                         div()
                             .flex()
@@ -9656,7 +9613,7 @@ impl AppRoot {
                             .gap_2()
                             .child(action_button(
                                 "app-root-invite-check",
-                                "检查状态",
+                                crate::ui_text::onboarding_invite_check(),
                                 true,
                                 busy,
                                 cx,
@@ -9664,7 +9621,7 @@ impl AppRoot {
                             ))
                             .child(action_button(
                                 "app-root-invite-back",
-                                "返回（保留 PENDING）",
+                                crate::ui_text::onboarding_invite_back(),
                                 false,
                                 busy,
                                 cx,
@@ -9689,7 +9646,10 @@ impl AppRoot {
             .working
             .as_ref()
             .map_or(WorkingKind::Create, |working| working.kind);
-        let progress = self.working_label().unwrap_or("正在联系后台 worker…");
+        let progress = self.working_label().map_or_else(
+            crate::ui_text::onboarding_working_no_progress,
+            str::to_owned,
+        );
         let column = page_column()
             .debug_selector(|| "app-root-working".to_string())
             .child(title_text(kind.title()))
@@ -9706,7 +9666,7 @@ impl AppRoot {
                     .child(hint_text(kind.hint()))
                     .child(action_button(
                         "app-root-cancel",
-                        "取消（等真实收尾）",
+                        crate::ui_text::onboarding_working_cancel(),
                         false,
                         true,
                         cx,
@@ -9729,8 +9689,8 @@ impl AppRoot {
         let Some(pending) = &self.pending else {
             return page_column()
                 .debug_selector(|| "app-root-backup".to_string())
-                .child(title_text("没有待备份的实例"))
-                .child(hint_text("内部状态不一致：请返回欢迎页重试。"));
+                .child(title_text(crate::ui_text::onboarding_backup_empty()))
+                .child(hint_text(crate::ui_text::onboarding_common_state_mismatch()));
         };
         let confirmed = pending.confirmed;
         let copied = pending.copied;
@@ -9744,7 +9704,7 @@ impl AppRoot {
         let invite_error = self.backup_invite_error().map(str::to_owned);
         let column = page_column()
             .debug_selector(|| "app-root-backup".to_string())
-            .child(title_text("备份恢复码（只显示这一次）"))
+            .child(title_text(crate::ui_text::onboarding_backup_title()))
             .when_some(banner_text(), |this, banner| this.child(banner))
             .child(
                 content_column()
@@ -9754,8 +9714,7 @@ impl AppRoot {
                             .text_size(px(12.0))
                             .text_color(theme::danger_text())
                             .child(SharedString::from(
-                                "恢复码拥有数据/管理恢复能力：离开本页后不再显示、不落盘、不进日志。\
-                                 请抄写或复制到应用之外的离线位置。",
+                                crate::ui_text::onboarding_backup_warning(),
                             )),
                     )
                     .child(
@@ -9763,11 +9722,11 @@ impl AppRoot {
                             .debug_selector(|| "app-root-vault-id".to_string())
                             .text_size(px(12.0))
                             .text_color(theme::text_color())
-                            .child(SharedString::from(format!("vault_id：{vault_id}"))),
+                            .child(SharedString::from(
+                                crate::ui_text::onboarding_backup_vault_id(&vault_id),
+                            )),
                     )
-                    .child(hint_text(
-                        "relay 终端里的 relay_instance_id 是服务器实例标识，不是这个 vault_id；                         当前 relay 仍是单 vault。",
-                    ))
+                    .child(hint_text(crate::ui_text::onboarding_backup_relay_note()))
                     .child(
                         div()
                             .debug_selector(|| "app-root-baseline-status".to_string())
@@ -9778,11 +9737,9 @@ impl AppRoot {
                                 theme::danger_text()
                             })
                             .child(SharedString::from(if baseline_published {
-                                "初始基线已自动发布：可直接复制邀请链接给其他设备（加入端不再缺基线）。"
+                                crate::ui_text::onboarding_backup_baseline_published()
                             } else {
-                                "基线未发布（创建时自动发布失败）：实例/恢复码已保留。请先点\
-                                 「继续进入主界面」，新建或打开一篇笔记后在同步面板点\
-                                 「重试发布基线」；发布成功前邀请链接不会生成（本地前置检查会挡住）。"
+                                crate::ui_text::onboarding_backup_baseline_missing()
                             })),
                     )
                     .when_some(warning, |this, warning| {
@@ -9791,7 +9748,9 @@ impl AppRoot {
                                 .debug_selector(|| "app-root-create-warning".to_string())
                                 .text_size(px(11.0))
                                 .text_color(theme::status_bar_text())
-                                .child(SharedString::from(format!("创建告警：{warning}"))),
+                                .child(SharedString::from(
+                                    crate::ui_text::onboarding_backup_create_warning(&warning),
+                                )),
                         )
                     })
                     .child(
@@ -9815,7 +9774,7 @@ impl AppRoot {
                             .gap_2()
                             .child(action_button(
                                 "app-root-copy-code",
-                                "复制恢复码（有风险）",
+                                crate::ui_text::onboarding_common_copy_recovery_code(),
                                 false,
                                 copied,
                                 cx,
@@ -9823,26 +9782,22 @@ impl AppRoot {
                             ))
                             .when(copied, |this| {
                                 this.child(hint_text(
-                                    "已复制：剪贴板历史可能保留副本，备份后请清空。",
+                                    crate::ui_text::onboarding_backup_copied_hint(),
                                 ))
                             }),
                     )
                     .child(section_text(
-                        "邀请其他设备（初始基线在 Create 内自动发布；不要求先发布笔记）",
+                        crate::ui_text::onboarding_backup_invite_section(),
                     ))
-                    .child(hint_text(
-                        "「复制邀请链接」生成 v2 一次性邀请（默认 15 分钟），其他设备粘贴链接后是 \
-                         PENDING，需在本机设备面板批准。链接含 token：只在剪贴板里，UI 不显示明文；\
-                         只私发，不要截图/公开发布。",
-                    ))
+                    .child(hint_text(crate::ui_text::onboarding_backup_invite_hint()))
                     .child(action_button(
                         "app-root-copy-invite",
                         if invite_busy {
-                            "正在生成邀请链接…"
+                            crate::ui_text::onboarding_backup_invite_busy()
                         } else if invite_copied {
-                            "重新生成并复制邀请链接"
+                            crate::ui_text::onboarding_backup_invite_regenerate()
                         } else {
-                            "复制邀请链接给其他设备"
+                            crate::ui_text::onboarding_backup_invite_copy()
                         },
                         false,
                         invite_busy,
@@ -9856,8 +9811,7 @@ impl AppRoot {
                                 .text_size(px(11.0))
                                 .text_color(theme::caret_color())
                                 .child(SharedString::from(
-                                    "已复制邀请链接：token 只在剪贴板，本页不显示明文；\
-                                     再次点击会生成并复制一张新链接（旧的作废）。",
+                                    crate::ui_text::onboarding_backup_invite_copied(),
                                 )),
                         )
                     })
@@ -9882,7 +9836,7 @@ impl AppRoot {
                     .child(checkbox_row(
                         "app-root-backup-confirm",
                         confirmed,
-                        "已在应用之外备份恢复码",
+                        crate::ui_text::onboarding_backup_confirm_checkbox(),
                         cx,
                         |root, cx| {
                             let next = root.pending.as_ref().is_some_and(|p| !p.confirmed);
@@ -9891,7 +9845,7 @@ impl AppRoot {
                     ))
                     .child(action_button(
                         "app-root-continue",
-                        "继续进入主界面",
+                        crate::ui_text::onboarding_backup_continue(),
                         true,
                         !confirmed,
                         cx,
@@ -9914,8 +9868,8 @@ impl AppRoot {
         let Some(error) = &self.error else {
             return page_column()
                 .debug_selector(|| "app-root-error".to_string())
-                .child(title_text("错误"))
-                .child(hint_text("没有错误详情"));
+                .child(title_text(crate::ui_text::onboarding_error_title()))
+                .child(hint_text(crate::ui_text::onboarding_error_no_detail()));
         };
         let mut fields = div().flex().flex_col().gap_1().w_full();
         for (key, value) in &error.public {
@@ -9954,7 +9908,7 @@ impl AppRoot {
             )
             .child(action_button(
                 "app-root-back-welcome",
-                "返回欢迎页",
+                crate::ui_text::onboarding_error_back_welcome(),
                 false,
                 false,
                 cx,
@@ -9967,7 +9921,7 @@ impl AppRoot {
             let code = pending.outcome.recovery_code.as_str().to_owned();
             column = column.child(
                 content_column()
-                    .child(label_text("本次实例的恢复码（仍未备份到配置之外）"))
+                    .child(label_text(crate::ui_text::onboarding_error_recovery_label()))
                     .child(
                         div()
                             .w_full()
@@ -9983,7 +9937,7 @@ impl AppRoot {
                     )
                     .child(action_button(
                         "app-root-copy-code",
-                        "复制恢复码（有风险）",
+                        crate::ui_text::onboarding_common_copy_recovery_code(),
                         false,
                         false,
                         cx,
@@ -10033,6 +9987,8 @@ mod tests {
 
     #[test]
     fn retry_labels_are_stable() {
+        // 当前语言是进程级状态：与其它切换语言的测试串行，避免读到英文。
+        let _i18n = menghunote_i18n::lock_for_test();
         assert_eq!(RetryKind::SaveProfile.label(), "重试保存");
         assert_eq!(RetryKind::CreateForm.label(), "返回表单重试");
     }

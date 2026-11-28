@@ -1449,7 +1449,9 @@ async fn failed_auto_publish_keeps_instance_blocks_invite_then_retry_repairs(
         })
     });
     assert!(
-        invite_reason.is_some_and(|reason| reason.contains("初始基线")),
+        invite_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("初始基线")),
         "缺基线时邀请必须先被挡住：{invite_reason:?}"
     );
 

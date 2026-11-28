@@ -26,7 +26,7 @@
 //! - 数据源是 worker 上报的 [`MemberView`] 只读投影（`DeviceListed` 事件）；
 //! - **移除设备（不轮换密钥）**：只阻断目标对 relay 的访问。旧数据/旧 root 仍可能被
 //!   解密，管理材料（`manager_seed`/恢复码）不会被撤销——固定警告文案见
-//!   [`REVOKE_WARNING`]，按钮与确认框都必须带它；
+//!   [`ui_text::sync_panel_revoke_warning`]，按钮与确认框都必须带它；
 //! - 点击「移除」只进入**二次确认**（`dev-sync-confirm-revoke`/`dev-sync-cancel-revoke`），
 //!   确认后才发 [`Command::RevokeDevice`]；
 //! - 本机行显示「本机」且**没有移除按钮**；Join 设备（无管理密钥）的按钮置灰并在点击
@@ -40,22 +40,22 @@
 //! 显式点这里才会发生，两者不自动串联：
 //!
 //! - `dev-sync-rotate`「轮换密钥…」：仅 creator 可用（`can_manage` + 有活动文档 + 无在途）。
-//!   点它**只展开二次确认**（固定文案 [`ROTATE_CONFIRM_TEXT`]）；确认后才把
+//!   点它**只展开二次确认**（固定文案 [`ui_text::sync_panel_rotate_confirm_text`]）；确认后才把
 //!   [`RotateRequest`]（恢复码 + revoke 列表）交给宿主持闸派发。
 //! - `dev-sync-apply-epoch`「应用轮换」：非 manager（Join/B 侧）的主动方；同样先展开
-//!   确认（[`APPLY_CONFIRM_TEXT`]）再请求派发。
+//!   确认（[`ui_text::sync_panel_apply_confirm_text`]）再请求派发。
 //!
 //! 选项：
 //!
 //! | 控件 | 默认 | 语义 |
 //! | --- | --- | --- |
-//! | `dev-sync-rotate-reissue` | 勾选 | 用当前恢复码重封候选 epoch 的 recovery 槽；未勾选时显示固定警告 [`ROTATE_NO_RECOVERY_WARNING`] |
+//! | `dev-sync-rotate-reissue` | 勾选 | 用当前恢复码重封候选 epoch 的 recovery 槽；未勾选时显示固定警告 [`ui_text::sync_panel_rotate_no_recovery_warning`] |
 //! | `dev-sync-rotate-recovery` | 空 | **秘密输入**（遮罩、允许粘贴、不向平台报告正文）；提交后立刻清空，只在请求里留一份 `Zeroizing` |
 //! | `dev-sync-rotate-revoke` | 勾选 | 把**已移除**设备写进 signed revoke 列表；UI 不手选设备（按 `status=revoked` 过滤 members） |
 //!
 //! 不可用时不隐藏按钮，而是置灰 + 一行明确原因（[`DevSyncPanel::rotate_block_reason`] /
 //! [`DevSyncPanel::apply_block_reason`]）：无管理密钥、无活动文档、单操作在途、worker 已停。
-//! 轮换在途时阶段文案固定为 [`ROTATE_STAGES_TEXT`] + worker 的粗粒度明细（另一行
+//! 轮换在途时阶段文案固定为 [`ui_text::sync_panel_rotate_stages`] + worker 的粗粒度明细（另一行
 //! `dev-sync-state` 仍显示 `Phase`），结束后不再显示。
 //!
 //! ## 固定 selector（headless 测试契约，见 `docs/notes/ui-headless-tests.md`）
@@ -126,6 +126,7 @@ use gpui::{
 
 use crate::editor::theme;
 use crate::onboarding::input::{FormInput, FormInputEvent};
+use crate::ui_text;
 
 use menghunote_sync::http_relay::{MemberStatus, MemberView};
 use menghunote_sync::DeviceId;
@@ -162,9 +163,6 @@ impl gpui::EventEmitter<DevSyncPanelEvent> for DevSyncPanel {}
 
 /// 面板轮询间隔（事件泵；只影响 dev-only 面板，不是业务时钟）。
 const PUMP_INTERVAL: Duration = Duration::from_millis(40);
-/// 顶部固定文案（`dev-sync` 构建）：任何 dev 演示都必须一眼看出"这不是生产"。
-#[cfg(feature = "dev-sync")]
-const BANNER: &str = "DEV ONLY / 非生产 / localhost";
 
 /// 面板顶部固定行的投影：`(文案, 是否是开发警示)`。
 ///
@@ -173,7 +171,7 @@ const BANNER: &str = "DEV ONLY / 非生产 / localhost";
 ///   「同步面板」——文案走 `ui_text` + catalog，不在渲染里硬编码。
 #[cfg(feature = "dev-sync")]
 fn header_line() -> (String, bool) {
-    (BANNER.to_owned(), true)
+    (ui_text::sync_panel_banner_dev(), true)
 }
 
 /// 产品构建：DEV 标语移除，只显示中性「同步面板」标题。
@@ -181,33 +179,6 @@ fn header_line() -> (String, bool) {
 fn header_line() -> (String, bool) {
     (crate::ui_text::settings_sync_panel_title(), false)
 }
-
-/// 轮换确认区的**固定文案**（ADR 0009 Phase 2 切片 6b；一字不改）。
-///
-/// 它把这次操作的四面真相一次说完：重新加密整库、两份候选基线、旧 epoch 谁还能解、
-/// 以及操作期间的输入冻结。任何 UI 改动都不得删句。
-pub const ROTATE_CONFIRM_TEXT: &str = "轮换会用新密钥重新加密整库，并生成两份候选基线；\
-旧 epoch 数据不能再被新设备解密；被移除设备仍可解其已获得的数据；轮换期间输入会冻结。是否继续？";
-
-/// 未勾选「重新封装恢复码」时的**固定警告**（ADR 0009：`None` 不补发）。
-pub const ROTATE_NO_RECOVERY_WARNING: &str = "轮换后新设备将无法用恢复码加入";
-
-/// 已勾选「重新封装恢复码」但输入框为空时的提示（确认会被阻止，不发半截请求）。
-pub const ROTATE_RECOVERY_EMPTY_WARNING: &str =
-    "已勾选重新封装恢复码：请粘贴/输入当前恢复码（空则不提交轮换）";
-
-/// 「应用轮换」（应用新 epoch）确认区的**固定文案**。
-pub const APPLY_CONFIRM_TEXT: &str =
-    "应用新 epoch 需要重新验证授权并导入基线；期间输入会冻结。是否继续？";
-
-/// 轮换进行中的阶段文案（ADR 0009 Phase 2：申请 → 候选基线 → 激活 → 推广）。
-///
-/// 四段是**库级轮换的固定语义**；worker 的粗粒度 `Progress` 明细跟在后面（真正的
-/// 当前步骤），另一行 `dev-sync-state` 仍显示 `Phase` + 明细，不会把"轮换中"画成完成。
-pub const ROTATE_STAGES_TEXT: &str = "轮换中（申请/候选/激活/推广）";
-
-/// 轮换确认区里恢复码输入框的 placeholder（不含任何真实恢复码）。
-const RECOVERY_PLACEHOLDER: &str = "当前恢复码 mnrec1…（只用于本次重封）";
 
 /// 轮换/应用轮换是否展示（默认关闭）。
 ///
@@ -217,28 +188,52 @@ fn experimental_rotation_ui() -> bool {
     std::env::var_os("MENGHUNOTE_EXPERIMENTAL_ROTATION").is_some()
 }
 
-/// 「移除设备（不轮换密钥）」的**固定安全文案**（ADR 0010 §安全边界）。
+/// 面板持闸任务行的前缀种类（文案走 [`ui_text`]）。
 ///
-/// 只要界面上出现移除入口（按钮/确认框），这段文字就必须同时可见——它是这项操作的
-/// 全部真相：只断 relay 访问，不追回旧数据、不撤销管理材料。
-pub const REVOKE_WARNING: &str = "移除设备（不轮换密钥）：仅阻断它对 relay 的访问；\
-旧数据/旧 root 仍可能被解密；管理材料不会被撤销；请保留最新恢复码。";
+/// 存种类而不是已翻译的字符串：`Rotate` 同时是阶段文案的判据，语言切换后
+/// 前缀也会跟着变，不能把「轮换」当成状态字段比较。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelTask {
+    /// 手动「同步」。
+    Sync,
+    /// 自动同步轮次。
+    AutoSync,
+    /// 发布初始基线。
+    Publish,
+    /// 轮换密钥。
+    Rotate,
+    /// 应用新 epoch。
+    ApplyEpoch,
+}
+
+impl PanelTask {
+    /// 持闸任务行前缀（「同步」/「自动同步」/「发布」/「轮换」/「应用 epoch」）。
+    fn label(self) -> String {
+        match self {
+            Self::Sync => ui_text::sync_panel_task_sync(),
+            Self::AutoSync => ui_text::sync_panel_task_auto_sync(),
+            Self::Publish => ui_text::sync_panel_task_publish(),
+            Self::Rotate => ui_text::sync_panel_task_rotate(),
+            Self::ApplyEpoch => ui_text::sync_panel_task_apply_epoch(),
+        }
+    }
+}
 
 /// 状态标签（面板行内文案；与 [`MemberStatus`] 一一对应）。
-fn status_label(status: MemberStatus) -> &'static str {
+fn status_label(status: MemberStatus) -> String {
     match status {
-        MemberStatus::Active => "可用",
-        MemberStatus::Revoked => "已移除",
-        MemberStatus::Pending => "待批准",
-        MemberStatus::Expired => "已过期",
+        MemberStatus::Active => ui_text::sync_panel_status_active(),
+        MemberStatus::Revoked => ui_text::sync_panel_status_revoked(),
+        MemberStatus::Pending => ui_text::sync_panel_status_pending(),
+        MemberStatus::Expired => ui_text::sync_panel_status_expired(),
     }
 }
 
 /// 行内状态文案（含「本机」标记）：纯函数，headless 测试无法读元素文本，靠单测固定。
 fn member_status_text(status: MemberStatus, is_self: bool) -> String {
-    let mut text = status_label(status).to_owned();
+    let mut text = status_label(status);
     if is_self {
-        text.push_str(" · 本机");
+        text.push_str(&ui_text::sync_panel_devices_self());
     }
     text
 }
@@ -250,12 +245,10 @@ fn revoked_notice(target: &DeviceId, result: &OpResult) -> String {
         // `auth_rev` 只在**真变化**时推进（重复移除返回 `changed=false`）：不能一律
         // 宣称"认证已刷新"，否则就是谎报（ADR 0010 幂等语义）。
         OpResult::Ok { summary, .. } if summary.contains(REVOKE_UNCHANGED_MARKER) => {
-            format!("已移除 {short}（仅断访问）；此前已撤销，认证未再次推进")
+            ui_text::sync_panel_revoke_done_unchanged(&short)
         }
-        OpResult::Ok { .. } => {
-            format!("已移除 {short}（仅断访问）；认证已刷新，下次同步会重新认证")
-        }
-        OpResult::Failed { message } => format!("移除 {short} 失败：{message}"),
+        OpResult::Ok { .. } => ui_text::sync_panel_revoke_done_changed(&short),
+        OpResult::Failed { message } => ui_text::sync_panel_revoke_failed(&short, message),
     }
 }
 
@@ -263,9 +256,9 @@ fn revoked_notice(target: &DeviceId, result: &OpResult) -> String {
 fn approved_notice(target: &DeviceId, fingerprint: &str, changed: bool) -> String {
     let short = short_device_id(target);
     if changed {
-        format!("已批准 {short}（指纹 {fingerprint}）：请在加入端点「检查状态」导入基线")
+        ui_text::sync_panel_approve_done_changed(&short, fingerprint)
     } else {
-        format!("{short} 此前已批准（幂等；未重复签名，指纹 {fingerprint}）")
+        ui_text::sync_panel_approve_done_unchanged(&short, fingerprint)
     }
 }
 
@@ -274,15 +267,23 @@ fn approved_notice(target: &DeviceId, fingerprint: &str, changed: bool) -> Strin
 /// 纯投影（只读 [`StateSnapshot`]）：不依赖 GPUI 上下文，单元测试可以直接断言。
 #[must_use]
 pub fn state_text(snapshot: &StateSnapshot) -> String {
-    let mut text = format!("状态：{}", snapshot.state.label());
+    let mut text = ui_text::sync_panel_state_line_prefix(&snapshot.state.label());
     if let Some((op_id, kind)) = snapshot.in_flight {
-        text.push_str(&format!("｜在途 {} {op_id}", kind.label()));
+        text.push_str(&ui_text::sync_panel_state_line_in_flight(
+            kind.label().as_str(),
+            op_id.to_string().as_str(),
+        ));
     }
     if let Some((phase, detail)) = &snapshot.progress {
-        text.push_str(&format!("｜{}：{detail}", phase.label()));
+        text.push_str(&ui_text::sync_panel_state_line_progress(
+            phase.label().as_str(),
+            detail,
+        ));
     }
-    if snapshot.state.label().starts_with("关闭中") || snapshot.worker_stopped {
-        text.push_str(&format!("｜关闭：{}", snapshot.close.label()));
+    if snapshot.state.is_closing() || snapshot.worker_stopped {
+        text.push_str(&ui_text::sync_panel_state_line_close(
+            snapshot.close.label().as_str(),
+        ));
     }
     text
 }
@@ -294,8 +295,8 @@ pub fn state_text(snapshot: &StateSnapshot) -> String {
 #[must_use]
 pub fn error_text(snapshot: &StateSnapshot) -> String {
     match &snapshot.last_error {
-        Some(error) => format!("最近错误：{error}"),
-        None => "最近错误：无".to_owned(),
+        Some(error) => ui_text::sync_panel_error_line(error),
+        None => ui_text::sync_panel_error_none(),
     }
 }
 
@@ -311,7 +312,7 @@ pub struct DevSyncPanel {
     /// 持闸任务行（切片 4c-2 / 4c-4；由宿主 `AppShell` 写，「同步中/已持闸/N 条变化」）。
     sync_line: Option<String>,
     /// 持闸任务行的前缀（「同步」/「发布」；由宿主按任务种类设置）。
-    task_label: &'static str,
+    task_label: PanelTask,
     /// 宿主是否正在跑持闸同步（只用于按钮置灰/提示；真正的拒绝仍由宿主给原因）。
     host_busy: bool,
     /// 待二次确认的移除目标（`None` = 没有确认区）。
@@ -370,12 +371,12 @@ impl DevSyncPanel {
         // 恢复码输入是**秘密字段**：遮罩、允许粘贴、不向平台报告正文（ADR 0011 的
         // `FormInput`）。它注册成独立实体，面板只持有句柄，提交后立刻 `clear()`。
         let recovery_input = cx.new(|cx| {
-            FormInput::new(RECOVERY_PLACEHOLDER, true, cx)
+            FormInput::new(ui_text::sync_panel_rotate_recovery_placeholder(), true, cx)
                 .selector("dev-sync-rotate-recovery")
                 .click_to_focus()
         });
         let rename_input = cx.new(|cx| {
-            FormInput::new("设备名（1–64 个字符）", false, cx)
+            FormInput::new(ui_text::sync_panel_rename_placeholder(), false, cx)
                 .selector("dev-sync-rename-input")
                 .click_to_focus()
         });
@@ -393,7 +394,7 @@ impl DevSyncPanel {
             snapshot,
             notice: None,
             sync_line: None,
-            task_label: "同步",
+            task_label: PanelTask::Sync,
             host_busy: false,
             pending_revoke: None,
             pending_approve: None,
@@ -455,7 +456,7 @@ impl DevSyncPanel {
 
     /// 宿主更新**同步**的持闸状态（按钮置灰 + 面板行文案）。
     pub fn set_sync_state(&mut self, busy: bool, line: impl Into<String>) {
-        self.set_task_state(busy, "同步", line);
+        self.set_task_state(busy, PanelTask::Sync, line);
     }
 
     /// 宿主更新**自动同步**的在途状态（同一行，前缀换成「自动同步」）。
@@ -463,12 +464,12 @@ impl DevSyncPanel {
     /// ADR 0012 S3：自动轮与手动轮共用同一个单操作槽，面板必须能一眼看出
     /// "这一轮是自动的"（手动按钮此时只排队，不派发第二条）。
     pub fn set_auto_sync_state(&mut self, busy: bool, line: impl Into<String>) {
-        self.set_task_state(busy, "自动同步", line);
+        self.set_task_state(busy, PanelTask::AutoSync, line);
     }
 
     /// 宿主更新**发布基线**的持闸状态（同一行，前缀换成「发布」）。
     pub fn set_publish_state(&mut self, busy: bool, line: impl Into<String>) {
-        self.set_task_state(busy, "发布", line);
+        self.set_task_state(busy, PanelTask::Publish, line);
     }
 
     /// 宿主更新**轮换密钥**的持闸状态（同一行，前缀「轮换」；切片 6a）。
@@ -476,15 +477,15 @@ impl DevSyncPanel {
     /// 轮换是长操作（同步+重加密+activate+重包）：面板必须能显示「轮换中」，
     /// 而不是只转个空圈（ADR 0009 Phase 2）。
     pub fn set_rotate_state(&mut self, busy: bool, line: impl Into<String>) {
-        self.set_task_state(busy, "轮换", line);
+        self.set_task_state(busy, PanelTask::Rotate, line);
     }
 
     /// 宿主更新**应用新 epoch**的持闸状态（同一行，前缀「应用 epoch」；切片 6a）。
     pub fn set_apply_epoch_state(&mut self, busy: bool, line: impl Into<String>) {
-        self.set_task_state(busy, "应用 epoch", line);
+        self.set_task_state(busy, PanelTask::ApplyEpoch, line);
     }
 
-    fn set_task_state(&mut self, busy: bool, label: &'static str, line: impl Into<String>) {
+    fn set_task_state(&mut self, busy: bool, label: PanelTask, line: impl Into<String>) {
         self.host_busy = busy;
         self.task_label = label;
         self.sync_line = Some(line.into());
@@ -515,23 +516,21 @@ impl DevSyncPanel {
     /// 轮换按钮**为什么不可用**（`None` = 可用）。面板只做"提前给原因"，
     /// 权威判定仍在 worker（重读身份/库/闸门）。
     #[must_use]
-    pub fn rotate_block_reason(&self) -> Option<&'static str> {
+    pub fn rotate_block_reason(&self) -> Option<String> {
         if self.snapshot.worker_stopped {
-            return Some("dev-sync worker 已停止（请重启实例）");
+            return Some(ui_text::sync_panel_block_reason_worker_stopped());
         }
         if self.snapshot.in_flight.is_some() || self.host_busy {
-            return Some("已有操作在途（单操作串行），等面板回到空闲再点");
+            return Some(ui_text::sync_panel_block_reason_busy());
         }
         if self.snapshot.self_device.is_none() {
-            return Some("还没有读到本机设备身份（面板打开后会自动刷新设备列表），请稍后再试");
+            return Some(ui_text::sync_panel_block_reason_no_identity());
         }
         if !self.snapshot.can_manage_devices {
-            return Some("本机没有管理密钥（Join 设备不能发起轮换）；请用 Create 设备发起");
+            return Some(ui_text::sync_panel_rotate_block_reason_no_manage_key());
         }
         if !self.has_active_document {
-            return Some(
-                "当前没有打开的笔记；轮换需要先在活动文档上持闸冻结（请先打开一篇笔记再试）",
-            );
+            return Some(ui_text::sync_panel_rotate_block_reason_no_document());
         }
         None
     }
@@ -541,20 +540,18 @@ impl DevSyncPanel {
     /// 与轮换不同：**不要求管理密钥**（B/Join 设备正是这一侧的主动方）；只要求 worker
     /// 活着、单操作槽空闲、已经读到本机身份、并且有活动文档可以持闸。
     #[must_use]
-    pub fn apply_block_reason(&self) -> Option<&'static str> {
+    pub fn apply_block_reason(&self) -> Option<String> {
         if self.snapshot.worker_stopped {
-            return Some("dev-sync worker 已停止（请重启实例）");
+            return Some(ui_text::sync_panel_block_reason_worker_stopped());
         }
         if self.snapshot.in_flight.is_some() || self.host_busy {
-            return Some("已有操作在途（单操作串行），等面板回到空闲再点");
+            return Some(ui_text::sync_panel_block_reason_busy());
         }
         if self.snapshot.self_device.is_none() {
-            return Some("还没有读到本机设备身份（面板打开后会自动刷新设备列表），请稍后再试");
+            return Some(ui_text::sync_panel_block_reason_no_identity());
         }
         if !self.has_active_document {
-            return Some(
-                "当前没有打开的笔记；apply 需要先在活动文档上持闸冻结（请先打开一篇笔记再试）",
-            );
+            return Some(ui_text::sync_panel_apply_block_reason_no_document());
         }
         None
     }
@@ -599,12 +596,12 @@ impl DevSyncPanel {
     ///
     /// 两种来源：未勾选重封装（固定文案）与勾选但输入为空（提交会被阻止）。
     #[must_use]
-    pub fn rotate_warning_text(&self, cx: &App) -> Option<&'static str> {
+    pub fn rotate_warning_text(&self, cx: &App) -> Option<String> {
         if !self.rotate_reissue {
-            return Some(ROTATE_NO_RECOVERY_WARNING);
+            return Some(ui_text::sync_panel_rotate_no_recovery_warning());
         }
         if self.rotate_recovery_len(cx) == 0 {
-            return Some(ROTATE_RECOVERY_EMPTY_WARNING);
+            return Some(ui_text::sync_panel_rotate_recovery_empty_warning());
         }
         None
     }
@@ -612,11 +609,12 @@ impl DevSyncPanel {
     /// 轮换进行中的阶段文案（`None` = 当前不在轮换）。
     #[must_use]
     pub fn rotation_stage_text(&self) -> Option<String> {
-        if !self.host_busy || self.task_label != "轮换" {
+        if !self.host_busy || self.task_label != PanelTask::Rotate {
             return None;
         }
-        let detail = self.sync_line.as_deref().unwrap_or("等待 worker");
-        Some(format!("{ROTATE_STAGES_TEXT}：{detail}"))
+        let waiting = ui_text::sync_panel_rotate_waiting_worker();
+        let detail = self.sync_line.as_deref().unwrap_or(waiting.as_str());
+        Some(ui_text::sync_panel_rotate_stage_line(detail))
     }
 
     /// 取走已登记的轮换请求（宿主在 `dev_sync_pump` 里调用；**只取一次**）。
@@ -689,16 +687,17 @@ impl DevSyncPanel {
     /// 「发布基线」走 [`Self::request_publish`]（同样只发请求，4c-4）。
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         if matches!(&command, Command::SyncOnce) {
-            self.notice = Some("请求同步：由 AppShell 持闸后派发 worker".to_owned());
+            self.notice = Some(ui_text::sync_panel_sync_requested());
             cx.emit(DevSyncPanelEvent::SyncRequested);
             cx.notify();
             return;
         }
         // `Command` 不再 `Copy`（`Rotate` 带秘密/列表）：先取标签，再移动。
         let kind = command.kind();
+        let label = kind.label();
         self.notice = Some(match self.service.try_command(command) {
-            Ok(op_id) => format!("已排队：{} {op_id}", kind.label()),
-            Err(busy) => format!("已拒绝：{}（{}）", kind.label(), busy.reason.label()),
+            Ok(op_id) => ui_text::sync_panel_queue_accepted(&label, op_id.to_string().as_str()),
+            Err(busy) => ui_text::sync_panel_queue_rejected(&label, busy.reason.label().as_str()),
         });
         // 控制命令（Stop）可能已经回执：立刻收一次，别等下一帧。
         self.pump();
@@ -788,7 +787,7 @@ impl DevSyncPanel {
     fn button(
         &self,
         selector: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         command: Command,
         danger: bool,
         cx: &mut Context<Self>,
@@ -825,25 +824,23 @@ impl DevSyncPanel {
     /// **不要求活动文档**——邀请是管理操作（vault + 身份 + 管理私钥即可），刚创建、
     /// 还没打开/发布任何笔记的实例也必须能直接复制邀请链接给其他设备。
     #[must_use]
-    pub fn invite_block_reason(&self) -> Option<&'static str> {
+    pub fn invite_block_reason(&self) -> Option<String> {
         if self.snapshot.worker_stopped {
-            return Some("worker 已停止：不能生成邀请");
+            return Some(ui_text::sync_panel_invite_blocked_worker_stopped());
         }
         if !self.snapshot.can_manage_devices {
-            return Some("本机没有管理密钥（Join/邀请加入的设备）：不能生成邀请链接");
+            return Some(ui_text::sync_panel_invite_blocked_no_manage_key());
         }
         // 本地前置检查（与 worker 同一条 durable 事实）：没有基线时链接会让加入端在
         // bootstrap 阶段撞 NO_VALID_BASELINE；面板提前给原因，worker 仍会再兜一次。
         if self.snapshot.baseline_known && self.snapshot.published_baseline.is_none() {
-            return Some(
-                "创建端尚未发布初始基线（Create 会自动发布，失败可重试）：请先在同步面板点「重试发布基线」，成功前邀请链接不会生成",
-            );
+            return Some(ui_text::sync_panel_invite_blocked_no_baseline());
         }
         if self.snapshot.in_flight.is_some() || self.host_busy {
-            return Some("有操作在途：等收尾后再生成邀请");
+            return Some(ui_text::sync_panel_invite_blocked_busy());
         }
         if self.snapshot.state.is_busy() {
-            return Some("同步/轮换在途：等收尾后再生成邀请");
+            return Some(ui_text::sync_panel_invite_blocked_syncing());
         }
         None
     }
@@ -859,18 +856,17 @@ impl DevSyncPanel {
             .devices
             .iter()
             .find(|member| member.device_id == target)?;
-        Some(format!(
-            "批准设备 {}｜sign {}｜hpke {}（请与加入端显示的短 hash 逐字核对）",
-            menghunote_sync::ids::hex_of(&target),
-            menghunote_sync::invite_link::key_short_hash(&member.sign_pk),
-            menghunote_sync::invite_link::key_short_hash(&member.hpke_pk)
+        Some(ui_text::sync_panel_approve_confirm_text(
+            &menghunote_sync::ids::hex_of(&target),
+            &menghunote_sync::invite_link::key_short_hash(&member.sign_pk),
+            &menghunote_sync::invite_link::key_short_hash(&member.hpke_pk),
         ))
     }
 
     /// 点击「邀请设备…」：直接派发 `CreateInvite`（单操作串行，结果经事件回面板）。
     fn request_invite(&mut self, cx: &mut Context<Self>) {
         if let Some(reason) = self.invite_block_reason() {
-            self.notice = Some(format!("未生成邀请：{reason}"));
+            self.notice = Some(ui_text::sync_panel_invite_not_created(&reason));
             cx.notify();
             return;
         }
@@ -887,33 +883,27 @@ impl DevSyncPanel {
             .as_ref()
             .map(|link| link.url.clone())
         else {
-            self.notice = Some("还没有可复制的邀请链接：请先点「邀请设备…」".to_owned());
+            self.notice = Some(ui_text::sync_panel_invite_no_link());
             cx.notify();
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(url));
         // 复制成功后折叠邀请块：链接不再留在布局里（截图/录屏也不会泄露 token）。
         self.invite_copied = true;
-        self.notice = Some(
-            "已复制邀请链接（含一次性 token，默认 15 分钟内有效）：只私发给要加入的那台设备；\
-             不要截图/公开发布，剪贴板历史可能保留副本。面板已隐藏链接，关闭面板即失效"
-                .to_owned(),
-        );
+        self.notice = Some(ui_text::sync_panel_invite_copied_notice());
         cx.notify();
     }
 
     /// 点击 pending 行的「批准」：只展开确认区（先核对双端指纹），不发命令。
     fn request_approve(&mut self, target: DeviceId, cx: &mut Context<Self>) {
         if !self.snapshot.can_manage_devices {
-            self.notice = Some("未展开批准：本机没有管理密钥".to_owned());
+            self.notice = Some(ui_text::sync_panel_approve_no_manage_key());
             cx.notify();
             return;
         }
         self.pending_approve = Some(target);
         self.pending_revoke = None;
-        self.notice = Some(
-            "等待确认批准：请与加入端核对设备 id 与 sign/hpke 短 hash，再点「确认批准」".to_owned(),
-        );
+        self.notice = Some(ui_text::sync_panel_approve_pending_notice());
         cx.notify();
     }
 
@@ -939,9 +929,7 @@ impl DevSyncPanel {
                 div()
                     .text_size(px(10.0))
                     .text_color(theme::status_bar_text())
-                    .child(SharedString::from(
-                        "设备列表：尚未读到（点「刷新设备」重试）",
-                    )),
+                    .child(SharedString::from(ui_text::sync_panel_devices_empty())),
             );
         }
         for (index, member) in self.snapshot.devices.iter().enumerate() {
@@ -953,9 +941,9 @@ impl DevSyncPanel {
                 .as_ref()
                 .map(|fingerprint| {
                     let digest: String = fingerprint.chars().take(8).collect();
-                    format!("指纹 {digest}")
+                    ui_text::sync_panel_devices_fingerprint(&digest)
                 })
-                .unwrap_or_else(|| "指纹 —".to_owned());
+                .unwrap_or_else(ui_text::sync_panel_devices_fingerprint_unknown);
             let status = member_status_text(member.status, is_self);
             let mut row = div()
                 .debug_selector(move || format!("dev-sync-member-{index}"))
@@ -1005,7 +993,7 @@ impl DevSyncPanel {
                 let dimmed = busy || self.snapshot.state.is_busy();
                 row = row.child(self.action_button(
                     selector,
-                    "批准…",
+                    ui_text::sync_panel_button_approve(),
                     false,
                     dimmed,
                     cx,
@@ -1020,7 +1008,7 @@ impl DevSyncPanel {
                 let dimmed = !can_manage || busy;
                 row = row.child(self.action_button(
                     format!("dev-sync-remove-{index}"),
-                    "移除设备（不轮换密钥）",
+                    ui_text::sync_panel_button_revoke(),
                     true,
                     dimmed,
                     cx,
@@ -1033,7 +1021,7 @@ impl DevSyncPanel {
                 let dimmed = busy || self.snapshot.state.is_busy();
                 row = row.child(self.action_button(
                     format!("dev-sync-rename-{index}"),
-                    "改名…",
+                    ui_text::sync_panel_button_rename(),
                     false,
                     dimmed,
                     cx,
@@ -1056,9 +1044,8 @@ impl DevSyncPanel {
                         div()
                             .text_size(px(10.0))
                             .text_color(theme::status_bar_text())
-                            .child(SharedString::from(format!(
-                                "修改 {} 的名字（1–64 字符；公开元数据，不要填秘密）",
-                                short_device_id(&target)
+                            .child(SharedString::from(ui_text::sync_panel_rename_prompt(
+                                &short_device_id(&target),
                             ))),
                     )
                     .child(
@@ -1070,7 +1057,7 @@ impl DevSyncPanel {
                             .child(div().flex_1().child(self.rename_input.clone()))
                             .child(self.action_button(
                                 "dev-sync-rename-save",
-                                "保存",
+                                ui_text::sync_panel_button_save(),
                                 true,
                                 dimmed,
                                 cx,
@@ -1078,7 +1065,7 @@ impl DevSyncPanel {
                             ))
                             .child(self.action_button(
                                 "dev-sync-rename-cancel",
-                                "取消",
+                                ui_text::sync_panel_button_cancel(),
                                 false,
                                 false,
                                 cx,
@@ -1096,13 +1083,15 @@ impl DevSyncPanel {
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::danger_text())
-                        .child(SharedString::from(format!("确认移除 {short}？"))),
+                        .child(SharedString::from(ui_text::sync_panel_revoke_confirm(
+                            &short,
+                        ))),
                 )
                 .child(
                     div()
                         .text_size(px(10.0))
                         .text_color(theme::status_bar_text())
-                        .child(SharedString::from(REVOKE_WARNING)),
+                        .child(SharedString::from(ui_text::sync_panel_revoke_warning())),
                 )
                 .child(
                     div()
@@ -1111,7 +1100,7 @@ impl DevSyncPanel {
                         .gap_1()
                         .child(self.action_button(
                             "dev-sync-confirm-revoke",
-                            "确认移除",
+                            ui_text::sync_panel_button_revoke_confirm(),
                             true,
                             false,
                             cx,
@@ -1119,7 +1108,7 @@ impl DevSyncPanel {
                         ))
                         .child(self.action_button(
                             "dev-sync-cancel-revoke",
-                            "取消",
+                            ui_text::sync_panel_button_cancel(),
                             false,
                             false,
                             cx,
@@ -1136,7 +1125,9 @@ impl DevSyncPanel {
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::text_color())
-                        .child(SharedString::from("确认批准这台设备？")),
+                        .child(SharedString::from(
+                            ui_text::sync_panel_approve_confirm_title(),
+                        )),
                 )
                 .child(
                     div()
@@ -1152,7 +1143,7 @@ impl DevSyncPanel {
                         .gap_1()
                         .child(self.action_button(
                             "dev-sync-approve-confirm",
-                            "确认批准",
+                            ui_text::sync_panel_button_approve_confirm(),
                             false,
                             false,
                             cx,
@@ -1160,7 +1151,7 @@ impl DevSyncPanel {
                         ))
                         .child(self.action_button(
                             "dev-sync-approve-cancel",
-                            "取消",
+                            ui_text::sync_panel_button_cancel(),
                             false,
                             false,
                             cx,
@@ -1185,11 +1176,11 @@ impl DevSyncPanel {
                 div()
                     .text_size(px(11.0))
                     .text_color(theme::text_color())
-                    .child(SharedString::from("邀请设备（单 vault；创建者批准后生效）")),
+                    .child(SharedString::from(ui_text::sync_panel_invite_title())),
             )
             .child(self.action_button(
                 "dev-sync-invite",
-                "邀请设备…",
+                ui_text::sync_panel_button_invite(),
                 false,
                 invite_reason.is_some(),
                 cx,
@@ -1214,9 +1205,7 @@ impl DevSyncPanel {
                     div()
                         .text_size(px(10.0))
                         .text_color(theme::status_bar_text())
-                        .child(SharedString::from(
-                            "链接明文不会显示在面板上：只通过「复制邀请链接」进剪贴板（一次性 token）",
-                        )),
+                        .child(SharedString::from(ui_text::sync_panel_invite_hidden())),
                 )
                 .child(
                     div()
@@ -1232,14 +1221,12 @@ impl DevSyncPanel {
                         .debug_selector(|| "dev-sync-invite-copied".to_string())
                         .text_size(px(10.0))
                         .text_color(theme::caret_color())
-                        .child(SharedString::from(
-                            "已复制邀请链接；关闭面板即失效（链接不再显示）",
-                        )),
+                        .child(SharedString::from(ui_text::sync_panel_invite_copied())),
                 );
             } else {
                 invite_area = invite_area.child(self.action_button(
                     "dev-sync-copy-invite",
-                    "复制邀请链接",
+                    ui_text::sync_panel_button_copy_invite(),
                     false,
                     false,
                     cx,
@@ -1262,27 +1249,27 @@ impl DevSyncPanel {
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_color())
-                    .child(SharedString::from("设备")),
+                    .child(SharedString::from(ui_text::sync_panel_devices_title())),
             )
             .child(
                 div()
                     .text_size(px(10.0))
                     .text_color(theme::status_bar_text())
                     .child(SharedString::from(if can_manage {
-                        "丢失设备时，在另一台设备上点「移除」即可；移除只阻断它继续访问 relay。"
+                        ui_text::sync_panel_devices_hint_manager()
                     } else {
-                        "改名只能改本机；任何设备（含管理设备）都不能改其它设备的名字。"
+                        ui_text::sync_panel_devices_hint_non_manager()
                     })),
             )
             .child(
                 div()
                     .text_size(px(10.0))
                     .text_color(theme::danger_text())
-                    .child(SharedString::from(REVOKE_WARNING)),
+                    .child(SharedString::from(ui_text::sync_panel_revoke_warning())),
             )
             .child(self.action_button(
                 "dev-sync-refresh-devices",
-                "刷新设备",
+                ui_text::sync_panel_button_refresh_devices(),
                 false,
                 false,
                 cx,
@@ -1321,7 +1308,7 @@ impl DevSyncPanel {
                     .gap_1()
                     .child(self.action_button(
                         "dev-sync-rotate",
-                        "轮换密钥…",
+                        ui_text::sync_panel_button_rotate(),
                         true,
                         rotate_dimmed,
                         cx,
@@ -1329,7 +1316,7 @@ impl DevSyncPanel {
                     ))
                     .child(self.action_button(
                         "dev-sync-apply-epoch",
-                        "应用轮换",
+                        ui_text::sync_panel_button_apply_epoch(),
                         false,
                         apply_dimmed,
                         cx,
@@ -1358,16 +1345,18 @@ impl DevSyncPanel {
             return stage;
         }
         if let Some(reason) = self.rotate_block_reason() {
-            return format!("轮换不可用：{reason}");
+            return ui_text::sync_panel_rotate_blocked(&reason);
         }
-        "轮换可用：会重新加密整库并生成两份候选基线（被移除设备仍可解旧数据）".to_owned()
+        ui_text::sync_panel_rotate_available_hint()
     }
 
     /// 轮换二次确认区：固定文案 + 恢复码重封装选项 + 撤销列表选项 + 警告 + 确认/取消。
     fn render_rotate_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let reissue = self.rotate_reissue;
         let warning = self.rotate_warning_text(cx);
-        let warning_text = warning.unwrap_or("恢复码将随新 epoch 重封，提交后输入框立即清空");
+        let warning_text = warning
+            .clone()
+            .unwrap_or_else(ui_text::sync_panel_rotate_reissue_hint);
         let warning_color = if warning.is_some() {
             theme::danger_text()
         } else {
@@ -1386,12 +1375,12 @@ impl DevSyncPanel {
                 div()
                     .text_size(px(11.0))
                     .text_color(theme::text_color())
-                    .child(SharedString::from(ROTATE_CONFIRM_TEXT)),
+                    .child(SharedString::from(ui_text::sync_panel_rotate_confirm_text())),
             )
             .child(self.checkbox_row(
                 "dev-sync-rotate-reissue",
                 reissue,
-                "重新封装恢复码（推荐）",
+                ui_text::sync_panel_rotate_reissue(),
                 cx,
                 |panel, cx| panel.toggle_reissue(cx),
             ));
@@ -1402,7 +1391,7 @@ impl DevSyncPanel {
                         .text_size(px(10.0))
                         .text_color(theme::status_bar_text())
                         .child(SharedString::from(
-                            "当前恢复码（遮罩输入；只用于本次重封，提交后立即清空）",
+                            ui_text::sync_panel_rotate_recovery_label(),
                         )),
                 )
                 .child(self.recovery_input.clone());
@@ -1411,7 +1400,7 @@ impl DevSyncPanel {
             .child(self.checkbox_row(
                 "dev-sync-rotate-revoke",
                 self.rotate_revoke,
-                "同时把已移除设备写入签名撤销列表",
+                ui_text::sync_panel_rotate_revoke(),
                 cx,
                 |panel, cx| panel.toggle_revoke(cx),
             ))
@@ -1419,9 +1408,9 @@ impl DevSyncPanel {
                 div()
                     .text_size(px(10.0))
                     .text_color(theme::status_bar_text())
-                    .child(SharedString::from(format!(
-                        "已移除设备 {revoked} 台会被写进本次 signed revoke 列表（不手选，按列表状态）"
-                    ))),
+                    .child(SharedString::from(
+                        ui_text::sync_panel_rotate_revoked_count(revoked as u64),
+                    )),
             )
             .child(
                 div()
@@ -1437,7 +1426,7 @@ impl DevSyncPanel {
                     .gap_1()
                     .child(self.action_button(
                         "dev-sync-rotate-confirm",
-                        "确认轮换",
+                        ui_text::sync_panel_button_rotate_confirm(),
                         true,
                         false,
                         cx,
@@ -1445,7 +1434,7 @@ impl DevSyncPanel {
                     ))
                     .child(self.action_button(
                         "dev-sync-rotate-cancel",
-                        "取消",
+                        ui_text::sync_panel_button_cancel(),
                         false,
                         false,
                         cx,
@@ -1468,7 +1457,7 @@ impl DevSyncPanel {
                 div()
                     .text_size(px(11.0))
                     .text_color(theme::text_color())
-                    .child(SharedString::from(APPLY_CONFIRM_TEXT)),
+                    .child(SharedString::from(ui_text::sync_panel_apply_confirm_text())),
             )
             .child(
                 div()
@@ -1477,7 +1466,7 @@ impl DevSyncPanel {
                     .gap_1()
                     .child(self.action_button(
                         "dev-sync-apply-confirm",
-                        "确认应用",
+                        ui_text::sync_panel_button_apply_confirm(),
                         false,
                         false,
                         cx,
@@ -1485,7 +1474,7 @@ impl DevSyncPanel {
                     ))
                     .child(self.action_button(
                         "dev-sync-apply-cancel",
-                        "取消",
+                        ui_text::sync_panel_button_cancel(),
                         false,
                         false,
                         cx,
@@ -1499,7 +1488,7 @@ impl DevSyncPanel {
         &self,
         selector: &'static str,
         checked: bool,
-        label: &'static str,
+        label: impl Into<SharedString>,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut DevSyncPanel, &mut Context<DevSyncPanel>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
@@ -1529,7 +1518,7 @@ impl DevSyncPanel {
                 div()
                     .text_size(px(10.0))
                     .text_color(theme::text_color())
-                    .child(SharedString::from(label)),
+                    .child(label.into()),
             )
             .on_click(
                 cx.listener(move |panel, _event: &gpui::ClickEvent, _window, cx| {
@@ -1543,15 +1532,12 @@ impl DevSyncPanel {
     /// 点击「改名…」：展开编辑行并清空输入（只给本机渲染）。
     fn request_rename(&mut self, target: DeviceId, cx: &mut Context<Self>) {
         if self.snapshot.self_device != Some(target) {
-            self.notice = Some("只能修改本机名字，不能修改其它设备的名字".to_owned());
+            self.notice = Some(ui_text::sync_panel_rename_self_only());
             return;
         }
         self.renaming = Some(target);
         self.rename_input.update(cx, |input, _| input.clear());
-        self.notice = Some(format!(
-            "正在修改 {} 的名字（1–64 字符）",
-            short_device_id(&target)
-        ));
+        self.notice = Some(ui_text::sync_panel_rename_notice(&short_device_id(&target)));
         cx.notify();
     }
 
@@ -1569,12 +1555,12 @@ impl DevSyncPanel {
         };
         let name = self.rename_input.read(cx).text().trim().to_owned();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-            self.notice = Some("设备名必须为 1..=64 个可见字符（不能含换行/控制字符）".to_owned());
+            self.notice = Some(ui_text::sync_panel_rename_invalid());
             cx.notify();
             return;
         }
         if self.snapshot.in_flight.is_some() || self.host_busy {
-            self.notice = Some("修改设备名：已有操作在途（单操作串行），等空闲再试".to_owned());
+            self.notice = Some(ui_text::sync_panel_rename_busy());
             cx.notify();
             return;
         }
@@ -1587,24 +1573,20 @@ impl DevSyncPanel {
     /// 点击「移除」：只在有管理密钥时进入二次确认（否则给明确原因）。
     fn request_revoke(&mut self, target: DeviceId, _cx: &mut Context<Self>) {
         if !self.snapshot.can_manage_devices {
-            self.notice = Some(
-                "本机没有管理密钥（Join 设备）：无法移除设备；请用 Create 设备或最新恢复码"
-                    .to_owned(),
-            );
+            self.notice = Some(ui_text::sync_panel_revoke_no_manage_key());
             self.pending_revoke = None;
             return;
         }
         if self.snapshot.self_device == Some(target) {
             // UI 兜底：本机行本来就不渲染按钮，这里防伪造/状态过期的点击。
-            self.notice = Some("不能移除本机设备（会立即自断同步与管理访问）".to_owned());
+            self.notice = Some(ui_text::sync_panel_revoke_self());
             self.pending_revoke = None;
             return;
         }
         self.pending_revoke = Some(target);
-        self.notice = Some(format!(
-            "等待确认：移除 {}（仅断访问）",
-            short_device_id(&target)
-        ));
+        self.notice = Some(ui_text::sync_panel_revoke_pending_notice(&short_device_id(
+            &target,
+        )));
     }
 
     /// 点击「发布基线」（切片 4c-4）：**只发请求**，持闸与派发由 `AppShell` 做。
@@ -1615,23 +1597,26 @@ impl DevSyncPanel {
     /// 3. 还没读到本机身份 / 没有管理密钥（Join 设备）→ 不发请求（按钮也置灰）。
     pub fn request_publish(&mut self, cx: &mut Context<Self>) {
         let reason = if self.snapshot.worker_stopped {
-            Some("发布基线：dev-sync worker 已停止（请重启实例）".to_owned())
+            Some(ui_text::sync_panel_publish_blocked(
+                &ui_text::sync_panel_block_reason_worker_stopped(),
+            ))
         } else if self.snapshot.in_flight.is_some() || self.host_busy {
-            Some("发布基线：已有操作在途（单操作串行），等面板回到空闲再点".to_owned())
+            Some(ui_text::sync_panel_publish_blocked(
+                &ui_text::sync_panel_block_reason_busy(),
+            ))
         } else if self.snapshot.self_device.is_none() {
-            Some(
-                "发布基线：还没有读到本机设备身份（面板打开后会自动刷新设备列表），请稍后再试"
-                    .to_owned(),
-            )
+            Some(ui_text::sync_panel_publish_blocked(
+                &ui_text::sync_panel_block_reason_no_identity(),
+            ))
         } else if !self.snapshot.can_manage_devices {
-            Some("发布基线：本机没有管理密钥（Join 设备不能发布）；请用 Create 设备发布".to_owned())
+            Some(ui_text::sync_panel_publish_blocked_no_manage_key())
         } else {
             None
         };
         match reason {
             Some(reason) => self.notice = Some(reason),
             None => {
-                self.notice = Some("请求发布基线：由 AppShell 持闸后派发 worker".to_owned());
+                self.notice = Some(ui_text::sync_panel_publish_requested());
                 cx.emit(DevSyncPanelEvent::PublishRequested);
             }
         }
@@ -1651,15 +1636,14 @@ impl DevSyncPanel {
     fn request_rotate_confirm(&mut self, cx: &mut Context<Self>) {
         if let Some(reason) = self.rotate_block_reason() {
             self.pending_rotate_confirm = false;
-            self.notice = Some(format!("未展开轮换确认：{reason}"));
+            self.notice = Some(ui_text::sync_panel_rotate_not_confirmed(&reason));
             cx.notify();
             return;
         }
         // 两个确认区互斥：同时展开会让"确认"按钮指向不明。
         self.pending_apply_confirm = false;
         self.pending_rotate_confirm = true;
-        self.notice =
-            Some("等待确认：轮换会用新密钥重新加密整库（期间输入冻结、自动同步暂停）".to_owned());
+        self.notice = Some(ui_text::sync_panel_rotate_pending_notice());
         cx.notify();
     }
 
@@ -1667,14 +1651,13 @@ impl DevSyncPanel {
     fn request_apply_confirm(&mut self, cx: &mut Context<Self>) {
         if let Some(reason) = self.apply_block_reason() {
             self.pending_apply_confirm = false;
-            self.notice = Some(format!("未展开应用新 epoch 确认：{reason}"));
+            self.notice = Some(ui_text::sync_panel_apply_not_confirmed(&reason));
             cx.notify();
             return;
         }
         self.pending_rotate_confirm = false;
         self.pending_apply_confirm = true;
-        self.notice =
-            Some("等待确认：应用新 epoch 会重新验证授权并导入基线（期间输入冻结）".to_owned());
+        self.notice = Some(ui_text::sync_panel_apply_pending_notice());
         cx.notify();
     }
 
@@ -1683,7 +1666,7 @@ impl DevSyncPanel {
         if self.pending_rotate_confirm {
             self.pending_rotate_confirm = false;
             self.recovery_input.update(cx, |input, _| input.clear());
-            self.notice = Some("已取消轮换：没有写入任何内容（epoch/身份不变）".to_owned());
+            self.notice = Some(ui_text::sync_panel_rotate_cancelled());
         }
         cx.notify();
     }
@@ -1692,7 +1675,7 @@ impl DevSyncPanel {
     fn cancel_apply(&mut self, cx: &mut Context<Self>) {
         if self.pending_apply_confirm {
             self.pending_apply_confirm = false;
-            self.notice = Some("已取消应用新 epoch：没有写入任何内容".to_owned());
+            self.notice = Some(ui_text::sync_panel_apply_cancelled());
         }
         cx.notify();
     }
@@ -1733,7 +1716,7 @@ impl DevSyncPanel {
         if let Some(reason) = self.rotate_block_reason() {
             self.pending_rotate_confirm = false;
             self.recovery_input.update(cx, |input, _| input.clear());
-            self.notice = Some(format!("轮换未提交：{reason}"));
+            self.notice = Some(ui_text::sync_panel_rotate_not_submitted(&reason));
             cx.notify();
             return;
         }
@@ -1741,7 +1724,9 @@ impl DevSyncPanel {
             let text = self.recovery_input.read(cx).text().trim().to_owned();
             if text.is_empty() {
                 // 不收起确认区：让用户补输入或取消勾选，而不是派发一个缺恢复码的请求。
-                self.notice = Some(format!("轮换未提交：{ROTATE_RECOVERY_EMPTY_WARNING}"));
+                self.notice = Some(ui_text::sync_panel_rotate_not_submitted(
+                    &ui_text::sync_panel_rotate_recovery_empty_warning(),
+                ));
                 cx.notify();
                 return;
             }
@@ -1761,13 +1746,9 @@ impl DevSyncPanel {
         let revoked = revoke.len();
         self.pending_rotate_request = Some(RotateRequest::new(recovery, revoke));
         self.notice = Some(if reissued {
-            format!(
-                "请求轮换：恢复码将随新 epoch 重封（吊销 {revoked} 台）；由 AppShell 持闸后派发 worker"
-            )
+            ui_text::sync_panel_rotate_requested(revoked as u64)
         } else {
-            format!(
-                "请求轮换：不重封恢复码（吊销 {revoked} 台）——{ROTATE_NO_RECOVERY_WARNING}；由 AppShell 持闸后派发 worker"
-            )
+            ui_text::sync_panel_rotate_requested_no_reissue(revoked as u64)
         });
         cx.emit(DevSyncPanelEvent::RotateRequested);
         cx.notify();
@@ -1777,12 +1758,12 @@ impl DevSyncPanel {
     fn confirm_apply(&mut self, cx: &mut Context<Self>) {
         if let Some(reason) = self.apply_block_reason() {
             self.pending_apply_confirm = false;
-            self.notice = Some(format!("应用新 epoch 未提交：{reason}"));
+            self.notice = Some(ui_text::sync_panel_apply_not_submitted(&reason));
             cx.notify();
             return;
         }
         self.pending_apply_confirm = false;
-        self.notice = Some("请求应用新 epoch：由 AppShell 持闸后派发 worker".to_owned());
+        self.notice = Some(ui_text::sync_panel_apply_requested());
         cx.emit(DevSyncPanelEvent::ApplyEpochRequested);
         cx.notify();
     }
@@ -1795,22 +1776,27 @@ impl Render for DevSyncPanel {
 
         let state_text = self.state_text();
         let (header, dev_warning) = header_line();
-        let relay_text = format!("relay：{}", self.relay);
+        let relay_text = ui_text::sync_panel_relay(&self.relay);
         let error_text = self.error_text();
         let notice_text = match &self.notice {
-            Some(notice) => format!("最近操作：{notice}"),
-            None => "最近操作：无".to_owned(),
+            Some(notice) => ui_text::sync_panel_notice_line(notice),
+            None => ui_text::sync_panel_notice_none(),
         };
         // 持闸任务行由宿主写"状态 + 变化数"（「已持闸 / 同步中 / 完成（N 条变化）」）；
         // 没跑过持闸任务时显示空闲。详细结果在 `dev-sync-notice`。
         let sync_text = match &self.sync_line {
-            Some(line) => format!("{}：{line}", self.task_label),
-            None => "同步：空闲".to_owned(),
+            Some(line) => ui_text::sync_panel_sync_line(&self.task_label.label(), line),
+            None => ui_text::sync_panel_sync_idle(),
         };
         // ADR 0017 S5b 收口：顶部**不再**有「创建」「加入」——真实入口在 AppRoot
         // Welcome/向导里；面板里重复的按钮只会让人以为在面板里创建就能跳过备份页。
         // 保留「同步」「停止」；「发布基线」只在缺失时出现（见下）。
-        let buttons = [("dev-sync-sync", "同步", Command::SyncOnce, false)];
+        let buttons = [(
+            "dev-sync-sync",
+            ui_text::sync_panel_button_sync(),
+            Command::SyncOnce,
+            false,
+        )];
         let mut row = div().flex().flex_row().flex_wrap().gap_1();
         for (selector, label, command, danger) in buttons {
             row = row.child(self.button(selector, label, command, danger, cx));
@@ -1825,14 +1811,20 @@ impl Render for DevSyncPanel {
             let publish_dimmed = self.snapshot.in_flight.is_some() || self.host_busy;
             row = row.child(self.action_button(
                 "dev-sync-publish",
-                "重试发布基线",
+                ui_text::sync_panel_button_publish_retry(),
                 false,
                 publish_dimmed,
                 cx,
                 |panel, cx| panel.request_publish(cx),
             ));
         }
-        row = row.child(self.button("dev-sync-stop", "停止", Command::Stop, true, cx));
+        row = row.child(self.button(
+            "dev-sync-stop",
+            ui_text::sync_panel_button_stop(),
+            Command::Stop,
+            true,
+            cx,
+        ));
         let devices = self.render_devices(cx);
 
         div()
@@ -1901,9 +1893,9 @@ impl Render for DevSyncPanel {
                     .text_size(px(10.0))
                     .text_color(theme::status_bar_text())
                     .child(SharedString::from(if publish_missing {
-                        "初始基线未发布：创建后会自动发布，失败可重试（重试需要先打开一篇笔记）"
+                        ui_text::sync_panel_publish_hint_missing()
                     } else {
-                        "初始基线在创建时自动发布；基线已就绪时此面板不显示发布按钮"
+                        ui_text::sync_panel_publish_hint_ready()
                     })),
             )
             .child(row)
@@ -1915,10 +1907,12 @@ impl Render for DevSyncPanel {
 mod tests {
     use super::*;
     use crate::dev_sync::state::{CloseState, DevSyncState};
+    use menghunote_i18n::lock_for_test;
 
     /// `state_text`/`error_text` 是纯投影：只验"该显示的都在"，不依赖 GPUI 上下文。
     #[test]
     fn state_text_projects_busy_progress_and_close() {
+        let _guard = lock_for_test();
         let mut snapshot = StateSnapshot {
             state: DevSyncState::Busy {
                 op_id: super::super::state::OpId::new(3),
@@ -1965,6 +1959,7 @@ mod tests {
     /// 本机行必须显示「本机」；其它行不显示（headless 只能断言 selector 存在，文本靠这里固定）。
     #[test]
     fn member_status_text_marks_the_local_device() {
+        let _guard = lock_for_test();
         assert_eq!(member_status_text(MemberStatus::Active, false), "可用");
         assert_eq!(
             member_status_text(MemberStatus::Active, true),
@@ -1983,6 +1978,8 @@ mod tests {
     /// 轮换/应用的固定文案必须一字不漏：它们是这次操作的全部真相（ADR 0009 §安全边界）。
     #[test]
     fn rotation_copy_covers_the_operation_boundaries() {
+        let _guard = lock_for_test();
+        let confirm = ui_text::sync_panel_rotate_confirm_text();
         for needle in [
             "轮换会用新密钥重新加密整库",
             "生成两份候选基线",
@@ -1992,10 +1989,11 @@ mod tests {
             "是否继续？",
         ] {
             assert!(
-                ROTATE_CONFIRM_TEXT.contains(needle),
-                "轮换确认文案必须包含 {needle:?}：{ROTATE_CONFIRM_TEXT}"
+                confirm.contains(needle),
+                "轮换确认文案必须包含 {needle:?}：{confirm}"
             );
         }
+        let apply = ui_text::sync_panel_apply_confirm_text();
         for needle in [
             "应用新 epoch",
             "重新验证授权",
@@ -2004,25 +2002,26 @@ mod tests {
             "是否继续？",
         ] {
             assert!(
-                APPLY_CONFIRM_TEXT.contains(needle),
-                "apply 确认文案必须包含 {needle:?}：{APPLY_CONFIRM_TEXT}"
+                apply.contains(needle),
+                "apply 确认文案必须包含 {needle:?}：{apply}"
             );
         }
+        let stages = ui_text::sync_panel_rotate_stages();
         for needle in ["申请", "候选", "激活", "推广"] {
             assert!(
-                ROTATE_STAGES_TEXT.contains(needle),
-                "轮换阶段文案必须包含 {needle:?}：{ROTATE_STAGES_TEXT}"
+                stages.contains(needle),
+                "轮换阶段文案必须包含 {needle:?}：{stages}"
             );
         }
-        assert!(
-            ROTATE_NO_RECOVERY_WARNING.contains("无法用恢复码加入"),
-            "{ROTATE_NO_RECOVERY_WARNING}"
-        );
+        let warning = ui_text::sync_panel_rotate_no_recovery_warning();
+        assert!(warning.contains("无法用恢复码加入"), "{warning}");
     }
 
     /// 固定警告文案必须一字不漏地包含 ADR 0010 的四条边界。
     #[test]
     fn revoke_warning_covers_the_adr_boundaries() {
+        let _guard = lock_for_test();
+        let warning = ui_text::sync_panel_revoke_warning();
         for needle in [
             "移除设备（不轮换密钥）",
             "仅阻断它对 relay 的访问",
@@ -2031,8 +2030,8 @@ mod tests {
             "请保留最新恢复码",
         ] {
             assert!(
-                REVOKE_WARNING.contains(needle),
-                "警告文案必须包含 {needle:?}：{REVOKE_WARNING}"
+                warning.contains(needle),
+                "警告文案必须包含 {needle:?}：{warning}"
             );
         }
     }
@@ -2040,6 +2039,7 @@ mod tests {
     /// 移除成功的 notice 必须说清"仅断访问"与"认证已刷新"，且重复移除不谎报。
     #[test]
     fn revoked_notice_states_access_only_and_auth_refresh() {
+        let _guard = lock_for_test();
         let target = [0xab; 16];
         let notice = revoked_notice(
             &target,
@@ -2069,11 +2069,12 @@ mod tests {
     /// P2：面板顶部固定行在产品构建不能出现 DEV 标语；dev-sync 构建保留开发警示。
     #[test]
     fn panel_header_has_no_dev_wording_in_product_build() {
+        let _guard = lock_for_test();
         let (text, dev_warning) = header_line();
         #[cfg(feature = "dev-sync")]
         {
             assert!(dev_warning, "dev-sync 构建必须标红显示开发警示");
-            assert_eq!(text, BANNER);
+            assert_eq!(text, ui_text::sync_panel_banner_dev());
             assert!(text.contains("DEV ONLY"), "{text}");
         }
         #[cfg(not(feature = "dev-sync"))]

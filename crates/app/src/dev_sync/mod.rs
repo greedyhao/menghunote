@@ -108,10 +108,7 @@ pub use management::{
     PolicyView, RealManagementRunner, ReceiptView, SlotView, MANAGEMENT_PUMP_INTERVAL,
     MAX_MANAGEMENT_ERROR_CHARS, V2_DISABLED_MESSAGE,
 };
-pub use panel::{
-    DevSyncPanel, DevSyncPanelEvent, APPLY_CONFIRM_TEXT, REVOKE_WARNING, ROTATE_CONFIRM_TEXT,
-    ROTATE_NO_RECOVERY_WARNING, ROTATE_RECOVERY_EMPTY_WARNING, ROTATE_STAGES_TEXT,
-};
+pub use panel::{DevSyncPanel, DevSyncPanelEvent};
 pub use scheduler::{
     Decision, EditOrigin, Finished, LocalEditAck, Scheduler, SchedulerConfig, SchedulerState,
     SkipReason, Trigger,

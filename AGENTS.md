@@ -1022,6 +1022,91 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   [`docs/notes/excalidraw.md`](docs/notes/excalidraw.md) §8、
   [`docs/notes/excalidraw-embed.md`](docs/notes/excalidraw-embed.md) §1。
 
+- **i18n 文案迁移收口（2026-11-27）**：ADR 0020 §9.5 的文案项全部迁完——
+  图谱/搜索 **44**、同步面板 **168**、onboarding **117**、编辑器 **47**、
+  侧栏/历史/回收站 **86**、设置页/指纹 **65**，合计 **527** key（中英各 527 条；
+  catalog 总计 **906** 条/语言）。中文逐字不变、动态数据/错误原文/日志不译、
+  `debug_selector` 未变；各切片测试与 app 默认 **1199** / dev-sync **1349** 全绿。
+  剩余仅非文案项：日期/数字/相对时间格式化、RTL、字体/CJK 换行、复数
+  `zero/few/many`、插件运行时命名空间装载；以及错误原文边界
+  （`layout.rs` / `*FailureKind::hint` / `sanitize` 的 `{detail}` 等）。
+  **Windows 英文界面观感待用户真机验收。**
+
+- **i18n 剩余迁移 · 设置页/指纹（2026-11-27）**：
+  `settings.*` 追加 **65** key（vault_manager 21 / fingerprint 22 / v2 5 / save 4 /
+  security 4 / api_version 3 / copy 3 / templates+daily_notes+vault_path 3；
+  中英各 65 条，catalog 841→906）：设置页/仓库管理/快捷键/指纹区、V2 实验区、
+  保存/复制/安全暂停 notice。删除 `fingerprint::{NOT_TRUSTED,
+  FINGERPRINT_NOTICE}` 两个 `pub const`；`settings_copy_public` 的 `label` 改
+  `&str`；占位符 ALLOWED 70→81。中文逐字不变（57 条回查，含 13 连续空格与多行
+  复制文本）；`debug_selector` 零改动；`templates.rs`/`daily_notes.rs` 复核后无
+  遗留 UI 文案（剩余中文是落库默认目录名与日志）。未迁：`render_vault_menu`、
+  兜底库名、Error 页 public fields、校验错误原文。
+  测试：i18n **16**、`headless_ui` **9**、`headless_language_ui`(dev-sync) **1**、
+  app 默认 **1199** / dev-sync **1349** 全绿；fmt/clippy 干净。
+
+- **i18n 剩余迁移 · 侧栏/历史/回收站（2026-11-27）**：
+  `sidebar.*` **53** + `history.*` **22** + `trash.*` **11** = **86** key
+  （中英各 86 条）：右键菜单、重命名/链接联动提示、导入/导出提示、拖放移动结果、
+  历史记录覆盖层、回收站覆盖层。删除 `note_history.rs` 6 个与 `trash.rs` 14 个
+  `pub const`，改为 `ui_text` 取文案；`render_menu` 的 `label` 改 `String`；
+  占位符 ALLOWED 60→70。中文逐字不变（86/86 回查）；`debug_selector` 零改动；
+  `sidebar_rename.rs` 未改（提示在 shell 渲染）。未迁：`write_structure` 动态
+  action、`ImportSource::label`（切片外）、错误原文、未命名笔记标题。
+  测试：i18n **16**、`headless_sidebar_sort` **8**、`headless_ui` **9**、
+  `headless_trash` **10**、app 默认 **1198** / dev-sync **1348** 全绿；
+  fmt/clippy 干净。英文菜单项比中文宽（`MENU_WIDTH=148`），**Windows 真机观感待验收**。
+
+- **i18n 剩余迁移 · 编辑器（2026-11-27）**：
+  编辑器固定文案迁到 `editor.*` **47** key（image 3 / canvas 3 / mermaid 3 /
+  table 6 / copy 4 / attachment 5 / link 11 / insert 11 / empty 1；中英各 47 条）：
+  外部链接确认框、复制链接/Markdown/图片/代码 notice、表格工具条、图片/画布/
+  Mermaid 状态占位、附件链接保存、插入/粘贴提示、编辑器空态。
+  `TableStructureAction/TableDeleteAxis::label` 改走 `ui_text`；`{:?}` 两处改
+  `{reason}`（输出逐字一致）；占位符 ALLOWED 57→60。中文逐字不变（47/47 回查）；
+  `debug_selector` 多重集未变；`shell.rs` 只改空态一行。未迁：表格拖拽 ghost、
+  links 物化错误原文、`.base` 加载占位、诊断日志。
+  注意：英文表格按钮比中文宽，固定 34/46px 可能裁剪，需 Windows 真机观感验收。
+  测试：i18n **16**、`app --lib editor` **123**、`headless_ui` **9**、app 默认
+  **1197** / dev-sync **1347** 全绿；fmt/clippy 干净。
+
+- **i18n 剩余迁移 · onboarding（2026-11-27）**：
+  Welcome/Create/Join/InvitePending/Working/Backup/Error 七页固定文案迁到
+  `onboarding.*` **117** key（welcome 23 / common 5 / create 16 / join 21 /
+  invite 17 / working 8 / backup 19 / error 8；中英各 117 条）。
+  `RetryKind/WorkingKind/CreateStage/JoinStage/InviteStage::label`、
+  `backup_invite_ttl_text`、`join_dev_notice`、`welcome_action_card` 与 5 处
+  `FormInput` placeholder 改走 `ui_text`；`WorkingState.stage` 改 `Option<String>`；
+  删除 `INVITE_EMPTY_HINT`。中文逐字不变（117/117 对齐，含连续空格与 `·`/`｜`）；
+  `debug_selector` 多重集 92 个与迁移前一致；`layout.rs` 错误 Display 与
+  `*FailureKind::hint` 技术细节原文保持不译。
+  测试：i18n **16**、`onboarding_create_link`(dev-sync) **8**、`sync_ui_product`
+  **11**、app 默认 **1196** / dev-sync **1346** 全绿；fmt/clippy 干净。
+  **Windows 英文界面观感待用户验收。**
+
+- **i18n 剩余迁移 · 同步面板（2026-11-27）**：
+  `dev_sync/panel.rs` + `dev_sync/state.rs` 的同步面板固定文案迁到 `sync_panel.*`
+  **168** key（25 子命名空间；中英各 168 条）。`CommandKind/BusyReason/Phase/
+  DevSyncState/CloseState::label` 改为经 `ui_text` 取文案（返回 `String`）；
+  `task_label` 改 `PanelTask` 枚举（不再拿译文当状态比较）；删除 6 个文案
+  `pub const`。中文逐字不变（状态行 `｜`/`：` 拼接有 byte-exact 单测）；
+  设备名/id/指纹/路径/错误原文不翻译；占位符 ALLOWED 40→57。
+  测试：i18n **16**、`dev_sync_ui`（dev-sync）**5**、`app --lib dev_sync` **60**、
+  app 默认 **1195** / dev-sync **1345** 全绿；fmt/clippy（默认 + dev-sync）干净。
+  注意：英文面板比中文高约 98px，dev-sync 设置卡片里语言行余量约 5px；改英文文案
+  需重跑 `headless_language_ui`。**Windows 英文界面观感待用户验收**。
+
+- **i18n 剩余迁移 · 图谱 + 搜索浮层（2026-11-27）**：
+  关系图谱覆盖层（标题/范围/过滤器/搜索框/空态/复位关闭/统计 hint/notice）与
+  搜索浮层（占位/状态行/计数/命中/折叠/整词/索引阶段）的固定文案迁到
+  `crates/i18n`：`graph.*` **26** + `search.*` **18**（中英各 44 条），经
+  `ui_text` 取文案；中文逐字不变，英文自然翻译；动态数据/错误原文不翻译。
+  顺带把 `SearchInput` 占位改为构造参数（`search_input.rs`）、`BuildPhase::label`
+  与图谱覆盖层渲染（`shell.rs` 图谱段）改走 `ui_text`。占位符 ALLOWED 26→40。
+  测试：i18n **16**、`headless_graph` **17**、`app --lib graph` **36**、app 全量
+  exit 0；fmt/clippy 干净。ADR 0020 §9.5 未迁移清单已同步（图谱/搜索已划掉）。
+  **Windows 真机观感（英文界面）待用户验收**。
+
 - **本地未引用资产 GC（2026-11-27，用户裁定本机 MVP）**：
   只清**本机** `assets` 里没有任何保护根（`asset_refs` 任意 `body_seq`/`versions.asset_hashes`/
   同步 outbox/baseline journal/无字节占位）的字节；**不碰 relay/wire/schema**。
