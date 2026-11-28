@@ -78,7 +78,8 @@ pub(crate) fn spawn_asset_prefetch<C: RelayClient + ?Sized>(
 /// 99 次握手（每条约 110ms）；4 个长驻 worker 复用 4 条连接，握手降到 4 次。
 pub(crate) struct UpdatePrefetchPool {
     jobs: std::sync::mpsc::Sender<UpdatePrefetchJob>,
-    receivers: std::collections::HashMap<ObjectId, std::sync::mpsc::Receiver<UpdatePrefetchResult>>,
+    receivers:
+        std::collections::HashMap<ObjectId, (std::sync::mpsc::Receiver<UpdatePrefetchResult>, u64)>,
     workers: Vec<std::thread::JoinHandle<()>>,
     in_flight: usize,
 }
@@ -98,7 +99,16 @@ impl UpdatePrefetchPool {
     }
 
     /// 入队一个对象；池已关闭/worker 全退出时返回 `false`，调用方回退串行。
-    pub(crate) fn queue(&mut self, object_id: ObjectId, part_count: u32) -> bool {
+    pub(crate) fn queue(
+        &mut self,
+        object_id: ObjectId,
+        part_count: u32,
+        declared_len: u64,
+    ) -> bool {
+        // 防御重复 object_id：已有 receiver 时直接视为成功，不重复入队、不增 in_flight。
+        if self.receivers.contains_key(&object_id) {
+            return true;
+        }
         let (response, receiver) = std::sync::mpsc::channel();
         let job = UpdatePrefetchJob {
             object_id,
@@ -108,20 +118,19 @@ impl UpdatePrefetchPool {
         if self.jobs.send(job).is_err() {
             return false;
         }
-        self.receivers.insert(object_id, receiver);
+        self.receivers.insert(object_id, (receiver, declared_len));
         self.in_flight = self.in_flight.saturating_add(1);
         true
     }
 
     /// 阻塞等待指定对象；worker 异常退出（发送端关闭）按 Transport 错误回退。
-    pub(crate) fn take(&mut self, object_id: &ObjectId) -> Option<UpdatePrefetchResult> {
-        let receiver = self.receivers.remove(object_id)?;
+    pub(crate) fn take(&mut self, object_id: &ObjectId) -> Option<(UpdatePrefetchResult, u64)> {
+        let (receiver, declared_len) = self.receivers.remove(object_id)?;
         self.in_flight = self.in_flight.saturating_sub(1);
-        Some(
-            receiver
-                .recv()
-                .unwrap_or_else(|_| Err(SyncError::Transport("UPDATE 预取 worker 未返回结果"))),
-        )
+        let result = receiver
+            .recv()
+            .unwrap_or_else(|_| Err(SyncError::Transport("UPDATE 预取 worker 未返回结果")));
+        Some((result, declared_len))
     }
 
     /// 正常页结束：关闭队列并等 worker 退出（复用连接池随 fork 一起释放）。
@@ -382,6 +391,23 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let error = finish_parallel(Mutex::new(vec![None]), Mutex::new(None), Some(&cancel), 1);
         assert!(matches!(error, Err(SyncError::Transport("分片预取已取消"))));
+    }
+
+    #[test]
+    fn duplicate_update_queue_does_not_leak_in_flight_slot() {
+        let (jobs, _jobs_rx) = std::sync::mpsc::channel();
+        let mut pool = UpdatePrefetchPool {
+            jobs,
+            receivers: std::collections::HashMap::new(),
+            workers: Vec::new(),
+            in_flight: 0,
+        };
+        let object_id = [0x42; 32];
+        assert!(pool.queue(object_id, 1, 16));
+        assert_eq!(pool.in_flight(), 1);
+        // 异常/恶意 relay 重复同一 object_id：不能覆盖 receiver、不能再占槽位。
+        assert!(pool.queue(object_id, 1, 16));
+        assert_eq!(pool.in_flight(), 1, "重复 object_id 不得泄漏 in_flight");
     }
 
     #[test]

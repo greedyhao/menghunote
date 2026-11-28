@@ -543,6 +543,8 @@ pub enum OpResult {
     Ok {
         /// 简短结果。
         summary: String,
+        /// 本次操作是否已下发最新设备列表；`false` 时宿主补 `ListDevices`。
+        devices_refreshed: bool,
     },
     /// 明确失败（`message` 可直接显示，不含 secret）。
     Failed {
@@ -571,7 +573,7 @@ impl OpResult {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
-            Self::Ok { summary } => format!("成功：{summary}"),
+            Self::Ok { summary, .. } => format!("成功：{summary}"),
             Self::Failed { message } => format!("失败：{message}"),
         }
     }
@@ -643,6 +645,8 @@ pub struct OpOutcome {
     pub changed_heads: Vec<String>,
     /// 简短结果（不含 secret）。
     pub summary: String,
+    /// 本次操作是否已下发最新设备列表；`false` 时宿主应补一次 `ListDevices`。
+    pub devices_refreshed: bool,
 }
 
 impl OpOutcome {
@@ -652,6 +656,7 @@ impl OpOutcome {
         Self {
             changed_heads: Vec::new(),
             summary: summary.into(),
+            devices_refreshed: false,
         }
     }
 
@@ -659,6 +664,13 @@ impl OpOutcome {
     #[must_use]
     pub fn with_heads(mut self, heads: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.changed_heads = heads.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// 标记本次操作已下发最新设备列表。
+    #[must_use]
+    pub fn with_devices_refreshed(mut self, refreshed: bool) -> Self {
+        self.devices_refreshed = refreshed;
         self
     }
 }
@@ -1583,8 +1595,12 @@ impl SyncState {
                 let late_after_deadline = self.deadline_exceeded == Some(op_id);
                 if late_after_deadline {
                     result = match result {
-                        OpResult::Ok { summary } => OpResult::Ok {
+                        OpResult::Ok {
+                            summary,
+                            devices_refreshed,
+                        } => OpResult::Ok {
                             summary: format!("{summary}（超时后真实收尾，未丢弃）"),
+                            devices_refreshed,
                         },
                         OpResult::Failed { message } => OpResult::Failed {
                             message: format!("{message}（超时后真实收尾，未丢弃）"),
@@ -1597,7 +1613,7 @@ impl SyncState {
                 self.two_phase = None;
                 self.settle_close(op_id, &result);
                 match &result {
-                    OpResult::Ok { summary } => {
+                    OpResult::Ok { summary, .. } => {
                         self.last_error = None;
                         if in_flight.cancel_requested {
                             // 本切片的 runner 是同步调用，取消不能真正打断：
@@ -1795,6 +1811,7 @@ mod tests {
     fn ok(summary: &str) -> OpResult {
         OpResult::Ok {
             summary: summary.to_owned(),
+            devices_refreshed: false,
         }
     }
 
@@ -1993,6 +2010,7 @@ mod tests {
             changed_heads: vec!["doc-1".to_owned()],
             result: OpResult::Ok {
                 summary: "两阶段完成".to_owned(),
+                devices_refreshed: false,
             },
         });
         assert!(state.snapshot().two_phase.is_none());
@@ -2052,7 +2070,8 @@ mod tests {
         assert_eq!(
             completed.2,
             OpResult::Ok {
-                summary: "已同步 1 个 head（超时后真实收尾，未丢弃）".to_owned()
+                summary: "已同步 1 个 head（超时后真实收尾，未丢弃）".to_owned(),
+                devices_refreshed: false,
             },
             "迟到回执必须注明它是在超时之后才到的"
         );

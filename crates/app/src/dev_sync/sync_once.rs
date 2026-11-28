@@ -553,6 +553,8 @@ pub struct SyncOnceReport {
     pub rotation: Option<RotationFacts>,
     /// 给面板/状态栏看的单行文案（「同步中/已持闸/N 条变化」）。
     pub notice: String,
+    /// 本次操作是否已下发最新设备列表；`false` 时宿主补一次 `ListDevices`。
+    pub devices_refreshed: bool,
 }
 
 impl SyncOnceReport {

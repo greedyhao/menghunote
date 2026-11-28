@@ -1049,11 +1049,27 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         Ok(control.members().to_vec())
     }
 
+    /// 权威成员刷新：显式重新读 `/state` + `/control`，用于用户点击「刷新设备」。
+    ///
+    /// pending 邀请不推进 `control_rev/auth_rev`，只比对 `/state` 会继续返回旧缓存；
+    /// 这条路径牺牲一次缓存命中，换取刚刚 redeem 的 pending 设备可见。
+    pub(crate) fn members_authoritative(&mut self) -> Result<Vec<MemberView>, SyncError> {
+        self.refresh_control()?;
+        let control = self
+            .control
+            .as_ref()
+            .ok_or(SyncError::RelayWire("control 缓存为空"))?;
+        Ok(control.members().to_vec())
+    }
+
     /// 用刚由 ACK 读取的 `/state` 刷新成员视图，不再额外发 `/state`。
     ///
     /// `state` 必须来自**同一个 client** 刚完成的 `/state`（不能跨进程/跨轮缓存）；
     /// 仍走 [`Self::accept_state`] 的回滚/auth_rev/control 校验。
-    pub fn members_with_state(&mut self, state: &RelayState) -> Result<Vec<MemberView>, SyncError> {
+    pub(crate) fn members_with_state(
+        &mut self,
+        state: &RelayState,
+    ) -> Result<Vec<MemberView>, SyncError> {
         self.accept_state(state.clone())?;
         if self.control.is_none() {
             self.refresh_control_with_state(state)?;
@@ -1395,6 +1411,9 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
             (1, cbor::bytes(message.encode()?)),
             (2, cbor::bytes(signature)),
         ])?;
+        // 用**发请求前**的单调时刻推本地过期点：认证 RTT 只会让实际剩余更短，
+        // 不会把缓存有效期放宽到服务端 expires_at 之后。
+        let auth_started = self.clock.now_instant();
         let response = self.transport.send(&HttpRequest {
             method: "POST",
             path: self.auth_path("tokens"),
@@ -1417,7 +1436,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         if ttl == 0 {
             return Err(SyncError::RelayWire("token 有效期非正"));
         }
-        let local_expires_at = self.clock.now_instant() + std::time::Duration::from_secs(ttl);
+        let local_expires_at = auth_started + std::time::Duration::from_secs(ttl);
         self.token = Some(TokenState {
             token: token.clone(),
             expires_at: local_expires_at,
@@ -4795,6 +4814,46 @@ mod tests {
         assert!(client.device_cert(&device_b.id).unwrap().is_none());
 
         // 控制链哈希、管理签名与 §17.1 证书签名都已校验通过（否则上面的 device_cert 会失败）。
+    }
+
+    #[test]
+    fn members_with_state_reuses_ack_state_without_extra_state_request() {
+        let manager = DeviceSigningKey::generate(&mut TestRng::new(93)).expect("管理密钥");
+        let mut chain = ControlChainBuilder::new(manager.clone());
+        chain.push_begin();
+        let mut responses = auth_responses(1200);
+        responses.push(cbor_response(state_fields(2, 0)));
+        responses.push(cbor_response(chain.fields(vec![member_fields(
+            &test_device(0x04),
+            true,
+            &manager,
+        )])));
+        responses.push(cbor_response(state_fields(2, 0)));
+        let mut client = client_with(responses, FakeClock::new(900), Some(manager.public_key()));
+
+        let members = client.members().expect("首次成员拉取");
+        assert_eq!(members.len(), 1);
+        let state = client.state().expect("ACK 同款 state");
+        let requests_before = client.transport.requests.len();
+        let members = client
+            .members_with_state(&state)
+            .expect("复用 state 刷新成员");
+        assert_eq!(members.len(), 1);
+        assert_eq!(
+            client.transport.requests.len(),
+            requests_before,
+            "members_with_state 不得再发 /state（也不得发任何请求）"
+        );
+        assert_eq!(
+            client
+                .transport
+                .requests
+                .iter()
+                .filter(|request| request.path.ends_with("/state"))
+                .count(),
+            2,
+            "首次 members（control 冷启动）一次 + ACK state 一次"
+        );
     }
 
     #[test]

@@ -179,6 +179,7 @@ impl SyncRunner for FakeDeviceRunner {
                     target,
                     result: OpResult::Ok {
                         summary: summary.clone(),
+                        devices_refreshed: true,
                     },
                 });
                 events(Event::DevicesListed {
@@ -316,7 +317,8 @@ fn service_surfaces_devices_listed_and_device_revoked_events() {
             summary: format!(
                 "已移除 {}（仅断访问；auth_rev 7）",
                 menghunote_app::dev_sync::short_device_id(&b)
-            )
+            ),
+            devices_refreshed: true,
         },
         "成功摘要必须说清仅断访问"
     );
@@ -370,7 +372,8 @@ fn service_surfaces_devices_listed_and_device_revoked_events() {
                 summary: format!(
                     "已移除 {}（仅断访问；auth_rev 7）",
                     menghunote_app::dev_sync::short_device_id(&b)
-                )
+                ),
+                devices_refreshed: true,
             }
         ))
     );
@@ -721,8 +724,10 @@ fn run_held_sync(cx: &mut VisualTestContext, host: &Entity<ShellHost>) {
     }
 }
 
-/// 同步成功后宿主会**自动**刷新一次设备列表（ADR 0010 切片 2a-2）：泵到"列表命令"
-/// 收尾（op id 晚于同步 op，摘要是列表刷新），证明这条链路真的跑过。
+/// 同步成功后设备列表必须刷新（ADR 0010 切片 2a-2）：
+/// - 两阶段 Finish 成功复用 ACK state 时，同步 op 自身带 `devices_refreshed=true`；
+/// - 刷新失败时才补发 `ListDevices`，此时会有 op id 更晚的「设备列表已刷新」收尾。
+///   两条路径都证明链路跑过，不能要求旧路径一定发生。
 fn wait_device_refresh_after(cx: &mut VisualTestContext, host: &Entity<ShellHost>, sync_op: OpId) {
     let panel = panel_entity(cx, host);
     let service = cx.update(|_window, app| panel.read(app).service().clone());
@@ -733,8 +738,24 @@ fn wait_device_refresh_after(cx: &mut VisualTestContext, host: &Entity<ShellHost
         with_shell(cx, host, |shell, cx| shell.dev_sync_pump(cx));
         cx.run_until_parked();
         let snapshot = service.snapshot();
-        if let Some((op_id, _, OpResult::Ok { summary })) = &snapshot.last_completed {
-            if *op_id > sync_op && summary.contains("设备列表已刷新") {
+        if let Some((op_id, _, result)) = &snapshot.last_completed {
+            if *op_id > sync_op
+                && matches!(
+                    result,
+                    OpResult::Ok { summary, .. } if summary.contains("设备列表已刷新")
+                )
+            {
+                return;
+            }
+            if *op_id == sync_op
+                && matches!(
+                    result,
+                    OpResult::Ok {
+                        devices_refreshed: true,
+                        ..
+                    }
+                )
+            {
                 return;
             }
         }
@@ -1077,7 +1098,7 @@ async fn repeat_revoke_does_not_claim_auth_refresh(cx: &mut TestAppContext) {
     let last_revoked = snapshot.last_revoked.clone().expect("必须有移除事实");
     assert_eq!(last_revoked.0, b_device);
     match &last_revoked.1 {
-        OpResult::Ok { summary } => assert!(
+        OpResult::Ok { summary, .. } => assert!(
             summary.contains(REVOKE_UNCHANGED_MARKER),
             "重复移除的摘要必须标记认证未再次推进：{summary}"
         ),

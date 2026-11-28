@@ -27,6 +27,8 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -241,20 +243,33 @@ pub struct StdTcpTransport {
 pub struct SharedTransportPool {
     origin: String,
     policy: TransportPolicy,
+    /// 额外信任根的 SHA-256 指纹（空根为固定哈希）；不同根集不得复用 TLS 连接。
+    trust_roots_hash: [u8; 32],
     pool: Arc<Mutex<Option<(PooledStream, Instant)>>>,
 }
 
+/// 额外信任根的稳定指纹（长度前缀 + DER 字节；空集也有确定值）。
+pub(crate) fn trust_roots_hash<'a>(roots: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for root in roots {
+        hasher.update(u64::try_from(root.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(root);
+    }
+    hasher.finalize().into()
+}
+
 impl SharedTransportPool {
-    pub(crate) fn new(origin: String, policy: TransportPolicy) -> Self {
+    pub(crate) fn new(origin: String, policy: TransportPolicy, trust_roots_hash: [u8; 32]) -> Self {
         Self {
             origin,
             policy,
+            trust_roots_hash,
             pool: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn matches(&self, origin: &str, policy: TransportPolicy) -> bool {
-        self.origin == origin && self.policy == policy
+    fn matches(&self, origin: &str, policy: TransportPolicy, trust_roots_hash: [u8; 32]) -> bool {
+        self.origin == origin && self.policy == policy && self.trust_roots_hash == trust_roots_hash
     }
 }
 
@@ -418,7 +433,13 @@ impl StdTcpTransport {
     fn active_pool(&self) -> Arc<Mutex<Option<(PooledStream, Instant)>>> {
         self.shared_pool
             .as_ref()
-            .filter(|pool| pool.matches(&self.canonical_origin(), self.policy))
+            .filter(|pool| {
+                pool.matches(
+                    &self.canonical_origin(),
+                    self.policy,
+                    trust_roots_hash(self.extra_roots.iter().map(AsRef::as_ref)),
+                )
+            })
             .map_or_else(|| Arc::clone(&self.pool), |pool| Arc::clone(&pool.pool))
     }
 
@@ -612,7 +633,10 @@ impl StdTcpTransport {
         // 先取出 guard 再进入分支：`if let` 的临时 guard 会活到整个块结束，
         // 块内再 `lock()` 存储会自锁。
         let pool = self.active_pool();
-        let pooled = pool.lock().expect("transport pool").take();
+        let pooled = pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some((mut pooled, idle_since)) = pooled {
             if idle_since.elapsed() >= KEEP_ALIVE_IDLE_TIMEOUT {
                 trace::info("http", "keep-alive 空闲超过 25s，丢弃并新建连接");
@@ -621,7 +645,8 @@ impl StdTcpTransport {
                 match round_trip(&mut pooled, request, &host_header) {
                     Ok((parsed, keep)) => {
                         if keep {
-                            *pool.lock().expect("transport pool") = Some((pooled, Instant::now()));
+                            *pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some((pooled, Instant::now()));
                         }
                         trace_http_response(started, &parsed);
                         return Ok(parsed);
@@ -648,7 +673,8 @@ impl StdTcpTransport {
         let mut connection = self.open_connection(deadline, io_timeout)?;
         let (parsed, keep) = round_trip(&mut connection, request, &host_header)?;
         if keep {
-            *pool.lock().expect("transport pool") = Some((connection, Instant::now()));
+            *pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((connection, Instant::now()));
         }
         trace_http_response(started, &parsed);
         Ok(parsed)
@@ -2008,6 +2034,20 @@ mod tests {
     }
 
     #[test]
+    fn trust_roots_hash_is_order_and_content_sensitive() {
+        let a = trust_roots_hash([b"root-a".as_slice()]);
+        let b = trust_roots_hash([b"root-b".as_slice()]);
+        let ab = trust_roots_hash([b"root-a".as_slice(), b"root-b".as_slice()]);
+        let ba = trust_roots_hash([b"root-b".as_slice(), b"root-a".as_slice()]);
+        assert_ne!(a, b);
+        assert_ne!(ab, ba, "顺序不同也必须视为不同根集，避免复用错连接");
+        assert_eq!(
+            trust_roots_hash(std::iter::empty()),
+            trust_roots_hash(std::iter::empty())
+        );
+    }
+
+    #[test]
     fn shared_pool_reuses_one_connection_across_transports() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -2029,6 +2069,7 @@ mod tests {
         let pool = SharedTransportPool::new(
             format!("http://{addr}"),
             TransportPolicy::localhost_development(),
+            trust_roots_hash(std::iter::empty()),
         );
         let mut first = StdTcpTransport::new_with_policy(
             &format!("http://{addr}"),
@@ -2073,6 +2114,7 @@ mod tests {
         let wrong_origin = SharedTransportPool::new(
             "http://127.0.0.1:1".to_owned(),
             TransportPolicy::localhost_development(),
+            trust_roots_hash(std::iter::empty()),
         );
         let mut first = StdTcpTransport::new_with_policy(
             &format!("http://{addr}"),

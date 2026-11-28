@@ -877,6 +877,7 @@ impl DevLocalRunner {
             target: revoked.outcome.target,
             result: OpResult::Ok {
                 summary: summary.clone(),
+                devices_refreshed: true,
             },
         });
         let published_baseline = read_published_baseline(&vault);
@@ -1798,6 +1799,7 @@ impl DevLocalRunner {
             phase: Phase::Durability,
             detail: "交付已确认：推送 tail 并上报 ACK".to_owned(),
         });
+        let mut devices_refreshed = false;
         let finish = {
             let vault = self.open_vault()?;
             let identity = self.load_identity()?;
@@ -1824,6 +1826,7 @@ impl DevLocalRunner {
                     can_manage,
                     published_baseline: read_published_baseline(&vault),
                 });
+                devices_refreshed = true;
             }
             finish
         };
@@ -1838,7 +1841,9 @@ impl DevLocalRunner {
             finish.ack.integrated_seq,
             metrics_suffix(&prepare.pull, &integrated.integrate)
         );
-        Ok(OpOutcome::new(summary).with_heads(integrated.changed_heads))
+        Ok(OpOutcome::new(summary)
+            .with_heads(integrated.changed_heads)
+            .with_devices_refreshed(devices_refreshed))
     }
 
     /// 等 `GrantGate`（两阶段 Prepare → Integrate 的握手）。
@@ -2575,6 +2580,7 @@ fn worker_loop(
                 outcome.changed_heads,
                 OpResult::Ok {
                     summary: outcome.summary,
+                    devices_refreshed: outcome.devices_refreshed,
                 },
             ),
             Err(message) => (Vec::new(), OpResult::Failed { message }),

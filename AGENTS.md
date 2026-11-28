@@ -569,10 +569,11 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > **两阶段 `/state` 复用（ADR 0033，2026-11-27）**：Prepare 的 state 直接传给
 > `pull_with_state`；Finish ACK 的 state 直接传给 `members_with_state`，两阶段不再各
 > 多读一次 `/state`；仍走回滚/auth_rev/epoch 校验，不跨 client/轮次缓存 state。
-> 两阶段 SyncOnce 的 Finish 直接下发 `DevicesListed`，宿主不再补发 `ListDevices`。
+> 两阶段 SyncOnce 的 Finish 直接下发 `DevicesListed`，宿主不再补发 `ListDevices`；
+> 若成员刷新失败（`members=None`），宿主必须回退 `ListDevices`（`devices_refreshed`）。
 > **缓存/预取指标（2026-11-27）**：`PullReport` 增加 `page_prefetch_hits` /
 > `asset_prefetch_hits` / `update_prefetch_hits` / `control_cache_hits` / `token_cache_hits`；
-> 同步摘要和 `[sync] pull` 日志直接打印，用于判断连接复用/缓存是否真的生效。
+> 同步摘要和 `[sync] prepare` 日志直接打印，用于判断缓存是否真的生效；`[sync] pull` 只打印页/资产/UPDATE 预取指标。
 > **跨轮 token 缓存（ADR 0032，2026-11-26）**：app worker 复用短期设备 token；
 > 安装要求 origin/vault/device/API 一致且剩余 >60s，`/state.auth_rev` 不匹配或
 > 401/403 时清缓存重认证；TTL 用 `expires_at - server_time` 推本机 `Instant`，

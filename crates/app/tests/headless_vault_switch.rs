@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui::{px, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{px, size, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use menghunote_app::dev_sync::DevIdentityStore;
 use menghunote_app::onboarding::app_root::SettingsSection;
 use menghunote_app::onboarding::layout::{load_startup_preferences, StartupMode, VAULT_FILE_NAME};
@@ -1729,4 +1729,84 @@ async fn legacy_v2_profile_without_display_name_still_opens_main(cx: &mut TestAp
         root.update(cx, |root, cx| root.current_vault_name(cx)),
         "旧库新名"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7) 侧栏右键菜单不被底部动作行遮挡（真机反馈：菜单里的「删除」被「设置」盖住）
+// ---------------------------------------------------------------------------
+
+/// `AppRoot` 的底部动作行画在 `AppShell` 之后：菜单必须停在动作行上方，
+/// 否则视觉被盖、点击也被切换器/设置抢走。
+///
+/// 用 6 篇笔记 + 矮窗口把"最后一行 + 菜单高度"顶到动作行带内；修复前
+/// `clamp_menu_position` 只看整窗，菜单下沿会越过 `app-root-bottom-actions`。
+#[gpui::test]
+async fn sidebar_context_menu_stays_above_bottom_actions(cx: &mut TestAppContext) {
+    ensure_test_user_key();
+    let (_dir, layout) = temp_layout("menu-overlap");
+    let first = make_instance(&layout, "inst-menu", "甲库笔记");
+    // 再种 5 篇（`make_instance` 已经种了 1 篇）：让最后一行落到窗口下半区。
+    {
+        let vault = Vault::open(Path::new(&first.vault_path)).expect("打开测试库失败");
+        let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+        for index in 0..5 {
+            writer
+                .doc()
+                .create_note(&format!("笔记 {}", index + 2), 10 + index)
+                .expect("创建测试笔记失败");
+        }
+        writer
+            .commit("headless-menu-overlap")
+            .expect("提交测试笔记失败");
+    }
+    let mut profile = DevSyncProfile::default();
+    profile.upsert_active(first);
+    layout.store().save(&profile).expect("写测试公开配置失败");
+
+    let (root, cx) = open_root(cx, product_options(layout.clone()));
+    cx.run_until_parked();
+    assert_eq!(state_of(&root, cx), RootStateLabel::Main);
+
+    // 矮窗口：内容仍装得下 6 行，但菜单按旧逻辑必然伸进动作行带。
+    cx.simulate_resize(size(px(420.0), px(300.0)));
+    cx.run_until_parked();
+
+    let row = expect_bounds(cx, "tree-row-5");
+    cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    let menu = expect_bounds(cx, "context-menu");
+    let actions = expect_bounds(cx, "app-root-bottom-actions");
+    assert!(
+        menu.origin.y.as_f32() + menu.size.height.as_f32() <= actions.origin.y.as_f32() + 0.5,
+        "右键菜单下沿必须停在底部动作行上方：menu={menu:?} actions={actions:?}"
+    );
+    // 菜单项同样在带子外；点两次「删除」走完二次确认（证明点击没被按钮抢走）。
+    let delete_item = expect_bounds(cx, "menu-item-2");
+    assert!(
+        delete_item.origin.y.as_f32() + delete_item.size.height.as_f32()
+            <= actions.origin.y.as_f32() + 0.5,
+        "菜单项必须整体在动作行上方：item={delete_item:?} actions={actions:?}"
+    );
+    click(cx, "menu-item-2");
+    assert!(
+        cx.debug_bounds("context-menu").is_some(),
+        "第一次点「删除」只进入二次确认，菜单不得关闭"
+    );
+    click(cx, "menu-item-2");
+    assert!(
+        cx.debug_bounds("context-menu").is_none(),
+        "第二次点「删除」必须真的删除并关闭菜单"
+    );
+    let remaining = cx.update(|_window, app| {
+        root.read(app)
+            .main_shell()
+            .expect("Main 必须有 AppShell")
+            .read(app)
+            .sidebar_titles()
+            .len()
+    });
+    assert_eq!(remaining, 5, "删除后侧栏应剩 5 行");
 }

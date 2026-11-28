@@ -70,5 +70,6 @@ TCP+TLS 连接**（传输层固定 `Connection: close` + `read_to_end`）。一�
   `DevLocalRunner` 持有，经 `RelayContext::with_transport_pool` 注入；
 - `StdTcpTransport` 的 `clone()`（并发预取 fork）仍返回**独立空池**，避免并发退化；
 - 空闲超时从 45s 下调到 **25s**，低于常见 30s 反向代理空闲阈值；
-- 共享池不跨 origin/策略复用，切换 relay 不会串连接。
+- 共享池不跨 origin/策略复用，切换 relay 不会串连接；额外信任根的 SHA-256 也纳入 key，
+  同 origin 不同根集不能复用 TLS 连接。
 

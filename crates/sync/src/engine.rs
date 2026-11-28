@@ -769,6 +769,8 @@ pub struct SyncEngine<'a, C: RelayClient> {
     prefetch_update_budget: u64,
     /// 当前页已排队/已消费的 UPDATE 对象（去重，避免同一对象重复入队）。
     prefetch_update_ids: std::collections::HashSet<ObjectId>,
+    /// 建池/入队失败后本页不再重试，避免每个事件重复 spawn 4 个 worker。
+    prefetch_update_disabled: bool,
     /// 跨对象预取合作式取消标记（页面失败时置位，分片循环尽快退出）。
     prefetch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -863,6 +865,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             prefetch_update_cursor: 0,
             prefetch_update_budget: 0,
             prefetch_update_ids: std::collections::HashSet::new(),
+            prefetch_update_disabled: false,
             prefetch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -1579,19 +1582,30 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
     /// 只做只读下载；事件循环仍按日志顺序验签/解密/落库。消费掉一个后再次调用，
     /// 从游标继续补位，形成滚动窗口而不是只并发前 4 个。失败时该对象回退串行。
     fn prefetch_more_updates(&mut self, events: &[RelayLogEvent], received_seq: u64) {
-        // 没有任何待消费 UPDATE 的页不创建 worker 池（避免每页 4 个空线程）。
-        if !events
-            .iter()
-            .any(|event| event.kind == RelayLogKind::Update && event.relay_seq > received_seq)
-        {
+        if self.prefetch_update_disabled {
             return;
         }
         if self.prefetched_updates.is_none() {
+            if self.prefetch_update_cursor >= events.len() {
+                return;
+            }
+            // 只扫描剩余事件；无 UPDATE 时直接结束本页预取，避免每个事件重复 O(N) 扫描。
+            if !events[self.prefetch_update_cursor..]
+                .iter()
+                .any(|event| event.kind == RelayLogKind::Update && event.relay_seq > received_seq)
+            {
+                self.prefetch_update_cursor = events.len();
+                return;
+            }
             self.prefetched_updates = crate::prefetch::spawn_update_prefetch_pool(
                 self.client,
                 MAX_PREFETCH_UPDATES,
                 std::sync::Arc::clone(&self.prefetch_cancel),
             );
+            if self.prefetched_updates.is_none() {
+                self.prefetch_update_disabled = true;
+                return;
+            }
         }
         let Some(pool) = self.prefetched_updates.as_mut() else {
             return;
@@ -1607,6 +1621,11 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             let Some(object_id) = event.object_id else {
                 continue;
             };
+            // 同一页重复 object_id（异常/恶意 relay）只入队一次；重复事件仍由主线程
+            // 按 relay_seq 顺序验证。
+            if self.prefetch_update_ids.contains(&object_id) {
+                continue;
+            }
             let Ok(commit) = ObjectCommit::decode(&event.event) else {
                 continue;
             };
@@ -1624,9 +1643,13 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             {
                 continue;
             }
+            if !self.prefetch_update_ids.insert(object_id) {
+                continue;
+            }
             self.prefetch_update_budget =
                 self.prefetch_update_budget.saturating_add(commit.total_len);
-            if !pool.queue(object_id, commit.part_count) {
+            if !pool.queue(object_id, commit.part_count, commit.total_len) {
+                self.prefetch_update_disabled = true;
                 self.prefetched_updates = None;
                 break;
             }
@@ -1636,7 +1659,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
     fn take_prefetched_update(
         &mut self,
         object_id: &ObjectId,
-    ) -> Option<crate::prefetch::UpdatePrefetchResult> {
+    ) -> Option<(crate::prefetch::UpdatePrefetchResult, u64)> {
         self.prefetched_updates
             .as_mut()
             .and_then(|pool| pool.take(object_id))
@@ -1768,6 +1791,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         self.prefetch_update_cursor = 0;
         self.prefetch_update_budget = 0;
         self.prefetch_update_ids.clear();
+        self.prefetch_update_disabled = false;
         self.prefetch_page_assets(&page.events, local.received_seq);
         self.prefetch_more_updates(&page.events, local.received_seq);
 
@@ -1970,7 +1994,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             "pull",
             format!(
                 "完成：events={} stored={} skipped={} update_bytes={} asset_bytes={} pages={} \
-                 page_prefetch={} asset_prefetch={} update_prefetch={} cache_control={} cache_token={} elapsed_ms={}",
+                 page_prefetch={} asset_prefetch={} update_prefetch={} elapsed_ms={}",
                 report.events,
                 report.stored,
                 report.skipped,
@@ -1980,8 +2004,6 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                 report.page_prefetch_hits,
                 report.asset_prefetch_hits,
                 report.update_prefetch_hits,
-                report.control_cache_hits,
-                report.token_cache_hits,
                 report.elapsed_ms
             ),
         );
@@ -1989,7 +2011,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         eprintln!(
             "[sync] pull events={} stored={} skipped={} update_bytes={} asset_bytes={} \
              pages={} inbox_batch={} page_prefetch={} asset_prefetch={} update_prefetch={} \
-             cache_control={} cache_token={} elapsed_ms={}",
+             elapsed_ms={}",
             report.events,
             report.stored,
             report.skipped,
@@ -2000,8 +2022,6 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             report.page_prefetch_hits,
             report.asset_prefetch_hits,
             report.update_prefetch_hits,
-            report.control_cache_hits,
-            report.token_cache_hits,
             report.elapsed_ms
         );
         Ok(report)
@@ -2720,8 +2740,10 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             return Err(SyncError::Object("ObjectCommit 与日志事件不一致"));
         }
 
-        let (raw_parts, prefetched) = if let Some(result) = self.take_prefetched_update(&object_id)
+        let (raw_parts, prefetched) = if let Some((result, declared_len)) =
+            self.take_prefetched_update(&object_id)
         {
+            self.prefetch_update_budget = self.prefetch_update_budget.saturating_sub(declared_len);
             match result {
                 Ok(parts) => (parts, true),
                 Err(error) => {

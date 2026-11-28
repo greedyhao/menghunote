@@ -61,7 +61,7 @@ use crate::http_relay::{
 };
 use crate::http_relay::{RelayControlCache, RelayTokenCache};
 use crate::http_transport::{
-    HttpTransport, SharedTransportPool, TransportPolicy, TransportTimeouts,
+    trust_roots_hash, HttpTransport, SharedTransportPool, TransportPolicy, TransportTimeouts,
     DEFAULT_TRANSPORT_TIMEOUTS,
 };
 use crate::identity::LocalIdentityV1;
@@ -254,7 +254,11 @@ impl RelayContext {
             RelayMode::RemoteTls => TransportPolicy::production(),
             RelayMode::LocalDev => TransportPolicy::localhost_development(),
         };
-        SharedTransportPool::new(self.origin.as_str(), policy)
+        SharedTransportPool::new(
+            self.origin.as_str(),
+            policy,
+            trust_roots_hash(self.extra_trust_roots.iter().map(Vec::as_slice)),
+        )
     }
 
     /// 注入共享 transport 池；origin/策略不匹配时由 transport 忽略。

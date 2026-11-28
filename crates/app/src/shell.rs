@@ -964,7 +964,11 @@ pub struct AppShell {
     ///
     /// 那一行是**绝对定位**盖在侧栏底部的，AppShell 必须给侧栏留出这块空间：
     /// 否则侧栏的提示/导入错误文字会从两个按钮的缝隙里透出来（真机反馈）。
-    #[cfg(feature = "sync-ui")]
+    ///
+    /// 同一个值也是**右键菜单的底部禁区**（[`clamp_menu_position`] 的 `bottom_inset`）：
+    /// 菜单是 AppShell 根层浮层，而动作行画在 AppShell 之后，不夹取就会被按钮压住
+    /// （真机反馈：菜单里的「删除」被「设置」盖住、点不到）。字段本身只是布局数值，
+    /// 与同步无关，因此**不**再按 `sync-ui` 门禁。
     host_bottom_overlay_top: f32,
     /// 是否允许 `AppShell` 根视图直接处理全局快捷键（新建笔记/图谱）。
     ///
@@ -1378,8 +1382,17 @@ impl AppShell {
             &panel,
             |shell, _panel, event: &TrashEvent, cx| match event {
                 TrashEvent::Closed => shell.close_trash(cx),
-                TrashEvent::RestoreRequested { node_id, title } => {
-                    shell.restore_trashed_note(node_id.clone(), title.clone(), cx);
+                TrashEvent::RestoreRequested {
+                    node_id,
+                    title,
+                    ancestors,
+                } => {
+                    shell.restore_trashed_note(
+                        node_id.clone(),
+                        title.clone(),
+                        ancestors.clone(),
+                        cx,
+                    );
                 }
                 TrashEvent::PurgeRequested { node_id, title } => {
                     shell.purge_trashed_note(node_id.clone(), title.clone(), cx);
@@ -1407,12 +1420,21 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 恢复一行：ack 删除事件 → `refresh_tree` → 选中该节点 → 关闭覆盖层。
+    /// 恢复一行：先补回被删的祖先目录，再 ack 删除事件 → `refresh_tree` → 选中该节点
+    /// → 关闭覆盖层。
     ///
     /// - **不自动打开正文**：恢复后只选中侧栏节点；
     /// - 不移动节点：`restore_note` 只确认删除事件，原父级自动保留；
+    /// - 祖先目录：目录删除是递归软删，恢复子笔记时先把祖先目录一起 ack，内容才会
+    ///   回到原目录（否则 `list_tree` 会把"父级仍被删"的笔记按根级展示）；
     /// - 失败时把 `write_structure` 的提示写回面板 inline 错误，**保留列表**。
-    fn restore_trashed_note(&mut self, node_id: String, title: String, cx: &mut Context<Self>) {
+    fn restore_trashed_note(
+        &mut self,
+        node_id: String,
+        title: String,
+        ancestors: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         // 与 `write_structure` 同一条同步门禁：先给出针对「恢复」的明确提示，
         // 不绕过冻结去写结构。
         #[cfg(feature = "sync-ui")]
@@ -1422,8 +1444,15 @@ impl AppShell {
             self.set_trash_error(trash::RESTORE_SYNC_FROZEN_NOTICE, cx);
             return;
         }
+        let now = now_millis();
         let restored = self.write_structure("恢复笔记", |writer| {
-            let confirmed = writer.doc().restore_note(&node_id, now_millis())?;
+            // 祖先链按根 → 父顺序（`TrashRow::ancestors`），逐个 ack 即可；
+            // 同一个闭包里任一步失败都不会 `commit`，不会留下"祖先回来了、目标没回来"。
+            for ancestor in &ancestors {
+                let confirmed = writer.doc().restore_note(ancestor, now)?;
+                eprintln!("[menghunote] 恢复祖先目录删除事件 {confirmed} 条 node={ancestor}");
+            }
+            let confirmed = writer.doc().restore_note(&node_id, now)?;
             eprintln!("[menghunote] 恢复删除事件 {confirmed} 条 node={node_id}");
             Ok(node_id.clone())
         });
@@ -2261,7 +2290,6 @@ impl AppShell {
             settings_open: false,
             #[cfg(feature = "sync-ui")]
             settings_host_managed: false,
-            #[cfg(feature = "sync-ui")]
             host_bottom_overlay_top: 0.0,
             global_shortcut_direct: true,
             #[cfg(feature = "sync-ui")]
@@ -3570,13 +3598,13 @@ impl AppShell {
             self.selected_node_id = Some(entry.node_id.clone());
             cx.notify();
         }
-        // 目录 → 新建菜单；笔记 → 删除菜单（重命名等行内输入框做好再加）。
+        // 目录 → 重命名/新建两项/删除（删除 = 递归删整棵子树）；笔记 → 重命名/历史/删除。
         let viewport = window.bounds().size;
         let panel = Size {
             width: px(MENU_WIDTH),
             height: px(menu_height(entry.is_folder())),
         };
-        let origin = clamp_menu_position(position, viewport, panel);
+        let origin = clamp_menu_position(position, viewport, panel, self.host_bottom_overlay_top);
         self.menu = Some(ContextMenu {
             node_id: entry.node_id.clone(),
             title: entry.title.clone(),
@@ -3621,6 +3649,24 @@ impl AppShell {
         if let Some(active) = &self.active {
             active.view.update(cx, |_view, cx| cx.focus_self(window));
         }
+        cx.notify();
+    }
+
+    /// 宿主打开自己的覆盖层（设置 / 仓库切换 / 管理仓库）时，主动收起侧栏右键菜单。
+    ///
+    /// 为什么需要：底部动作行画在 `AppShell` 之后，点在按钮上不会经过菜单遮罩；
+    /// 菜单只在 `Esc` / 点遮罩 / 窗口失活时关闭，不主动收就会出现"设置页关掉以后
+    /// 侧栏菜单又冒出来"。
+    ///
+    /// 与 [`Self::close_menu`] 的区别：不要求 `&mut Window`，也**不**把焦点还给编辑器
+    /// （宿主覆盖层会自己接管理焦点）。
+    pub fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_none() {
+            return;
+        }
+        self.menu_delete_armed = false;
+        self.menu_opened_at = None;
+        trace_menu!("[menghunote] 菜单关闭 原因=宿主覆盖层");
         cx.notify();
     }
 
@@ -3682,8 +3728,8 @@ impl AppShell {
             MenuAction::Delete => {
                 // 两步确认：第一次点只把菜单项变红（菜单不关），再点才真删。
                 // 不设超时——菜单关闭即复位，比"几秒后自动复位"更可预期。
-                // ⚠️ 注意：结构删除目前**没有撤销**（undo 只管正文），误删无法恢复；
-                // 以后做 undo 或「最近删除」再补，在那之前这两步就是唯一防线。
+                // 结构删除没有 undo（undo 只管正文）；误删只能去回收站恢复
+                // （笔记逐条恢复；目录会随被恢复的笔记自动补回，见 `restore_trashed_note`）。
                 if !self.menu_delete_armed {
                     self.menu_delete_armed = true;
                     trace_menu!("[menghunote] 删除待确认 node={node_id}");
@@ -3696,7 +3742,11 @@ impl AppShell {
                     .find(|entry| entry.node_id == node_id)
                     .cloned()
                 {
-                    self.perform_delete(entry, cx);
+                    if entry.is_folder() {
+                        self.perform_delete_folder(entry, cx);
+                    } else {
+                        self.perform_delete_note(entry, cx);
+                    }
                     self.close_menu("菜单项-删除", window, cx);
                 }
             }
@@ -4428,19 +4478,27 @@ impl AppShell {
         self.begin_rename(node_id, title, cx);
     }
 
-    /// 真正执行删除：若删的是当前打开的笔记，**先排空关闭会话**（超时则中止删除）。
-    fn perform_delete(&mut self, entry: TreeEntry, cx: &mut Context<Self>) {
+    /// 删除结构节点前的公共准备：关画布；若活动正文落在删除范围内（自身或子树），
+    /// 先 flush 历史版本再 `drain_and_close`。
+    ///
+    /// 返回 `false` = 排空超时，**调用方必须中止删除**（与切换同一原则：没排空就不动
+    /// 数据，保留现场）。
+    fn prepare_active_for_delete(
+        &mut self,
+        in_scope: impl Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // 画布覆盖层与活动笔记绑定：删除任何节点前先丢弃（避免 stale note）。
         self.close_drawing_overlay(cx);
-        if self
+        let active_in_scope = self
             .active
             .as_ref()
-            .is_some_and(|active| active.node_id == entry.node_id)
-        {
+            .is_some_and(|active| in_scope(&active.node_id));
+        if active_in_scope {
             // 删除当前笔记前也 flush 一个历史版本（与切换/关窗同一收敛点）。
             self.flush_active_history(cx);
             let Some(active) = self.active.take() else {
-                return;
+                return true;
             };
             let report = active
                 .view
@@ -4453,12 +4511,11 @@ impl AppShell {
                 report.timed_out
             );
             if report.timed_out {
-                // 与切换同一原则：没排空就不动数据，保留现场。
                 self.active = Some(active);
                 self.notice = Some("保存未完成，稍后再删除".to_owned());
                 eprintln!("[menghunote] 保存未完成，中止删除");
                 cx.notify();
-                return;
+                return false;
             }
         }
 
@@ -4466,6 +4523,37 @@ impl AppShell {
         // 前置条件必须跟着变（否则按钮还显示可用，点了才被拒）。
         #[cfg(feature = "sync-ui")]
         self.dev_sync_push_active_document(cx);
+        true
+    }
+
+    /// 侧栏树快照里"目录 + 全部后代"（前序 DFS 的 depth 连续区间）。
+    ///
+    /// 侧栏树保证"父节点 → 全部后代"是连续区间（`tree_view::flatten_preorder`），
+    /// 所以从目录行往下收集 `depth > 目录 depth` 的行即可，不需要递归查库。
+    fn subtree_entries(&self, folder: &TreeEntry) -> Vec<TreeEntry> {
+        let Some(start) = self
+            .tree
+            .iter()
+            .position(|entry| entry.node_id == folder.node_id)
+        else {
+            return Vec::new();
+        };
+        let base_depth = self.tree[start].depth;
+        let mut out: Vec<TreeEntry> = Vec::new();
+        for entry in &self.tree[start..] {
+            if !out.is_empty() && entry.depth <= base_depth {
+                break;
+            }
+            out.push(entry.clone());
+        }
+        out
+    }
+
+    /// 真正执行删除笔记：若删的是当前打开的笔记，**先排空关闭会话**（超时则中止删除）。
+    fn perform_delete_note(&mut self, entry: TreeEntry, cx: &mut Context<Self>) {
+        if !self.prepare_active_for_delete(|id| id == entry.node_id.as_str(), cx) {
+            return;
+        }
         let deleted = self
             .write_structure("删除笔记", |writer| {
                 writer.doc().delete_note(&entry.node_id, now_millis())?;
@@ -4480,6 +4568,64 @@ impl AppShell {
             self.collapsed.remove(&entry.node_id);
             self.selected_node_id = None;
             self.notice = None;
+            self.refresh_tree();
+        }
+        cx.notify();
+    }
+
+    /// 真正执行删除文件夹：**递归软删除整棵子树**（目录 + 全部后代）。
+    ///
+    /// 为什么必须递归：只给目录写一个删除事件的话，`list_tree` 会把"父节点被删"的
+    /// 子树按根级展示（内容散到根目录），而且目录本身没有 `notes` 行、不会进回收站。
+    /// 递归删除后：侧栏整棵子树消失，后代笔记进回收站（父级路径仍显示原目录名）；
+    /// 恢复笔记时由 [`Self::restore_trashed_note`] 把被删的祖先目录一起恢复。
+    ///
+    /// 结构写入沿用 `write_structure` 的**单一持久化边界**：闭包里逐个 `delete_note`，
+    /// 任一步失败整个闭包返回 `Err`，`writer.commit` 不执行 → 不会留下半套事件。
+    fn perform_delete_folder(&mut self, entry: TreeEntry, cx: &mut Context<Self>) {
+        let subtree = self.subtree_entries(&entry);
+        if subtree.is_empty() {
+            eprintln!(
+                "[menghunote] 删除文件夹「{}」失败：侧栏里找不到 node={}",
+                entry.title, entry.node_id
+            );
+            self.notice = Some("删除失败：侧栏树里找不到该目录".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self.prepare_active_for_delete(|id| subtree.iter().any(|node| node.node_id == id), cx) {
+            return;
+        }
+        let note_count = subtree.iter().filter(|node| node.is_note()).count();
+        let now = now_millis();
+        let deleted = self
+            .write_structure("删除文件夹", |writer| {
+                for node in &subtree {
+                    writer.doc().delete_note(&node.node_id, now)?;
+                }
+                Ok(entry.node_id.clone())
+            })
+            .is_some();
+        if deleted {
+            eprintln!(
+                "[menghunote] 已删除文件夹「{}」（node={}，{} 个节点 / {} 篇笔记）",
+                entry.title,
+                entry.node_id,
+                subtree.len(),
+                note_count
+            );
+            for node in &subtree {
+                self.collapsed.remove(&node.node_id);
+            }
+            self.selected_node_id = None;
+            self.notice = Some(if note_count == 0 {
+                format!("已删除文件夹「{}」", entry.title)
+            } else {
+                format!(
+                    "已删除文件夹「{}」（{note_count} 篇笔记已移入回收站）",
+                    entry.title
+                )
+            });
             self.refresh_tree();
         }
         cx.notify();
@@ -6265,8 +6411,7 @@ impl AppShell {
     /// 宿主底部动作行的顶边距窗口底部高度（逻辑像素）；0 = 没有（直接构造 AppShell）。
     ///
     /// `AppRoot` 的 Main 把 vault 切换器 + 设置绝对定位在侧栏底部；本视图据此给
-    /// 侧栏内容留白，保证提示文字不会从按钮缝隙里透出来。
-    #[cfg(feature = "sync-ui")]
+    /// 侧栏内容留白，保证提示文字不会从按钮缝隙里透出来，并让右键菜单停在动作行上方。
     pub fn set_host_bottom_overlay_top(&mut self, top: f32, cx: &mut Context<Self>) {
         self.host_bottom_overlay_top = top.max(0.0);
         cx.notify();
@@ -6801,11 +6946,8 @@ impl AppShell {
 
         // 宿主动作行占用高度 = 动作行顶边 - 本视图自己的状态栏高度（夹到合理范围，
         // 防止宿主传错值把侧栏压没）。
-        #[cfg(feature = "sync-ui")]
         let host_bottom_inset =
             (self.host_bottom_overlay_top - STATUS_BAR_HEIGHT).clamp(0.0, 120.0);
-        #[cfg(not(feature = "sync-ui"))]
-        let host_bottom_inset = 0.0;
 
         div()
             .flex()
@@ -7071,7 +7213,8 @@ impl AppShell {
             width: px(MENU_WIDTH),
             height: px(menu_height(menu.is_folder)),
         };
-        let origin = clamp_menu_position(menu.position, viewport, panel);
+        let origin =
+            clamp_menu_position(menu.position, viewport, panel, self.host_bottom_overlay_top);
         if !self.menu_painted.replace(true) {
             trace_menu!(
                 "[menghunote] 菜单渲染 rect=({:.1},{:.1}) {:.0}x{:.0} t=+{:.1}ms",
@@ -7088,7 +7231,8 @@ impl AppShell {
         //
         // 为什么不用标题做 key：`VisualTestContext::debug_bounds` 只接受
         // `&'static str`，中文标题既不是 `'static` 也会随文案变；而渲染顺序在
-        // 每种菜单里都是固定的（目录：重命名/新建笔记/新建文件夹；笔记：重命名/删除）。
+        // 每种菜单里都是固定的（目录：重命名/新建笔记/新建文件夹/删除；
+        // 笔记：重命名/历史记录/删除）。
         // 菜单项本身不挂鼠标监听：点击由遮罩的几何命中统一处理（见 `menu_hit`），
         // selector 只是给测试读矩形用。
         let item = |slot: usize, label: &'static str, color: gpui::Rgba, action: MenuAction| {
@@ -7139,8 +7283,12 @@ impl AppShell {
                                     .map_or(0.0, |menu| menu_height(menu.is_folder))),
                             };
                             let hit = shell.menu.as_ref().and_then(|menu| {
-                                let origin =
-                                    clamp_menu_position(menu.position, window.bounds().size, panel);
+                                let origin = clamp_menu_position(
+                                    menu.position,
+                                    window.bounds().size,
+                                    panel,
+                                    shell.host_bottom_overlay_top,
+                                );
                                 menu_hit(event.position(), origin, menu.is_folder)
                                     .map(|action| (action, menu.node_id.clone()))
                             });
@@ -7203,6 +7351,13 @@ impl AppShell {
                         )
                         .child(item(0, "重命名", theme::text_color(), MenuAction::Rename))
                         .when(is_folder, |this| {
+                            // 目录：重命名 / 新建笔记 / 新建文件夹 / 删除。
+                            // 删除是**整棵子树**（两步确认），确认态把范围写进标签。
+                            let label = if self.menu_delete_armed {
+                                "确认删除文件夹"
+                            } else {
+                                "删除"
+                            };
                             this.child(item(
                                 1,
                                 "新建笔记",
@@ -7214,6 +7369,12 @@ impl AppShell {
                                 "新建文件夹",
                                 theme::text_color(),
                                 MenuAction::NewFolder,
+                            ))
+                            .child(item(
+                                3,
+                                label,
+                                theme::danger_text(),
+                                MenuAction::Delete,
                             ))
                         })
                         .when(!is_folder, |this| {
@@ -9639,7 +9800,7 @@ impl AppShell {
                         .filter(|_| snapshot.last_rotation_op == Some(op_id));
                 }
                 return match result.clone() {
-                    crate::dev_sync::OpResult::Ok { summary } => {
+                    crate::dev_sync::OpResult::Ok { summary, .. } => {
                         self.dev_sync_finish(cx, SyncOnceFinish::Ok(summary))
                     }
                     crate::dev_sync::OpResult::Failed { message } => {
@@ -10620,9 +10781,12 @@ impl AppShell {
     ) -> bool {
         let structure_refreshed =
             self.dev_sync_refresh_structure_if_needed(cx, state.structure_base_seq);
-        let (error, worker_summary) = match result {
-            crate::dev_sync::OpResult::Ok { summary } => (None, Some(summary)),
-            crate::dev_sync::OpResult::Failed { message } => (Some(message), None),
+        let (error, worker_summary, devices_refreshed) = match result {
+            crate::dev_sync::OpResult::Ok {
+                summary,
+                devices_refreshed,
+            } => (None, Some(summary), devices_refreshed),
+            crate::dev_sync::OpResult::Failed { message } => (Some(message), None, false),
         };
         let error = match (error, state.pending_error.clone()) {
             (Some(message), Some(pending)) if !message.contains(&pending) => {
@@ -10642,6 +10806,7 @@ impl AppShell {
                 worker_summary,
                 error,
                 structure_refreshed,
+                devices_refreshed,
                 ..ReportParts::default()
             }
             .report(),
@@ -10877,7 +11042,7 @@ impl AppShell {
                         .filter(|_| snapshot.last_rotation_op == Some(op_id));
                 }
                 return match result.clone() {
-                    crate::dev_sync::OpResult::Ok { summary } => {
+                    crate::dev_sync::OpResult::Ok { summary, .. } => {
                         self.dev_sync_finish(cx, SyncOnceFinish::Ok(summary))
                     }
                     crate::dev_sync::OpResult::Failed { message } => {
@@ -10948,7 +11113,10 @@ impl AppShell {
         // 旧路径不能把它当成 `Held` 目标处理。
         if state.two_phase {
             let result = match finish {
-                SyncOnceFinish::Ok(summary) => crate::dev_sync::OpResult::Ok { summary },
+                SyncOnceFinish::Ok(summary) => crate::dev_sync::OpResult::Ok {
+                    summary,
+                    devices_refreshed: false,
+                },
                 SyncOnceFinish::Failed(message) => crate::dev_sync::OpResult::Failed { message },
             };
             return self.dev_sync_deliver_two_phase_with_state(cx, state, Some(result));
@@ -11361,18 +11529,16 @@ impl AppShell {
         // 再交回调度器记账（退避/续批/状态行）；发布基线不参与。
         self.dev_sync_panel_task_state(cx, task, gate_still_held, line, Some(notice));
         self.dev_sync_auto_finish_round(&report);
-        let no_session = report.no_session;
+        let devices_refreshed = report.devices_refreshed;
         self.dev_sync_last_report = Some(report);
         // ADR 0010 切片 2a-2：同步成功后自动刷新一次设备列表（`auth_rev` 可能已被别的
         // 管理设备推进）。只置待办、由面板的 40 ms 泵在空闲时派发——不在这一帧发命令，
         // 免得和用户紧接着点的「同步」抢单操作串行位。
         if ok {
-            // 两阶段同步的 Finish 已用 ACK 的 `/state` 顺带刷新成员并下发
-            // `DevicesListed`，这里不再重复发 `ListDevices`（否则多一次 `/state`）。
-            // 无会话路径没有 Finish，仍按旧逻辑刷新。
-            let finish_refreshed_devices =
-                task == crate::dev_sync::GatedTask::SyncOnce && !no_session;
-            if !finish_refreshed_devices {
+            // 两阶段 Finish 已用 ACK 的 `/state` 顺带刷新成员并下发
+            // `DevicesListed` 时才跳过；刷新失败（members=None）或无会话路径仍补一次
+            // `ListDevices`，避免设备列表静默陈旧。
+            if !devices_refreshed {
                 if let Some(panel) = self.dev_sync.clone() {
                     panel.update(cx, |panel, _cx| panel.request_device_refresh());
                 }
@@ -11976,6 +12142,8 @@ struct ReportParts {
     opened_note: Option<String>,
     /// 轮换 / apply 的公开事实（切片 6a；其它任务为 `None`）。
     rotation: Option<crate::dev_sync::RotationFacts>,
+    /// 本次操作是否已下发最新设备列表。
+    devices_refreshed: bool,
 }
 
 #[cfg(feature = "sync-ui")]
@@ -12052,6 +12220,7 @@ impl ReportParts {
             structure_refreshed: self.structure_refreshed,
             opened_note: self.opened_note,
             rotation: self.rotation,
+            devices_refreshed: self.devices_refreshed,
             notice,
         }
     }
@@ -12370,13 +12539,17 @@ enum MenuAction {
     Delete,
 }
 
-/// 菜单项集合（纯函数）：目录 = 重命名 + 新建两项；笔记 = 重命名 + 历史记录 + 删除。
+/// 菜单项集合（纯函数）：目录 = 重命名 + 两个新建 + 删除；笔记 = 重命名 + 历史记录 + 删除。
+///
+/// 目录的「删除」是**递归删除整棵子树**（见 `perform_delete_folder`），两步确认；
+/// 顺序把破坏性动作放最后，和笔记菜单一致。
 #[must_use]
 fn menu_items(is_folder: bool) -> &'static [MenuAction] {
-    const FOLDER: [MenuAction; 3] = [
+    const FOLDER: [MenuAction; 4] = [
         MenuAction::Rename,
         MenuAction::NewNote,
         MenuAction::NewFolder,
+        MenuAction::Delete,
     ];
     const NOTE: [MenuAction; 3] = [MenuAction::Rename, MenuAction::History, MenuAction::Delete];
     if is_folder {
@@ -12530,19 +12703,27 @@ fn edge_offscreen(a: Point<Pixels>, b: Point<Pixels>, viewport: Size<Pixels>) ->
         || min_y > viewport.height.as_f32() + MARGIN
 }
 
-/// 把菜单左上角**夹进窗口内**（纯函数）：`position` 是右键点，`viewport` 是窗口
-/// 逻辑尺寸，`menu` 是菜单面板尺寸。
+/// 把菜单左上角**夹进可用区域**（纯函数）：`position` 是右键点，`viewport` 是窗口
+/// 逻辑尺寸，`menu` 是菜单面板尺寸，`bottom_inset` 是**窗口底部不可用高度**
+/// （宿主底部动作行；0 = 没有宿主）。
 ///
 /// 只做"夹取"不做翻转：菜单永远在点的右下方，贴边时往回收，保证整块可见。
+///
+/// `bottom_inset` 不是可选项：`AppRoot` 的底部动作行（vault 切换器 + 设置）画在
+/// `AppShell` 之后，菜单只要伸进那条带子就会被按钮盖住、点击也会被按钮抢走
+/// （真机反馈：文件夹菜单的「删除」点不到）。菜单的渲染位置与几何命中都必须用
+/// **同一个** origin，所以三个调用点都传同一个 inset。
 #[must_use]
 fn clamp_menu_position(
     position: Point<Pixels>,
     viewport: Size<Pixels>,
     menu: Size<Pixels>,
+    bottom_inset: f32,
 ) -> Point<Pixels> {
     const MARGIN: f32 = 4.0;
     let max_x = (viewport.width.as_f32() - menu.width.as_f32() - MARGIN).max(0.0);
-    let max_y = (viewport.height.as_f32() - menu.height.as_f32() - MARGIN).max(0.0);
+    let max_y =
+        (viewport.height.as_f32() - bottom_inset.max(0.0) - menu.height.as_f32() - MARGIN).max(0.0);
     Point {
         x: px(position.x.as_f32().clamp(0.0, max_x)),
         y: px(position.y.as_f32().clamp(0.0, max_y)),
@@ -12903,15 +13084,16 @@ mod tests {
     #[test]
     fn menu_items_depend_on_the_row_kind() {
         use super::{menu_height, menu_items, MenuAction};
-        // 目录：重命名 / 新建笔记 / 新建文件夹
+        // 目录：重命名 / 新建笔记 / 新建文件夹 / 删除（删除 = 递归删整棵子树）
         assert_eq!(
             menu_items(true),
             &[
                 MenuAction::Rename,
                 MenuAction::NewNote,
-                MenuAction::NewFolder
+                MenuAction::NewFolder,
+                MenuAction::Delete
             ],
-            "目录菜单 = 重命名 + 两个新建"
+            "目录菜单 = 重命名 + 两个新建 + 删除"
         );
         // 笔记：重命名 / 历史记录 / 删除（ADR 0024）
         assert_eq!(
@@ -12919,9 +13101,10 @@ mod tests {
             &[MenuAction::Rename, MenuAction::History, MenuAction::Delete],
             "笔记菜单 = 重命名 + 历史记录 + 删除"
         );
-        // 目录与笔记现在都是 3 项：高度相等，夹取仍按项数计算。
-        assert_eq!(menu_height(true), menu_height(false));
+        // 高度按项数计算：目录 4 项、笔记 3 项（夹取/命中都读同一个函数）。
+        assert_eq!(menu_height(true), 24.0 + 4.0 * 26.0 + 12.0);
         assert_eq!(menu_height(false), 24.0 + 3.0 * 26.0 + 12.0);
+        assert!(menu_height(true) > menu_height(false));
     }
 
     #[test]
@@ -12943,7 +13126,7 @@ mod tests {
             ),
             None
         );
-        // 目录菜单三项：重命名 / 新建笔记 / 新建文件夹
+        // 目录菜单四项：重命名 / 新建笔记 / 新建文件夹 / 删除
         assert_eq!(
             menu_hit(
                 Point {
@@ -12976,6 +13159,29 @@ mod tests {
                 true
             ),
             Some(MenuAction::NewFolder)
+        );
+        assert_eq!(
+            menu_hit(
+                Point {
+                    x: px(80.0),
+                    y: px(155.0)
+                },
+                origin,
+                true
+            ),
+            Some(MenuAction::Delete)
+        );
+        // 目录菜单外的下一条：越界
+        assert_eq!(
+            menu_hit(
+                Point {
+                    x: px(80.0),
+                    y: px(181.0)
+                },
+                origin,
+                true
+            ),
+            None
         );
         // 笔记菜单三项：重命名 / 历史记录 / 删除；再往下就出界
         assert_eq!(
@@ -13051,14 +13257,17 @@ mod tests {
             x: px(300.0),
             y: px(200.0),
         };
-        assert_eq!(super::clamp_menu_position(inside, viewport, menu), inside);
+        assert_eq!(
+            super::clamp_menu_position(inside, viewport, menu, 0.0),
+            inside
+        );
         // 贴右/贴下：往回收，保证整块可见
         let corner = Point {
             x: px(990.0),
             y: px(790.0),
         };
         assert_eq!(
-            super::clamp_menu_position(corner, viewport, menu),
+            super::clamp_menu_position(corner, viewport, menu, 0.0),
             Point {
                 x: px(1000.0 - 148.0 - 4.0),
                 y: px(800.0 - 80.0 - 4.0),
@@ -13070,7 +13279,7 @@ mod tests {
             y: px(-5.0),
         };
         assert_eq!(
-            super::clamp_menu_position(negative, viewport, menu),
+            super::clamp_menu_position(negative, viewport, menu, 0.0),
             Point {
                 x: px(0.0),
                 y: px(0.0),
@@ -13082,7 +13291,62 @@ mod tests {
             height: px(60.0),
         };
         assert_eq!(
-            super::clamp_menu_position(corner, tiny, menu),
+            super::clamp_menu_position(corner, tiny, menu, 0.0),
+            Point {
+                x: px(0.0),
+                y: px(0.0),
+            }
+        );
+    }
+
+    #[test]
+    fn menu_position_stays_above_the_host_bottom_overlay() {
+        // 生产 Main：底部动作行顶边距窗口底 62px（`SETTINGS_ENTRY_BOTTOM` +
+        // `BOTTOM_ACTIONS_ROW_HEIGHT`）；菜单下沿必须停在动作行上方（再留 4px margin），
+        // 否则会被「设置」按钮盖住、点击也被抢走（真机反馈）。
+        let viewport = Size {
+            width: px(420.0),
+            height: px(300.0),
+        };
+        // 目录菜单 4 项：24 表头 + 4*26 + 12 padding = 140。
+        let menu = Size {
+            width: px(148.0),
+            height: px(140.0),
+        };
+        let click = Point {
+            x: px(80.0),
+            y: px(280.0),
+        };
+        let origin = super::clamp_menu_position(click, viewport, menu, 62.0);
+        assert_eq!(origin.x, px(80.0), "水平方向不受底部禁区影响");
+        assert_eq!(origin.y, px(300.0 - 62.0 - 140.0 - 4.0));
+        assert!(
+            origin.y.as_f32() + menu.height.as_f32() <= 300.0 - 62.0,
+            "菜单下沿必须停在动作行顶边之上：origin={origin:?}"
+        );
+        // 没有宿主（直接构造 AppShell / headless）时与旧实现逐值一致。
+        assert_eq!(
+            super::clamp_menu_position(click, viewport, menu, 0.0),
+            Point {
+                x: px(80.0),
+                y: px(300.0 - 140.0 - 4.0),
+            }
+        );
+        // 窗口比"菜单 + 禁区"还矮：夹到 0，不出现负坐标（病态窗口，无法完全避开）。
+        let tiny = Size {
+            width: px(200.0),
+            height: px(150.0),
+        };
+        assert_eq!(
+            super::clamp_menu_position(
+                Point {
+                    x: px(-10.0),
+                    y: px(280.0),
+                },
+                tiny,
+                menu,
+                62.0
+            ),
             Point {
                 x: px(0.0),
                 y: px(0.0),

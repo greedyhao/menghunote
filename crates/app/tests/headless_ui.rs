@@ -483,15 +483,15 @@ async fn context_menu_new_note_item_creates_note(cx: &mut TestAppContext) {
     let panel = cx
         .debug_bounds("context-menu")
         .expect("右键目录行必须弹出菜单");
-    for slot in ["menu-item-0", "menu-item-1", "menu-item-2"] {
+    for slot in ["menu-item-0", "menu-item-1", "menu-item-2", "menu-item-3"] {
         assert!(
             cx.debug_bounds(slot).is_some(),
-            "目录菜单必须画出 selector={slot}（渲染顺序：重命名/新建笔记/新建文件夹）"
+            "目录菜单必须画出 selector={slot}（渲染顺序：重命名/新建笔记/新建文件夹/删除）"
         );
     }
     assert!(
-        cx.debug_bounds("menu-item-3").is_none(),
-        "目录菜单只有 3 项，不应有 menu-item-3"
+        cx.debug_bounds("menu-item-4").is_none(),
+        "目录菜单只有 4 项，不应有 menu-item-4"
     );
 
     // 2) 点「新建笔记」（渲染下标 1）：

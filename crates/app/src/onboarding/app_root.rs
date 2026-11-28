@@ -1589,6 +1589,9 @@ impl AppRoot {
         self.sync_log = None;
         // 设置页/左下角切换菜单/管理仓库三选一：打开设置时收起另外两个覆盖层。
         self.clear_vault_overlays();
+        // 底部动作行盖在 `AppShell` 之上，点「设置」不会经过侧栏菜单遮罩：主动收起，
+        // 避免设置关闭后侧栏右键菜单又冒出来。
+        self.dismiss_shell_menu(cx);
         let mut error = None;
         let profile = match self.store.load() {
             Ok(Some(profile)) => profile,
@@ -1723,6 +1726,17 @@ impl AppRoot {
         // 进入 Main 时把焦点交给 `AppShell` 的活动编辑器：Welcome 的输入框/按钮
         // 可能仍拿着焦点，否则 Ctrl+, / Ctrl+N 等宿主快捷键收不到（下一帧消费）。
         self.pending_focus_restore = true;
+    }
+
+    /// 宿主打开自己的覆盖层（设置 / 仓库切换 / 管理仓库）时，先收起 `AppShell` 的
+    /// 侧栏右键菜单。
+    ///
+    /// 为什么：底部动作行画在 `AppShell` 之后，点在按钮上不会经过菜单遮罩；菜单只在
+    /// `Esc` / 点遮罩 / 窗口失活时关闭，不主动收就会在宿主覆盖层关掉后重新冒出来。
+    fn dismiss_shell_menu(&self, cx: &mut Context<Self>) {
+        if let Some(shell) = &self.main {
+            shell.update(cx, |shell, cx| shell.dismiss_context_menu(cx));
+        }
     }
 
     /// 关闭设置面板：**不写配置**；Main 的 `AppShell`/文档状态原样保留。
@@ -2221,6 +2235,8 @@ impl AppRoot {
         self.vault_manager_open = false;
         self.vault_manager_focused_once = false;
         self.vault_manager_notice = None;
+        // 切换菜单画在动作行上方；侧栏右键菜单留着会同时叠两层菜单。
+        self.dismiss_shell_menu(cx);
         self.vault_menu_open = true;
         self.vault_menu_focused_once = false;
         cx.notify();
@@ -2265,6 +2281,8 @@ impl AppRoot {
         self.vault_menu_open = false;
         self.vault_menu_focused_once = false;
         self.vault_manager_notice = None;
+        // 侧栏右键菜单同时收起（同一块区域，避免两层浮层叠加）。
+        self.dismiss_shell_menu(cx);
         // 重新打开 = 从磁盘当前内容开始：不保留上一次未保存的重命名输入。
         self.vault_rename = None;
         match self.store.load() {

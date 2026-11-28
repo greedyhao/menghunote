@@ -836,6 +836,18 @@ impl DevLocal {
         let cache_after = client.cache_hit_totals();
         pull.control_cache_hits = cache_after.0.saturating_sub(cache_before.0);
         pull.token_cache_hits = cache_after.1.saturating_sub(cache_before.1);
+        // 指标必须在 pull 返回后打印；`pull_inner` 内部拿不到 Prepare 的整体差值。
+        crate::trace::info(
+            "prepare",
+            format!(
+                "缓存命中：control={} token={}",
+                pull.control_cache_hits, pull.token_cache_hits
+            ),
+        );
+        eprintln!(
+            "[sync] prepare cache_control={} cache_token={}",
+            pull.control_cache_hits, pull.token_cache_hits
+        );
         Ok(PrepareReport {
             encrypted,
             push,
@@ -1074,8 +1086,8 @@ impl DevLocal {
     ///
     /// 只构造一个**临时** `HttpRelayClient`（用完即丢，不缓存 token/控制链）：调用方拿到的
     /// 只有 [`MemberView`]——它不含 token/密钥，`Debug` 也只打印 id/status/fingerprint。
-    /// 缓存失效语义由 2a-1 的 [`HttpRelayClient::members`] 负责（先比对 `/state.auth_rev`
-    /// 再决定是否重新拉控制链）；每次新客户端天然读到最新的 `auth_rev`。
+    /// 用户可见的设备列表必须权威：这里走 `members_authoritative`，显式重读
+    /// `/state` + `/control`，避免 pending 邀请（不推进 control_rev/auth_rev）命中旧缓存。
     ///
     /// 失败即真实失败（relay 不可达 / 被吊销 `REVOKED` / 控制链 pin 不符），不返回旧快照。
     pub fn members<T: RelayTarget + ?Sized>(
@@ -1085,7 +1097,7 @@ impl DevLocal {
     ) -> Result<Vec<MemberView>, SyncError> {
         let context = target.relay_context(None)?;
         let mut client = context.open(vault, identity)?.into_client();
-        client.members()
+        client.members_authoritative()
     }
 
     /// ADR 0010 切片 1b + 2a-2：**移除一台设备对 relay 的访问**（不轮换密钥）。

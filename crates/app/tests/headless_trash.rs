@@ -8,7 +8,10 @@
 //! 3. 空回收站显示 `trash-empty`；
 //! 4. 恢复失败（注入结构提交失败）→ 面板保留行 + inline 错误；去掉故障后可重试成功；
 //! 5. 打开/关闭（Esc、点遮罩、关闭按钮）与焦点回归；`ribbon-trash` / `sidebar-trash`
-//!    兼容 selector 同时存在。
+//!    兼容 selector 同时存在；
+//! 6. **删除文件夹**（递归软删）：目录 + 后代从侧栏消失、只有笔记进回收站；恢复子笔记
+//!    时自动补回被删的祖先目录（笔记回到原目录，不被提到根级）；空目录删除不进回收站
+//!    （已知限制，见 `docs/notes/trash.md`）。
 //!
 //! 纪律（AGENTS.md §6）：临时目录一律建在 `CARGO_TARGET_TMPDIR` 下；不 `sleep`；
 //! 唯一的收敛点是 `run_until_parked()`。像素/DPI/真实窗口仍需 Windows 真机验收。
@@ -204,6 +207,29 @@ fn delete_note_via_menu(host: &Entity<ShellHost>, cx: &mut VisualTestContext, no
         "第一次点「删除」只进入二次确认，菜单不得关闭"
     );
     click_selector(cx, "menu-item-2");
+    assert!(
+        cx.debug_bounds("context-menu").is_none(),
+        "二次确认后菜单必须关闭"
+    );
+}
+
+/// 右键文件夹 →「删除」→二次确认「确认删除文件夹」（真实菜单几何命中路径）。
+///
+/// 目录菜单 4 项：重命名 / 新建笔记 / 新建文件夹 / 删除（删除在最后一项）。
+fn delete_folder_via_menu(host: &Entity<ShellHost>, cx: &mut VisualTestContext, node_id: &str) {
+    let row = tree_row_of(host, cx, node_id);
+    let row_selector = leak(format!("tree-row-{row}"));
+    right_click_selector(cx, row_selector);
+    assert!(
+        cx.debug_bounds("context-menu").is_some(),
+        "右键文件夹必须弹出菜单"
+    );
+    click_selector(cx, "menu-item-3");
+    assert!(
+        cx.debug_bounds("context-menu").is_some(),
+        "第一次点「删除」只进入二次确认，菜单不得关闭"
+    );
+    click_selector(cx, "menu-item-3");
     assert!(
         cx.debug_bounds("context-menu").is_none(),
         "二次确认后菜单必须关闭"
@@ -752,4 +778,151 @@ async fn trashed_notes_older_than_the_default_retention_are_purged_on_startup(
         trashed_notes(&vault).expect("读回收站失败").is_empty(),
         "自动清理后回收站必须为空"
     );
+}
+
+/// 删除文件夹 = 递归软删整棵子树：目录与后代都从侧栏消失，只有笔记进回收站；
+/// 恢复子笔记时自动补回被删的祖先目录，笔记仍回到原目录（不被提到根级）。
+#[gpui::test]
+async fn deleting_a_folder_moves_its_notes_to_trash_and_restoring_reattaches_them(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, vault) = temp_vault("folder-delete");
+    let (child, folder_id) = seed_folder_note(&vault, "项目", "子笔记", "子正文\n");
+    let root = seed_note(&vault, "根笔记", "根正文\n");
+    // 再套一层目录（项目/子目录/子笔记）：删除与恢复都要处理多层祖先链。
+    let subfolder_id = {
+        let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+        let subfolder = writer
+            .doc()
+            .create_folder("子目录", 4)
+            .expect("结构新建子目录失败");
+        writer
+            .doc()
+            .move_node(&subfolder, Some(&folder_id), 5)
+            .expect("把子目录移入项目失败");
+        writer
+            .doc()
+            .move_node(&child.node_id, Some(&subfolder), 6)
+            .expect("把子笔记移入子目录失败");
+        writer
+            .commit("headless-trash-nested-folder")
+            .expect("结构提交失败");
+        subfolder
+    };
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    // 0) 先把文件夹里的笔记打开：删除文件夹时活动正文在子树内，必须走 drain 关闭。
+    let child_row = tree_row_of(&host, cx, &child.node_id);
+    let child_row_selector = leak(format!("tree-row-{child_row}"));
+    click_selector(cx, child_row_selector);
+    assert!(
+        cx.update(|_window, app| host
+            .read(app)
+            .shell
+            .read(app)
+            .active_editor_view()
+            .is_some()),
+        "点击子笔记后必须有活动编辑器"
+    );
+
+    // 1) 删文件夹：整棵子树从侧栏消失（不是"目录没了、内容散到根级"）。
+    delete_folder_via_menu(&host, cx, &folder_id);
+    let tree = list_tree_sorted(&vault, TreeSort::NameAsc).expect("读结构树失败");
+    assert!(
+        tree.iter().all(|entry| entry.node_id != folder_id
+            && entry.node_id != subfolder_id
+            && entry.node_id != child.node_id),
+        "删除文件夹后整棵子树（含嵌套目录）都必须从侧栏消失：{tree:?}"
+    );
+    assert!(
+        tree.iter().any(|entry| entry.node_id == root.node_id),
+        "无关的根笔记不受影响"
+    );
+    assert!(
+        cx.update(|_window, app| host
+            .read(app)
+            .shell
+            .read(app)
+            .active_editor_view()
+            .is_none()),
+        "删除文件夹必须安全关闭子树内的活动正文"
+    );
+
+    // 2) 回收站：只有子笔记（目录本身不列），父级路径仍显示原目录名。
+    let trashed = trashed_notes(&vault).expect("读回收站失败");
+    assert_eq!(trashed.len(), 1, "只有笔记进回收站");
+    assert_eq!(trashed[0].note_id, child.note_id);
+    click_selector(cx, "ribbon-trash");
+    let panel = trash_panel(&host, cx);
+    assert_eq!(cx.update(|_window, app| panel.read(app).row_count()), 1);
+    assert_eq!(
+        cx.update(|_window, app| panel.read(app).row_parent_label(0).map(str::to_owned)),
+        Some("项目/子目录".to_owned()),
+        "回收站行的父级路径必须显示完整原目录路径"
+    );
+
+    // 3) 恢复子笔记：祖先目录自动补回，笔记回到原目录（不是被提到根级）。
+    click_selector(cx, trash_restore_selector(0));
+    assert!(
+        cx.debug_bounds("trash-panel").is_none(),
+        "恢复后面板必须关闭"
+    );
+    let tree = list_tree_sorted(&vault, TreeSort::NameAsc).expect("读结构树失败");
+    let folder = tree
+        .iter()
+        .find(|entry| entry.node_id == folder_id)
+        .expect("恢复子笔记必须把被删的外层目录一起恢复");
+    assert!(folder.is_folder(), "祖先节点必须仍是目录");
+    assert_eq!(folder.title, "项目");
+    let subfolder = tree
+        .iter()
+        .find(|entry| entry.node_id == subfolder_id)
+        .expect("恢复子笔记必须把被删的嵌套目录一起恢复");
+    assert!(subfolder.is_folder());
+    assert_eq!(subfolder.parent_id.as_deref(), Some(folder_id.as_str()));
+    let restored = tree
+        .iter()
+        .find(|entry| entry.node_id == child.node_id)
+        .expect("子笔记必须回到侧栏");
+    assert_eq!(
+        restored.parent_id.as_deref(),
+        Some(subfolder_id.as_str()),
+        "恢复后必须仍在原（嵌套）目录下"
+    );
+    // 正文不受结构删除/恢复影响。
+    let (body, _) = load_body_doc(&vault, &child.body_doc_id, 1, None).expect("重放正文失败");
+    assert_eq!(body.text(), "子正文\n");
+    close_shell(&host, cx);
+}
+
+/// 空文件夹删除后不进回收站（已知限制）：目录消失、回收站为空。
+/// 这条锁住语义，避免以后"顺手"把目录行塞进回收站却没定义彻底删除。
+#[gpui::test]
+async fn deleting_an_empty_folder_is_not_listed_in_trash(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("folder-empty");
+    let folder_id = {
+        let mut writer = StructureWriter::open(&vault, 1).expect("打开结构写入口失败");
+        let folder_id = writer
+            .doc()
+            .create_folder("空目录", 1)
+            .expect("结构新建文件夹失败");
+        writer
+            .commit("headless-trash-empty-folder")
+            .expect("结构提交失败");
+        folder_id
+    };
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    delete_folder_via_menu(&host, cx, &folder_id);
+    assert!(
+        list_tree_sorted(&vault, TreeSort::NameAsc)
+            .expect("读结构树失败")
+            .is_empty(),
+        "删除空目录后侧栏必须为空"
+    );
+    assert!(
+        trashed_notes(&vault).expect("读回收站失败").is_empty(),
+        "目录本身不进回收站（已知限制）"
+    );
+    close_shell(&host, cx);
 }

@@ -84,6 +84,7 @@ impl ControlledRunner {
             None => Ok(OpOutcome {
                 changed_heads: heads,
                 summary,
+                devices_refreshed: false,
             }),
         }
     }
@@ -353,7 +354,8 @@ fn progress_is_coalesced_and_completed_is_delivered() {
             op_id,
             vec!["head-7".to_owned()],
             OpResult::Ok {
-                summary: "已同步 1 个头".to_owned()
+                summary: "已同步 1 个头".to_owned(),
+                devices_refreshed: false,
             }
         ))
     );
@@ -592,7 +594,7 @@ fn deadline_keeps_the_operation_slot_until_the_real_receipt_arrives() {
             assert_eq!(*completed_op, op_id);
             assert_eq!(changed_heads, &vec!["head-late".to_owned()]);
             match result {
-                OpResult::Ok { summary } => assert!(
+                OpResult::Ok { summary, .. } => assert!(
                     summary.contains("超时后真实收尾"),
                     "迟到回执必须注明它是在超时之后到的：{summary}"
                 ),

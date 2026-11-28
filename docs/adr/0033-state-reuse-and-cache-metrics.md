@@ -46,7 +46,7 @@ App 侧两阶段 `SyncOnce` 的 Finish 直接下发 `DevicesListed`；宿主不�
 - `update_prefetch_hits`
 - `control_cache_hits` / `token_cache_hits`（Prepare 期间增量）
 
-同步摘要与 `[sync] pull` 日志直接打印，用于确认真实命中，而不是只看代码路径。
+同步摘要与 `[sync] prepare` 日志直接打印，用于确认真实命中，而不是只看代码路径。
 
 ## 明确不做的
 
@@ -59,3 +59,15 @@ App 侧两阶段 `SyncOnce` 的 Finish 直接下发 `DevicesListed`；宿主不�
 - 正常两阶段轮次从 4 次 `/state` 降到 2 次（Prepare 一次 + Finish/ACK 一次）；
 - 成员视图仍保持与 ACK 相同的 freshness；
 - 指标可直接从日志/摘要核对缓存与预取是否生效。
+
+## 评审修复（2026-11-27）
+
+- `prefetch_more_updates` 的判重补齐：`prefetch_update_ids`
+  真正 `insert`；`UpdatePrefetchPool::queue` 对重复 `object_id` 直接返回成功，不覆盖
+  receiver、不增加 `in_flight`（回归：`duplicate_update_queue_does_not_leak_in_flight_slot`）。
+- `/state` 指标不再在 `pull_inner` 内打印（那时缓存差值尚未回填），改到 `sync_prepare`
+  的 `[sync] prepare` 汇总；`[sync] pull` 只保留页/资产/UPDATE 预取指标。
+- `OpOutcome` / `OpResult` / `SyncOnceReport` 增加 `devices_refreshed`；Finish 成员刷新失败
+  （`FinishReport.members = None`）时宿主自动回退 `ListDevices`，不再静默陈旧。
+- 用户触发的 `members()`（设备列表刷新）不再走缓存命中：pending 邀请不推进
+  `control_rev/auth_rev`，只比对 `/state` 会返回旧缓存；显式刷新走 `members_authoritative()`，一律重新读 `/state` + `/control`。跨轮缓存仍只服务同步路径的 `members_with_state`。

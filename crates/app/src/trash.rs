@@ -37,7 +37,9 @@
 //!
 //! ## 已知限制
 //!
-//! - 目录删除不在本切片范围（当前删除入口只对笔记开放）；
+//! - 回收站只列**笔记**：目录删除是递归软删（目录 + 后代都写删除事件），目录本身
+//!   不进列表、也没有目录级「彻底删除」；恢复子笔记时会自动补回被删的祖先目录
+//!   （见 [`TrashRow::ancestors`]），空目录删除暂不可恢复；
 //! - 父级在 `tree` 投影里缺失时路径回退显示「根目录」（投影一致时不会发生；
 //!   含已删除的父级仍能解析出路径）；
 //! - 像素/DPI/真实窗口观感仍需 Windows 真机验收（headless 只证明状态与命中）。
@@ -97,6 +99,11 @@ pub struct TrashRow {
     pub updated_at: i64,
     /// 父级路径（`文件夹/子文件夹`；根级为 [`ROOT_LABEL`]）。
     pub parent_label: String,
+    /// 恢复本行时需要**一并恢复的已删祖先目录**（根 → 父顺序）。
+    ///
+    /// 目录删除是递归软删（目录 + 后代都写删除事件）；恢复子笔记时先 ack 这些祖先
+    /// 目录的删除事件，内容才能回到原目录，而不是被 `list_tree` 当根级展示。
+    pub ancestors: Vec<String>,
 }
 
 /// 覆盖层事件：宿主负责真正恢复/关闭。
@@ -110,6 +117,8 @@ pub enum TrashEvent {
         node_id: String,
         /// 行的标题（日志/提示用）。
         title: String,
+        /// 需要一并恢复的已删祖先目录（根 → 父；空 = 根级）。
+        ancestors: Vec<String>,
     },
     /// 用户二次确认了「彻底删除」。
     PurgeRequested {
@@ -228,6 +237,7 @@ impl TrashPanel {
         cx.emit(TrashEvent::RestoreRequested {
             node_id: row.node_id,
             title: row.title,
+            ancestors: row.ancestors,
         });
         cx.stop_propagation();
     }
@@ -520,6 +530,11 @@ struct TreePathRow {
     node_id: String,
     parent_id: Option<String>,
     title: String,
+    /// 该节点是否仍处于删除态（`tree.deleted = 1`）。
+    ///
+    /// 恢复子笔记时只恢复**已删**的祖先；对本来没删的祖先调 `restore_note` 会 ack
+    /// 它历史上的删除事件（语义是"确认当前已观察到的全部事件"），不是我们要的副作用。
+    deleted: bool,
 }
 
 /// 删除列表 + 父级路径快照（只读投影）。
@@ -541,7 +556,10 @@ pub fn load_rows(vault: &Vault) -> Result<Vec<TrashRow>, String> {
 /// 一次扫描 `tree` 投影：`note_id → node_id` + 全量路径行（含已删除的父级）。
 fn load_tree_index(vault: &Vault) -> Result<(HashMap<String, String>, Vec<TreePathRow>), String> {
     let rows = vault
-        .query("SELECT node_id, parent_id, title, note_id FROM tree", &[])
+        .query(
+            "SELECT node_id, parent_id, title, note_id, deleted FROM tree",
+            &[],
+        )
         .map_err(|error| error.to_string())?;
     let mut node_ids = HashMap::with_capacity(rows.len());
     let mut tree = Vec::with_capacity(rows.len());
@@ -562,10 +580,15 @@ fn load_tree_index(vault: &Vault) -> Result<(HashMap<String, String>, Vec<TreePa
         if let Some(Value::Text(note_id)) = row.get(3) {
             node_ids.insert(note_id.clone(), node_id.clone());
         }
+        let deleted = match row.get(4) {
+            Some(Value::Integer(flag)) => *flag != 0,
+            other => return Err(format!("tree.deleted 读回异常：{other:?}")),
+        };
         tree.push(TreePathRow {
             node_id,
             parent_id,
             title,
+            deleted,
         });
     }
     Ok((node_ids, tree))
@@ -576,14 +599,45 @@ fn row_from_note(
     node_ids: &HashMap<String, String>,
     tree: &[TreePathRow],
 ) -> TrashRow {
+    let parent_label = parent_label(note.parent_id.as_deref(), tree);
+    let ancestors = deleted_ancestors(note.parent_id.as_deref(), tree);
     TrashRow {
-        parent_label: parent_label(note.parent_id.as_deref(), tree),
+        parent_label,
+        ancestors,
         // 投影一致时必然存在；缺失时保留列表（恢复会走失败提示，不静默丢行）。
         node_id: node_ids.get(&note.note_id).cloned().unwrap_or_default(),
         note_id: note.note_id,
         title: note.title,
         updated_at: note.updated_at,
     }
+}
+
+/// 沿 `parent_id` 上溯，收集链上**连续处于删除态**的祖先（根 → 父顺序）。
+///
+/// 只走到第一个"未删除"的祖先为止：再往上就属于可见的父级链，恢复本文笔记不需要
+/// （也不应该）把更上面的历史删除节点一起唤醒。恢复一个本来没删的祖先会 ack 它
+/// 历史上的删除事件，那不是"恢复这篇笔记"该有的副作用。
+/// 上界 64 层与 [`parent_label`] 一致（防脏数据成环）。
+fn deleted_ancestors(parent_id: Option<&str>, tree: &[TreePathRow]) -> Vec<String> {
+    let by_id: HashMap<&str, &TreePathRow> =
+        tree.iter().map(|row| (row.node_id.as_str(), row)).collect();
+    let mut ancestors = Vec::new();
+    let mut cursor = parent_id;
+    for _ in 0..64 {
+        let Some(id) = cursor else {
+            break;
+        };
+        let Some(row) = by_id.get(id) else {
+            break;
+        };
+        if !row.deleted {
+            break;
+        }
+        ancestors.push(row.node_id.clone());
+        cursor = row.parent_id.as_deref();
+    }
+    ancestors.reverse();
+    ancestors
 }
 
 /// 父节点 ID → 展示路径（`文件夹/子文件夹`；根级/缺失父级 → [`ROOT_LABEL`]）。
@@ -626,13 +680,21 @@ fn format_updated_at(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_updated_at, parent_label, TreePathRow, ROOT_LABEL};
+    use super::{deleted_ancestors, format_updated_at, parent_label, TreePathRow, ROOT_LABEL};
 
     fn entry(node_id: &str, title: &str, parent_id: Option<&str>) -> TreePathRow {
         TreePathRow {
             node_id: node_id.to_owned(),
             parent_id: parent_id.map(str::to_owned),
             title: title.to_owned(),
+            deleted: false,
+        }
+    }
+
+    fn deleted_entry(node_id: &str, title: &str, parent_id: Option<&str>) -> TreePathRow {
+        TreePathRow {
+            deleted: true,
+            ..entry(node_id, title, parent_id)
         }
     }
 
@@ -656,6 +718,27 @@ mod tests {
         ];
         assert_eq!(parent_label(Some("a"), &tree), "A");
         assert_eq!(parent_label(Some("c"), &tree), "A/B/C");
+    }
+
+    #[test]
+    fn deleted_ancestors_are_collected_root_to_parent() {
+        let tree = [
+            deleted_entry("a", "A", None),
+            entry("b", "B", Some("a")),
+            deleted_entry("c", "C", Some("b")),
+            deleted_entry("d", "D", Some("c")),
+            entry("e", "E", Some("d")),
+            entry("f", "F", Some("e")),
+        ];
+        // 笔记的父级是 d（已删）→ c（已删）→ b（未删，停）；按根 → 父排序。
+        assert_eq!(deleted_ancestors(Some("d"), &tree), vec!["c", "d"]);
+        // 父级本身没删：不恢复任何祖先（对没删的节点 ack 会误伤它的历史删除事件）。
+        assert!(deleted_ancestors(Some("b"), &tree).is_empty());
+        // 父级只是"祖先里有删除"，但本身可见：同样不动更上面的节点。
+        assert_eq!(deleted_ancestors(Some("f"), &tree), Vec::<String>::new());
+        // 根级 / 父级缺失。
+        assert!(deleted_ancestors(None, &tree).is_empty());
+        assert!(deleted_ancestors(Some("missing"), &tree).is_empty());
     }
 
     #[test]

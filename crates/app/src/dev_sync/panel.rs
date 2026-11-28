@@ -249,7 +249,7 @@ fn revoked_notice(target: &DeviceId, result: &OpResult) -> String {
     match result {
         // `auth_rev` 只在**真变化**时推进（重复移除返回 `changed=false`）：不能一律
         // 宣称"认证已刷新"，否则就是谎报（ADR 0010 幂等语义）。
-        OpResult::Ok { summary } if summary.contains(REVOKE_UNCHANGED_MARKER) => {
+        OpResult::Ok { summary, .. } if summary.contains(REVOKE_UNCHANGED_MARKER) => {
             format!("已移除 {short}（仅断访问）；此前已撤销，认证未再次推进")
         }
         OpResult::Ok { .. } => {
@@ -2045,6 +2045,7 @@ mod tests {
             &target,
             &OpResult::Ok {
                 summary: "已移除 abababab（仅断访问；auth_rev 7）".to_owned(),
+                devices_refreshed: true,
             },
         );
         assert!(notice.contains("已移除 abababab"), "{notice}");
@@ -2055,6 +2056,7 @@ mod tests {
             &target,
             &OpResult::Ok {
                 summary: format!("abababab 此前已是 revoked（{}）", REVOKE_UNCHANGED_MARKER),
+                devices_refreshed: true,
             },
         );
         assert!(repeat.contains("仅断访问"), "{repeat}");
