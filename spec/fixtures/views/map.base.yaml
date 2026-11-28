@@ -1,0 +1,13 @@
+# fixture: map 视图（官方引入 1.10，需 Maps 插件；v1 不做但空态不崩）
+# 处置: RECORDED_DEGRADATION（SPEC_LOCK §4）；保留配置、空态、不崩。
+views:
+  - type: map
+    name: "Places"
+    availability: v1-not-planned
+    groupBy:
+      property: note.country
+      direction: ASC
+    order:
+      - file.name
+      - note.lat
+      - note.lng

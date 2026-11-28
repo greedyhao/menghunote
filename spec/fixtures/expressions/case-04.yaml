@@ -1,0 +1,7 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-04
+source: 'tasks.map(value.asFile().properties.hours).reduce(acc + value, 0)'
+expected_ast: AST_OK
+expected_eval: EVAL_MOCK
+point: 嵌套 thunk + 作用域环境（核心）；U-05 / U-11 错误态，mock 不作结论
+sign: SIGNED

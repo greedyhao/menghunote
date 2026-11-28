@@ -1,0 +1,8 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-07
+source: '(123).toString()'
+expected_ast: AST_OK
+expected_eval: EVAL_VERIFIED
+expected_value: '"123"'
+point: 接收者是 Lit（字面量方法调用）
+sign: SIGNED

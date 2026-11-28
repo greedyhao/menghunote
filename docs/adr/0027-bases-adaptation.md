@@ -1,0 +1,367 @@
+# ADR 0027 — Bases 适配：数据真源与表达式引擎（v1 基线）
+
+- 状态：**已决，待实现**（2026-11-22；用户裁定「不等 M0，先转 ADR」）
+- 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
+- 关联：[ADR 0001](0001-storage-format.md)（SQLite 单库真源 / Markdown 单向导出）、
+  [ADR 0002](0002-editor-core.md)（正文与会话）、[ADR 0005](0005-search-index.md)（全文索引）、
+  [ADR 0019](0019-markdown-parser-and-assets.md)（Markdown parser / 链接物化）、`AGENTS.md` §1 / §3.1 / §5
+- 前身：[`docs/outdated/bases-adaptation-plan.md`](../outdated/bases-adaptation-plan.md)
+  （2026-11-21 裁决 + 2026-11-22 评审修订草案，结论已全部并入本文，归档后仅作追溯）
+- **本 ADR 是 Bases v1 的唯一权威依据**；草案、评审原文与未签字快照均不作为状态依据（`AGENTS.md` §3.1）。
+
+> ⚠️ **规范核对（M0）尚未执行**。候选锚点 Obsidian 1.15.1 / 2026-11-12 只是现场查询候选，
+> 不沿用任何转述。M0 必须从应用 About 页 / 官方 release notes 现场核实并写入 `spec/SPEC_LOCK.md`，
+> 再对函数表与类型表逐条签字。本文标 `[UNVERIFIED]` 的项**不是结论**，不得据此实现。
+>
+> 本文**不含工期承诺**：§8 的 M0–M6 只是阶段编号与依赖顺序。
+
+---
+
+## 1. 背景
+
+本应用要为 Obsidian Bases 的 `.base` 文件提供读取、渲染与单元格编辑。既有事实：
+
+- 持久化真源是 **SQLite 单库（WAL）**，Markdown 只做单向导出，不做外部编辑、不监听文件（ADR 0001）；
+- `notes` / `tree` / `links` / `tags` 已有物化，`links` 当前只有 `kind='wiki'`，frontmatter 无结构化物化；
+- 当前 `crates/app/src/export.rs` 固定导出 `<标题>.md`，`Books.base` 会变成 `Books.base.md`，Obsidian 不认；
+- 仓库**没有 Bases 代码**，本 ADR 只冻结设计边界，不代表已实现。
+
+2026-11-22 外部评审发现：草案的 §3.3 / §3.4 是按「自由函数 + 属性路径」想象写的，
+与线上真实规范（方法链 + 延迟求值 + 跨笔记 rollup）有实质缺口，另有三个未覆盖场景。
+本 ADR 一并冻结这些修正，避免 M0 探针阶段撞墙。
+
+## 2. 选项
+
+- **A. `.base` 本体**
+  - A1 独立配置文件 + 文件 watcher：与 ADR 0001「单库真源、不监听文件」冲突，同步/版本/冲突要另做一套。
+  - **A2 库内普通文档**：body 存 YAML 文本，随库同步、版本、搜索。→ **选 A2**。
+- **B. 行数据**
+  - B1 新建 `bases-index` 或扫文件系统：第二份索引，失效与一致性成本高。
+  - **B2 查 storage 现有物化 + storage 变更事件驱动**。→ **选 B2**。
+- **C. `.base` 配置写回**
+  - C1 可视化编辑 + 格式保留写回：要处理注释、引号风格、YAML 锚点/别名/重复键，且会重写用户手改的 YAML。
+  - **C2 v1 只读渲染，切源码模式手改，走普通文档保存**。→ **选 C2**（本次最大降险动作，不重开）。
+- **D. 单元格写回**
+  - D1 属性面板整段重写 frontmatter → 丢用户注释/引号，只作已知差异。
+  - **D2 目标笔记文本区间替换** → **选 D2**。
+  - D3 只读 → 失去 Bases 核心双向价值，仅作缩范围备选，不推荐。
+- **E. 表达式引擎**（评审后修订）
+  - E1 `Call(FuncName, Vec<Expr>)` + `Prop(PropPath)`：表示不了 `(price / age).toFixed(2)`、
+    `list(project)[0].asFile().properties.status`、`tasks.map(...).reduce(acc + value, 0)`；
+    而 M0 探针 `file.hasTag("a")` 本身就是方法调用，**第一阶段就会撞墙**。
+  - **E2 postfix 链 + thunk 参数 + 作用域环境**。→ **选 E2**。
+- **F. rollup**
+  - F1 后置：任务/项目类 base 大面积失效，等于「既承诺又不补」。
+  - **F2 v1 纳入，求值上下文支持跨行随机访问**。→ **选 F2**。
+- **G. `.base` 自身是否作为行**
+  - G1 跟随 Obsidian（`.base` 会出现在结果里）：本应用 `.base` 正文是 YAML，
+    `[[x]]` / `#tag` 会产出幻影链接与标签，全文搜索会命中 filter 文本。
+  - **G2 主动排除并列为已知差异**。→ **选 G2**。
+
+## 3. 结论
+
+### 3.1 核心边界（不可破）
+
+1. `.base` 不是第二套文件真源；它是库内文档。
+2. 行数据来自 storage 物化表，不另建 `bases-index`，不引入 `notify`。
+3. Obsidian 直接打开的前提是磁盘存在 `.base` 文件；本应用通过**导入/导出**提供，不做实时文件监听。
+4. UI 不解析表达式；`bases-core` 零 UI / 零 IO，输入是「`.base` 文本 + 一组 `NoteRecord` + 注入的求值上下文」。
+5. `.base` 不写回配置，单元格只写目标笔记；两件事的测试与风险分开。
+6. 求值上下文允许**跨行随机访问**调用方提供的 `NoteRecord`，但 core 仍不碰文件系统。
+7. 单格求值失败 → 该格错误态，不冒泡成整表崩溃。
+
+三层：`bases-ui`（gpui-kit 0.10.0）/ `bases-query`（只读查询层）/ `bases-core`（语义、词法、语法、AST、求值、类型、函数表、依赖图、资源上限）。
+
+### 3.2 文档类型契约、行源与互操作
+
+唯一判定入口是纯函数 `doc_kind(title) -> DocKind`，`title.ends_with(".base")` 且大小写敏感；
+`.base.md` 是普通笔记，不做隐式转换。数据层与 UI 都调它，UI 不得自行猜。
+
+- **行源硬规则**：`doc_kind == Base` 默认**不进入行源**，其正文**不参与**
+  `file.links` / `file.embeds` / `file.tags` / 反向链接的物化。
+  这是**主动的产品决策，不是与 Obsidian 对齐**（见 §5.2），必须进已知差异清单。
+- `.base` 正文仍纳入全文索引（原裁决保留）；「filter 文本会被搜到」是已知差异，
+  是否连全文索引一起排除列为 §6 未决。
+- 打开 YAML 解析失败 → 源码视图 + 错误提示，不丢内容；视图 ⇄ 源码双向切换。
+- **导出**：`doc_kind == Base` 时文件名保留 `.base`，内容写 body YAML，不追加 `.md`。
+- **导入**：文件选择/拖入 `.base` → 新建标题为 `*.base` 的文档；重名生成 `Books (2).base`，不覆盖。
+
+### 3.3 值类型
+
+```rust
+enum Value {
+    Null, Bool(bool), Number(f64), Str(String),
+    Date(DateOnly), DateTime(DateTime<FixedOffset>), Duration(DurationValue),
+    List(Vec<Value>),
+    Object(BTreeMap<String, Value>),           // obj["k"] / obj.k / file.properties
+    Link(LinkRef), File(FileRef), Url(UrlRef),
+    Regex(RegexValue),                         // /abc/g；词法需消歧「/」是除号还是正则
+    Html(HtmlValue), Image(ImageRef), Icon(IconRef), // 渲染值
+    Unknown,
+}
+```
+
+`[线上已核实]` Functions 页按 Any / Date / String / Number / List / Link / URL / File / Object /
+Regular expression 分组；`duration()` / `html()` / `image()` / `icon()` 分别返回对应值类型。
+`Object` 是 `obj["k"]`、`file.properties` 与 `file.properties.isEmpty()` 的前提。
+`Html` / `Image` / `Icon` 参与 `==` / 比较 / 排序的规则 `[UNVERIFIED]`，未确认前按 `Unknown` 错误态。
+
+语义表需补 `file.properties`（Object，全量 frontmatter）与 `file.file`（File 对象）。
+`file.basename` **不在**官方 File properties 表中，`[UNVERIFIED]`，见 §5.2。
+
+### 3.4 表达式 AST：postfix 链 + thunk
+
+真实 Bases 是「方法链 + 延迟求值 + 跨笔记 rollup」的语言。`[线上已核实]` 官方例式：
+`(price / age).toFixed(2)`、`list(project)[0].asFile().properties.status`、
+`tasks.map(value.asFile().properties.hours).reduce(acc + value, 0)`、
+`tasks.filter(value.asFile().properties.status != "Done").length`、
+`values.mean().round(3)`、`(123).toString()`、`"a:b:c:d".replace(/:/g, "-")`。
+
+```rust
+enum Expr {
+    Lit(Lit),                              // 含 Regex 字面量
+    Ident(ScopedName),                     // note.x / file.name / formula.y / this.z
+                                           // 以及 thunk 内的 value / index / acc / values
+    List(Vec<Expr>),
+    Object(Vec<(String, Expr)>),           // [UNVERIFIED] 对象字面量形态
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Member(Box<Expr>, String),             // 任意 Expr 上的 .name
+    Index(Box<Expr>, Box<Expr>),           // 任意 Expr 上的 [expr]，含 note["price"]
+    Method(Box<Expr>, String, Vec<Arg>),   // 任意 Expr 上的 .name(args)
+    Call(FuncName, Vec<Arg>),              // 全局函数 if()/file()/list()/image()/...
+}
+
+enum Arg { Eager(Box<Expr>), Thunk(Box<Expr>) }
+```
+
+1. `Member` / `Index` / `Method` 的接收者是任意 `Expr`，链可任意长；`PropPath` 不再是独立节点。
+   方法调用按接收值的运行时类型分派（Functions 页 "Bases functions follow JavaScript behavior"）。
+2. `filter` / `map` / `reduce` 的参数走 `Arg::Thunk`。`[线上已核实]`
+   `list.filter(value: Boolean): list` 明载 `value` / `index` 隐式绑定；求值器提供**作用域环境**，
+   thunk 每次在子环境求值，而非先算出值再传入。
+   `[UNVERIFIED]`：`reduce` 的 `acc` 初值/绑定顺序、嵌套 thunk 遮蔽规则、`if()` 是否短路。
+3. 自定义 summary 的 `values` 是**绑定名**，绑定为「结果集中该列全部值组成的 List」；
+   `values.filter(...)` / `values.mean()` 走同一套方法链，`filter` 参数仍按元素延迟求值。
+4. 词法：`/` 既作除号又作正则定界符，按**前一个 token 是否处于表达式起始可接受位置**消歧；
+   正则体内部不做表达式解析。
+5. **函数表以应用内探针为准**：`values.mean()` 出现在 syntax 示例，但 Functions 页 List type
+   未列 `mean()`，官方文档自相矛盾。M0 逐条探针（名称 / 参数 / 返回类型 / 边界行为），
+   未核实标 `UNVERIFIED` → 该格错误态，不猜。
+
+### 3.5 filters
+
+- `[线上已核实]` 全局 `filters` 与 view `filters` "will be concatenated with an `AND`"。
+- `[线上已核实]` 允许「单条 string」或「递归 filter object」两形态；object
+  "may contain one of `and`, `or`, or `not`"，值为异构列表；`not` = "None of the following are true"。
+- **顶层裸列表**：官方未载明，「默认按 and」是超出文档的假设 → `[UNVERIFIED]`，
+  确认前不静默按 and 处理，进错误态或明确警告。
+- **互斥处理取宽松**：`and` / `or` / `not` 并存时，v1 默认**取其一 + 警告 + 源码位置提示**
+  （Obsidian 容忍度未核实，严格拒绝可能打不开真实文件）；是否改严格拒绝列为 §6 未决。
+
+### 3.6 公式依赖与跨笔记失效图
+
+解析 `formula.*` 引用 → 拓扑排序 → 循环明确报错不进入求值 → 单公式错误只影响该列/该格。
+rollup 把依赖图从「公式 → 公式」扩成「公式 → 文件引用」：
+
+- `A` 行公式读 `B` 的 frontmatter，`B` 改变要失效 `A`，失效图**跨笔记**；
+- 除公式环外还要检测 `A → B → A` 的 `properties` / `asFile()` 引用环；
+- 依赖图是 §3.8 按行脏标记与缓存设计的输入，不是「补个函数」。
+
+### 3.7 写回：两个目标
+
+| | 目标 1：`.base` 文件本体 | 目标 2：单元格 → 目标笔记 frontmatter |
+|---|---|---|
+| 改什么 | `filters` / `sort` / `order` / `groupBy` / `formulas` / `properties` | 被查询那篇笔记的某个属性 |
+| 谁触发 | 用户改 Base 配置 | 用户点表格单元格编辑 |
+| 丢失风险 | `.base` 自身的注释/引号/锚点 | **目标笔记** frontmatter 的注释/引号 |
+| v1 是否必须 | **否**：默认只读渲染 + 源码模式手改 | **是**：Bases 的核心交互 |
+
+**目标 1 定稿**：不做可视化编辑，因此 `.base` 只需**读**，不需要格式保留写回实现；
+锚点/别名/重复键降级为「源码编辑器里用户自理」。
+
+**目标 2 定稿**：只写目标笔记 frontmatter，采用**文本区间替换**；验收对**被编辑的那篇笔记**
+做文本 diff —— 除目标值区间外逐字节一致、注释数量与内容不变、引号风格/空行/未知字段不变、
+新增键追加在 mapping 末尾。四个前置场景必须一起设计：
+
+| 场景 | v1 规则 |
+|---|---|
+| **并发** | body 是协同文本，「读文本 → 算区间 → 替换」之间远端合并会让偏移漂移。用 `body_seq` **乐观校验**，失败则重算区间后重试（CRDT 锚定区间列为备选），定义重试上限与冲突提示 |
+| **无 frontmatter / 非法 / flow-style** | **收窄**：仅「块式 mapping 且能唯一定位目标键」允许编辑；`--- {a: 1} ---`、解析失败、无 frontmatter 一律该格**只读 + 提示**；自动插入 frontmatter 段不进 v1 |
+| **可编辑列白名单** | 只有**目标笔记 frontmatter 直连属性**可编辑；`file.*`、`formula.*`、合并后的 `file.tags`、rollup 结果一律只读（「写哪」有歧义） |
+| **round-trip** | 编辑后重新解析，**值类型必须不变**；日期 / 列表 / 布尔 / 多行串的 YAML 形态逐条进测试轨道② |
+
+### 3.8 求值上下文、注入与重算
+
+- 上下文 = 全量 `NoteRecord` 的**随机访问视图**（按 path / `Link` 解析，由 `bases-query` 备好传入）
+  + `Clock` + `This` + **`Rng`** + 资源预算。`[线上已核实]` `this` 三种上下文：主视图 = base 文件自身、
+  嵌入 = 宿主文件、侧栏 = 活动文件；`random()` 每次加载视图刷新、切换视图也变，必须注入才能写可复现 fixture。
+- **rollup 刷新语义由本应用定义**：`[线上已核实]` 官方标注 `file.backlinks` 与 `file.properties`
+  "Does not automatically refresh results when the vault is changed"，Formulas 页也写「只编辑被链接笔记时
+  可能要重开 base 才更新」。v1 定为：行所属笔记变更 → 立即失效该行；被链接笔记变更 →
+  按 §3.6 依赖图失效引用它的行；`file.backlinks` 在大库性能重，单独给预算与提示。
+  是否复刻 Obsidian「仅重开才刷新」列为 §6 未决。
+- **事件与重算**：storage 变更事件**合并 / 去抖**，按**行脏标记**重算，明确「哪些事件让哪些行、
+  哪些列失效」，否则打字触发重算风暴。
+- **资源预算**：YAML 深度 / AST 深度 / 列表长度 / 求值规模，外加**正则时间与回溯预算**
+  （Regexp 已在规范内）与**跨笔记 lookup 防环**。资源上限解决「不挂死」，**不等于性能**。
+
+### 3.9 视图与配置只读 UX
+
+`[线上已核实]` Views 布局：table 1.9、cards 1.9、list 1.10、**Kanban 1.14（核心视图）**、
+map 1.10（需 Maps 插件）；syntax 页 `groupOrder` 的官方示例本身就是 `type: kanban`。
+因此「未知 type 给空态」会被高频触发。
+
+- 未知 / 未实现 type **保留配置、不崩**；kanban 是否用 table 等价渲染列为 §6 未决。
+- v1 不写回配置，表头排序 / 列宽列序必须在**会话级临时态**与**禁用并提示**之间定一个（§6）；
+  「视图调整不持久化」进已知差异清单。
+- 非目标措辞明确为 `![[File.base]]`、`![[File.base#View]]` 与 language 为 `base` 的 code block。
+
+### 3.10 v1 范围与已知差异
+
+**纳入**：读 `.base` 与 table/cards/list；filters；formulas + 循环/引用环检测；postfix AST + thunk；
+rollup；补齐值类型；properties/displayName；summaries；groupBy/groupOrder/order/sort/limit；
+`this`；单元格区间替换（含四前置场景）；行源排除与物化规则；未知项错误降级；资源上限与预算；
+Clock/This/Rng 注入；事件去抖与按行脏标记；导入/导出 + 源码模式；`doc_kind`；发布门禁级性能 smoke。
+
+**不做**：`.base` 配置可视化编辑/格式化；map / 插件视图、看板拖拽；跨库/远程库；
+Dataview 内联字段；锚点/别名编辑；文件 watcher；嵌入 base；非块式 frontmatter 的自动插入修复；
+属性类型注册表（`types.json`）导入。
+
+**已知差异清单（发布必须附）**：`file.ctime/mtime/size` 为库内文档时间/正文字节；`.base` 行源排除；
+`.base` 正文进全文索引；属性类型注册表导致的类型推断差异（`pages: "123"` 在 Obsidian 按注册表是
+number，本应用推断为 string，排序/比较/汇总结果静默不同）；`file.backlinks` / rollup 刷新语义；
+视图调整不持久化；flow-style frontmatter 只读；map / 插件视图缺失。
+**不能宣称「规范覆盖仅剩 map」** —— Kanban 已是核心视图。
+
+### 3.11 规范基线机制
+
+M0 现场核实版本与发布日期 → 写入 `spec/SPEC_LOCK.md` + 本地存档 `spec/snapshot/`
+（`obsidian-help` commit 只作增强，不是依赖；存档前查 license 兼容性）。
+函数表 / 类型表以**应用内探针**逐条签字，未核实标 `UNVERIFIED` 并走错误态。
+v1 **只承诺锁定快照**；后续 drift 复查产生的新差异进差异清单，不悄悄改承诺。
+
+## 4. 后果
+
+**正面**：core 零 IO 使语义层可纯函数测试；砍掉 `.base` 配置写回把 YAML 格式保留的整个风险面归零；
+postfix 链 + thunk 在动工前对齐真实规范，避免 M0 探针即返工；写回拆两个目标后风险与测试各自独立。
+
+**代价与风险**：rollup 让求值上下文、缓存与失效图从「逐行独立」变成「跨笔记图」，是本 ADR 最重的复杂度；
+`.base` 行源排除是与 Obsidian 的**永久行为差异**；属性类型注册表差异会让排序/汇总静默不一致；
+未知函数与 `UNVERIFIED` 项在真实社区 `.base` 上会产生较多错误态，需要差异清单兜底。
+
+**不可逆点**：`.base` 作为库内文档与 `doc_kind` 判定一旦写入用户数据，改回「文件真源」需要迁移；
+单元格写回直接改用户 frontmatter 文本，区间算错会丢内容。
+
+**回滚**：v1 实现前可退回「只读渲染、单元格只读」；已有用户数据后只能靠区间替换 + 字节 diff +
+`body_seq` 乐观校验兜底，不能靠整段重写修复。
+
+## 5. 评审结论并入（2026-11-22）
+
+> 原始评审记录与代码快照按 `AGENTS.md` §3.1 **未落库**；「必须修」清单与收口条件已完整并入本节，
+> **本 ADR 是唯一权威依据**（体例同 [ADR 0006](0006-sync-v1.md) §28 / §31 / §35）。
+> 评审总评「骨架与裁决站得住，但 §3.3/§3.4 引擎草案与真实规范有实质缺口」——
+> 本 ADR 保留骨架，重写引擎部分。
+
+### 5.1 P0 阻断项与处置
+
+| P0 | 问题 | 处置 | 落点 |
+|---|---|---|---|
+| 1 | AST 撑不起真实公式（方法链、调用结果上的链、延迟求值参数） | 改 postfix 链 + `Arg::Thunk` + 作用域环境；`Regex` 词法消歧；M0 探针追加 3 条例式 | §3.4 / §7 |
+| 2 | rollup 是官方主打功能，草案只字未提 | rollup 进 v1；补 `file.properties` / `file.file`；`Value` 补 Object 与渲染值；定义自己的刷新语义 | §3.3 / §3.6 / §3.8 |
+| 3 | 行源没排除 `.base` + YAML 物化污染 | 行源排除 + 不参与链接/标签物化；作为主动差异公开 | §3.2 / §3.10 |
+| 4 | 单元格写回缺并发 / 无 frontmatter / 白名单 | `body_seq` 乐观校验；块式 mapping 收窄；可编辑白名单；round-trip 值类型不变 | §3.7 / §7 轨道⑥ |
+| 5 | 属性类型注册表缺失 | 列入已知差异；轨道④覆盖 `types.json` 案例；是否随导入读取待决 | §3.10 / §6 |
+
+同时吸收：kanban 已是核心视图（§3.9）、配置只读 UX 后果（§3.9）、顶层裸列表与互斥宽松（§3.5）、
+函数表以应用为准（§3.4）、Rng 注入 / 正则预算 / lookup 防环（§3.8）、事件去抖与按行脏标记（§3.8）、
+性能 smoke 发布门禁（§7）、`UVERIFIED` → `UNVERIFIED` 拼写修正与 `发布前` / `延后` 措辞对齐。
+
+### 5.2 线上核实：纠正评审两处断言
+
+2026-11-22 抓取 `obsidian.md/help/{bases/syntax, bases/functions, formulas, bases/views, properties, tags}`
+及官方论坛核实，以下两处**不采纳评审原文**：
+
+1. **「Obsidian 里 `.base` 不出现在查询结果」不成立**。syntax 页写
+   "By default a base includes every file in the vault"，官方论坛有「希望默认隐藏 `.base` 自身」
+   的 feature request，说明它**会**作为行出现。因此 §3.2 的排除是**主动差异**，不是对齐。
+2. **`file.basename` 未在官方 File properties 表列出**（该表为 `backlinks / ctime / embeds / ext /
+   file / folder / links / mtime / name / path / properties / size / tags`）。
+   把它与 `file.properties` / `file.file` 并列为官方属性属实误 → `[UNVERIFIED]`，M0 应用内探针。
+
+另确认：`values.mean().round(3)` 在 syntax 示例、Functions 页 List type 无 `mean()`（文档自相矛盾）；
+`types.json` 官方 help 未载路径、社区实测确认为 `{"types":{"pages":"number",...}}` 全库映射
+（按 Text 存的数字不能在 Base 里求和/平均）—— 风险成立，路径待核。
+**参考链接修正**：Formulas 的真实地址是 `https://obsidian.md/help/formulas`（草案写成
+`/help/bases/formulas`，抓取为空）。
+
+### 5.3 事实分级与 UNVERIFIED 口径
+
+`[线上已核实]` = 2026-11-22 官方文档确认，可直接用于设计；`[UNVERIFIED]` = 文档未载明、
+自相矛盾或需应用内确认。两者**都不替代 M0 现场签字**。
+仍待应用内探针：候选锚点的发布日期与该版 changelog、`not` 非常规形态、顶层裸列表语义、
+`and` / `or` / `not` 并存时应用的容忍度、`.BASE` 大小写、code block 内 `[[x]]` / `#tag` 是否计入、
+对象字面量形态、`reduce` 的 `acc` 规则、各渲染值的相等性/排序语义、snapshot 的 license 兼容性。
+
+## 6. 未决事项（M0 前拍板，不构成本 ADR 结论）
+
+1. M0 现场核实版本号/发布日期/快照，写入 `spec/SPEC_LOCK.md` 与 `spec/snapshot/`；查 license。
+2. `obsidian-help` 是否能拿到 commit（拿不到不阻塞）。
+3. `file.tags/links/embeds/backlinks/properties` 是否全部进 v1；若砍，同步改承诺与差异清单。
+4. `.base` 源码模式切换的 UI 入口与错误态文案。
+5. `UNVERIFIED` 清单的冻结方式与责任人。
+6. rollup 刷新语义：按依赖图即时失效，还是复刻 Obsidian「仅重开才刷新」。
+7. kanban 是否用 table 等价渲染（配置本质是 `groupBy` + `groupOrder`）。
+8. 配置只读 UX：表头排序 / 列宽列序是会话级临时态，还是禁用并提示。
+9. `and` / `or` / `not` 并存：宽松 + 警告（当前默认）还是严格拒绝。
+10. 属性类型注册表：是否随导入读取 `types.json`，类型推断差异是否单列 v1.1 跟进。
+11. `.base` 正文是否纳入全文索引 / 图谱（filter 文本污染搜索）。
+12. 性能 smoke 的 N 值与「打字期间不全表重算」的判定方式。
+13. M0 签字分层：先签名称 / 签名 / 返回类型 + P0 边界，长尾边界在引擎实现阶段补。
+
+**范围调整原则**：任何缩范围动作必须**同步修改 §3.10「纳入」与「已知差异清单」**，
+不能既承诺又不补，也不能把未做项藏进别的阶段；缩范围只由依赖与验收结果驱动，不由时间驱动。
+
+## 7. 验收门与测试轨道
+
+| 轨道 | 内容 | 门禁 |
+|---|---|---|
+| ① 规范一致性 | M0 快照逐条 fixture；lexer/parser fuzz + proptest | CI |
+| ② 目标笔记 frontmatter 字节 diff | 除目标值区间外字节一致；编辑后 re-parse 值类型不变（日期/列表/布尔/多行串） | CI |
+| ③ `.base` 源码模式 + 互操作 | 只读打开不重写；源码保存逐字节保留；导入 → 导出字节 round-trip | CI |
+| ④ Obsidian 差分抽样 | 20–30 个真实社区 `.base`（含 kanban、rollup、类型注册表案例）；验收 = 行集合 / 顺序 / 单元格值等价（扣除已知差异），不比像素 | 发布门禁，不做 CI |
+| ⑤ 资源上限 | 畸形 YAML、超深 AST、超长列表、正则回溯预算、lookup 引用环 | CI |
+| ⑥ 单元格编辑 × 远端合并并发 | `body_seq` 乐观校验失败后重算区间、不写错位置；白名单外列只读 | CI |
+| ⑦ 性能 smoke | 1 万笔记 × 20 公式列 < N 秒（N 由 §6 未决 12 拍板）；打字期间不触发全表重算 | 发布门禁 |
+
+验收：任意合法 `.base` 打开不崩能渲染；解析失败进源码视图不丢内容；单格失败不炸整表；
+§3.4 官方例式全部能 `parse → 求值 → 打印`；rollup 结果与被链接笔记 frontmatter 一致且按依赖图失效；
+`.base` 自身不出现在任何视图行集合；单元格编辑后目标笔记除目标值区间外字节一致、白名单外只读；
+`.base` 视图模式下不被重写、源码保存不格式化；循环公式/引用环明确报错；`UNVERIFIED` 返回错误态；
+`file.*` 差异清单完整；资源上限触发返回错误态不挂死。
+
+## 8. 实施阶段（仅编号，不含工期）
+
+| 阶段 | 交付 | 前置 / 门禁 |
+|---|---|---|
+| M0 规范锁定 | 现场核实版本 + 本地存档 + 函数/类型/视图逐条签字 + fixture + 表达式探针 | 无 |
+| M1 数据层 | frontmatter 缓存、tags 合并、links/embeds 物化、`file.*` 语义表、Object/File 表示 | M0 的类型与函数签字 |
+| M2 表达式引擎 | 词法 / postfix AST / thunk 求值 + 类型系统 + 注入 + rollup 上下文 + 依赖图与资源上限 | M0 + M1（可随机访问的 `NoteRecord` 视图） |
+| M3 table | summaries、groupOrder、order/sort/groupBy/limit、视图降级 | M2 |
+| M4 cards/list + 单元格编辑 | 并发校验、块式 mapping 收窄、可编辑白名单、目标笔记文本 diff | M3 |
+| M5 互操作 + 验收 | `.base` 导入/导出、文档类型契约、字节 round-trip、真实社区 `.base` 差分 | M1–M4 |
+| M6 打磨 | 用户文档、已知差异清单、打包 | M1–M5 门禁全过 |
+
+**M0 阶段产出**：`spec/SPEC_LOCK.md` + `spec/snapshot/`；函数表逐条签字（以应用内探针为准）；
+类型系统确认；filters 组合矩阵（含裸列表与并存行为）；每个 `views[].type` 一条 fixture（含 kanban
+与未知类型降级）；最小 `parse → 求值 → 打印` 探针跑通
+`note.x == "y" && file.hasTag("a")`、`(price / age).toFixed(2)`、
+`list(project)[0].asFile().properties.status`、
+`tasks.map(value.asFile().properties.hours).reduce(acc + value, 0)`、`values.mean().round(3)`。
+探针是 M0 唯一需要写代码的产出；M0 不进入实现阶段。
+
+## 9. 一句话
+
+**`.base` 是库内文档、行数据查物化、core 零 IO、配置只读、单元格只写目标笔记**——
+这五条裁决不变；变的是引擎必须按「方法链 + 延迟求值 + 跨笔记 rollup」的真实规范来设计，
+并且所有未核实的规范行为一律以 `UNVERIFIED` 错误态收口，不猜。

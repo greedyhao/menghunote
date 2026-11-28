@@ -1,0 +1,6 @@
+# fixture: 递归 filter object — and（官方载明形态）
+# 来源: https://obsidian.md/help/bases/syntax / https://obsidian.md/help/bases/views
+filters:
+  and:
+    - 'file.hasTag("book")'
+    - 'note.price > 2.1'

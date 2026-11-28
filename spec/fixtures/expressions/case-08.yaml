@@ -1,0 +1,7 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-08
+source: '"a:b:c:d".replace(/:/g, "-")'
+expected_ast: AST_OK
+expected_eval: EVAL_MOCK
+point: 正则字面量 + "/" 除号/正则消歧（关键词法用例）；消歧细节 U-09 不签字
+sign: SIGNED

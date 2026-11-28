@@ -1,0 +1,9 @@
+# fixture: list 视图（官方引入 1.10，v1 纳入 / M4 实现）
+# 来源: https://obsidian.md/help/bases/views
+views:
+  - type: list
+    name: "Reading list"
+    limit: 50
+    order:
+      - file.name
+      - note.author

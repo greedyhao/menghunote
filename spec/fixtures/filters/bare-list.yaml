@@ -1,0 +1,7 @@
+# fixture: 顶层裸列表 filter（**官方未载明**）
+# 来源: https://obsidian.md/help/bases/syntax 仅载「单 string」与「递归 object」两形态
+# 处置: sign: UNVERIFIED — 错误态或明确警告，禁止静默按 and 处理（SPEC_LOCK §5 / U-07）。
+sign: UNVERIFIED
+filters:
+  - 'file.hasTag("a")'
+  - 'note.status == "Done"'

@@ -1,0 +1,7 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-03
+source: 'list(project)[0].asFile().properties.status'
+expected_ast: AST_OK
+expected_eval: EVAL_MOCK
+point: 调用结果上的 Index / 任意长链（核心）
+sign: SIGNED

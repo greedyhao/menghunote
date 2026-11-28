@@ -1,0 +1,6 @@
+# fixture: 递归 filter object — or（官方载明形态）
+# 来源: https://obsidian.md/help/bases/syntax
+filters:
+  or:
+    - 'file.hasTag("tag")'
+    - 'file.inFolder("Required Reading")'

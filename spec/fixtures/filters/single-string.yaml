@@ -1,0 +1,3 @@
+# fixture: 单 string filter（官方载明形态）
+# 来源: https://obsidian.md/help/bases/syntax — "a single filter statement as a string"
+filters: 'file.hasTag("a")'

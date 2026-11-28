@@ -1,0 +1,13 @@
+# fixture: 全局 filters + view filters，AND 拼接（官方明载 "concatenated with an AND"）
+# 来源: https://obsidian.md/help/bases/syntax
+filters:
+  and:
+    - 'file.hasTag("book")'
+views:
+  - type: table
+    filters:
+      and:
+        - 'status != "done"'
+        - or:
+            - 'formula.ppu > 5'
+            - 'price > 2.1'

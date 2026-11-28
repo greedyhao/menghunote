@@ -1,0 +1,12 @@
+# fixture: cards 视图（官方引入 1.9，v1 纳入 / M4 实现）
+# 来源: https://obsidian.md/help/bases/views
+views:
+  - type: cards
+    name: "Gallery"
+    limit: 20
+    groupBy:
+      property: note.category
+      direction: DESC
+    order:
+      - file.name
+      - note.cover

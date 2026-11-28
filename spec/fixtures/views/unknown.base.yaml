@@ -1,0 +1,8 @@
+# fixture: 未知 / 未实现视图 type（高频触发，官方允许插件新增 layout）
+# 处置: 保留配置、空态、不崩（SPEC_LOCK §4）；不得宣称「规范覆盖仅剩 map」。
+views:
+  - type: gantt
+    name: "Plugin-provided (unknown to v1)"
+    degradation: keep-config-and-empty-state
+    order:
+      - file.name

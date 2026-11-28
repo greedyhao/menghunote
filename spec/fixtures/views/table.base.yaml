@@ -1,0 +1,17 @@
+# fixture: table 视图（官方引入 1.9，v1 纳入 / M3 实现）
+# 来源: https://obsidian.md/help/bases/views + https://obsidian.md/help/bases/syntax
+# 与 .base 配置同构；仅记录配置，不代表已实现。
+views:
+  - type: table
+    name: "Books"
+    limit: 10
+    groupBy:
+      property: note.status
+      direction: ASC
+    order:
+      - file.name
+      - file.ext
+      - note.price
+      - formula.ppu
+    summaries:
+      formula.ppu: Average

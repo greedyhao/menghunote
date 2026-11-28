@@ -1,0 +1,50 @@
+CASE case-01 | note.x == "y" && file.hasTag("a")
+POINT Method on Ident
+AST  AST_OK: Binary(And, Binary(Eq, Member(Ident("note"), "x"), Lit(Str("y"))), Method(Ident("file"), "hasTag", [Eager(Lit(Str("a")))]))
+EVAL  Bool(true) [MOCK: 使用 mock 数据，仅为可行性证明]
+SIGN SIGNED（方法调用签名已签字）
+VERDICT EVAL_MOCK
+CASE case-02 | (price / age).toFixed(2)
+POINT 括号 + 除号 + 链；100/10 -> "10.00"
+AST  AST_OK: Method(Binary(Div, Ident("price"), Ident("age")), "toFixed", [Eager(Lit(Number(2.0)))])
+EVAL  Str("10.00") [VERIFIED: mock 数据与官方示例值一致]
+SIGN P0_SIGNED（toFixed 边界已签字）
+VERDICT EVAL_VERIFIED
+CASE case-03 | list(project)[0].asFile().properties.status
+POINT 调用结果上的 Index / 任意长链（核心）
+AST  AST_OK: Member(Member(Method(Index(Call(FuncName("list"), [Eager(Ident("project"))]), Lit(Number(0.0))), "asFile", []), "properties"), "status")
+EVAL  Str("In progress") [MOCK: 使用 mock 数据，仅为可行性证明]
+SIGN P0_SIGNED（asFile / properties 已签字）
+VERDICT EVAL_MOCK
+CASE case-04 | tasks.map(value.asFile().properties.hours).reduce(acc + value, 0)
+POINT 嵌套 thunk + 作用域环境（核心）
+AST  AST_OK: Method(Method(Ident("tasks"), "map", [Thunk(Member(Member(Method(Ident("value"), "asFile", []), "properties"), "hours"))]), "reduce", [Thunk(Binary(Add, Ident("acc"), Ident("value"))), Thunk(Lit(Number(0.0)))])
+EVAL  Error(ReduceAcc) [MOCK: U-05 acc 规则错误态；mock 不作签字结论]
+SIGN P0_SIGNED；U-05 acc 规则错误态，mock 不作结论
+VERDICT EVAL_MOCK
+CASE case-05 | values.mean().round(3)
+POINT mean 无签名 -> EVAL_UNVERIFIED（正确行为，不算失败）
+AST  AST_OK: Method(Method(Ident("values"), "mean", []), "round", [Eager(Lit(Number(3.0)))])
+EVAL  Error(Mean) [UNVERIFIED: 错误态生效，正确行为，不算失败]
+SIGN UNVERIFIED（U-01 mean 无官方签名，错误态生效）
+VERDICT EVAL_UNVERIFIED
+CASE case-06 | tasks.filter(value.asFile().properties.status != "Done").length
+POINT filter 参数走 Thunk + length
+AST  AST_OK: Member(Method(Ident("tasks"), "filter", [Thunk(Binary(Ne, Member(Member(Method(Ident("value"), "asFile", []), "properties"), "status"), Lit(Str("Done"))))]), "length")
+EVAL  Number(1.0) [MOCK: 使用 mock 数据，仅为可行性证明]
+SIGN P0_SIGNED（filter thunk 已签字）
+VERDICT EVAL_MOCK
+CASE case-07 | (123).toString()
+POINT 接收者是 Lit（字面量方法调用）
+AST  AST_OK: Method(Lit(Number(123.0)), "toString", [])
+EVAL  Str("123") [VERIFIED: mock 数据与官方示例值一致]
+SIGN P0_SIGNED（toString 已签字）
+VERDICT EVAL_VERIFIED
+CASE case-08 | "a:b:c:d".replace(/:/g, "-")
+POINT 正则字面量 + "/" 除号/正则消歧（关键词法用例）
+AST  AST_OK: Method(Lit(Str("a:b:c:d")), "replace", [Eager(Lit(Regex { body: ":", flags: "g" })), Eager(Lit(Str("-")))])
+EVAL  Str("a-b-c-d") [MOCK: 使用 mock 数据，仅为可行性证明]
+SIGN P0_SIGNED；U-09 正则消歧细节冻结，mock 不作结论
+VERDICT EVAL_MOCK
+GATE_AST_OK 8/8
+GATE PASS: case-01..05 全部 AST_OK；case-05 = EVAL_UNVERIFIED

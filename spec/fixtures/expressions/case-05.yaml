@@ -1,0 +1,7 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-05
+source: 'values.mean().round(3)'
+expected_ast: AST_OK
+expected_eval: EVAL_UNVERIFIED
+point: mean 在官方 Functions 页无签名（U-01）；错误态生效的证明，非失败
+sign: UNVERIFIED

@@ -1,6 +1,6 @@
 # 过时文档归档
 
-本目录存放 **2026-11-22 文档整理**中被判定为「已作废 / 被取代 / 已完成的待办」的文档。
+本目录存放 **2026-11-22 文档整理**及之后被判定为「已作废 / 被取代 / 已完成的待办」的文档。
 
 > 这些文件**只用于追溯**，**不作为当前状态依据**。当前状态以 [`AGENTS.md`](../../AGENTS.md) 与 [`docs/adr/`](../adr/) 为准。
 > 同批清理中，Phase 1A/1B 期间生成的一次性评审稿与代码快照（约 8.1 MB）已**直接从仓库删除**，可用 `git show 98155b9:<path>`（历史重建链 tip，含全部原始文档）或从 `backup/dev-20261122` 找回。
@@ -16,6 +16,7 @@
 | [`0007-sync-handoff.md`](0007-sync-handoff.md) | `docs/briefs/` | `v0.4-sync` 交接文档，其中列出的后续工作均已完成 |
 | [`backlog-sync-settings-ui.md`](backlog-sync-settings-ui.md) | `docs/notes/` | 标题写「记录，未实现」，但同步设置收进设置页 / 底栏状态已完成 |
 | [`editor-backlog-links-mermaid.md`](editor-backlog-links-mermaid.md) | `docs/notes/` | 编辑器待办清单，正文已注明外部链接与 Mermaid M1–M3a 全部完成 |
+| [`bases-adaptation-plan.md`](bases-adaptation-plan.md) | `docs/notes/` | 2026-11-21 裁决 + 2026-11-22 评审修订的 Bases 提案草案；结论已全部转入 [ADR 0027](../adr/0027-bases-adaptation.md)（2026-11-22 提前转正，不等 M0） |
 
 ## 归档规则
 

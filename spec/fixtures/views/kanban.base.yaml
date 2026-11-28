@@ -1,0 +1,17 @@
+# fixture: kanban 视图（官方引入 1.14，**核心视图**，v1 纳入 / M3 实现）
+# 来源: https://obsidian.md/help/bases/views + syntax 页 groupOrder 示例
+# 渲染策略按 team-lead 口径标 pending-§6-7（等 M3 拍板是否 table 等价渲染）；本 fixture 只保留配置。
+views:
+  - type: kanban
+    name: "Projects"
+    render_policy: pending-§6-7
+    groupBy:
+      property: note.status
+      direction: ASC
+    groupOrder:
+      - Planned
+      - In progress
+      - Done
+    order:
+      - file.name
+      - note.status

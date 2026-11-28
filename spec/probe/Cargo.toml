@@ -1,0 +1,12 @@
+[package]
+name = "m0-expr-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# 空表：本探针是独立 workspace root，切断父 workspace 收编。
+# 禁止把本 crate 加入根 Cargo.toml 的 members。
+[workspace]
+
+# 零第三方依赖：不引入 serde / anyhow / thiserror / SQLite / GPUI。
+[dependencies]

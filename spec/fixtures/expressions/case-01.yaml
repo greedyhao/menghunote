@@ -1,0 +1,7 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-01
+source: 'note.x == "y" && file.hasTag("a")'
+expected_ast: AST_OK
+expected_eval: EVAL_MOCK
+point: Method on Ident
+sign: SIGNED

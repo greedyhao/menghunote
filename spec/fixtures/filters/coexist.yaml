@@ -1,0 +1,11 @@
+# fixture: and / or / not 并存（官方写 "one of"，容忍度未核实）
+# 处置: 按 ADR §3.5 默认「取其一 + 警告 + 源码位置提示」；标 PENDING_§6-9。
+#       M0 不拍板改严格拒绝（team-lead 口径 2）。
+sign: PENDING_§6-9
+filters:
+  and:
+    - 'file.hasTag("book")'
+  or:
+    - 'note.price > 10'
+  not:
+    - 'file.inFolder("Archive")'

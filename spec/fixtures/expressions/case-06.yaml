@@ -1,0 +1,7 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-06
+source: 'tasks.filter(value.asFile().properties.status != "Done").length'
+expected_ast: AST_OK
+expected_eval: EVAL_MOCK
+point: filter 参数走 Thunk + length
+sign: SIGNED

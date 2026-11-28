@@ -1,0 +1,8 @@
+# 与 spec/probe/src/cases.rs 同源（id 与 source 一一对应）
+id: case-02
+source: '(price / age).toFixed(2)'
+expected_ast: AST_OK
+expected_eval: EVAL_VERIFIED
+expected_value: '"10.00"'
+point: 括号 + 除号 + 方法链（100 / 10 → "10.00"）
+sign: SIGNED

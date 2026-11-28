@@ -1,0 +1,7 @@
+# fixture: 递归 filter object — not（常规形态，官方载明）
+# 来源: https://obsidian.md/help/bases/syntax / views — "None of the following are true"
+# 注意: not 的非常规形态（非列表等）仍属 U-08 UNVERIFIED，本 fixture 只覆盖正规范例。
+filters:
+  not:
+    - 'file.hasTag("book")'
+    - 'file.inFolder("Required Reading")'
