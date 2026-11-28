@@ -611,6 +611,8 @@ pub struct AppRoot {
     sync_log: Option<SyncLogState>,
     /// 打开设置页时的本地仓库大小快照（切到「同步」分类/重新打开时重算）。
     vault_size: Option<VaultSizeReport>,
+    /// 设置页「未引用资产」清理状态（本机 GC；见 `dev_sync::asset_gc`）。
+    asset_gc: crate::dev_sync::AssetGcState,
     /// 设置页里的「管理（V2 控制面）」区是否展开（默认收起；展开时才触发网络刷新）。
     settings_management_open: bool,
     /// 设置页当前分类（本机 `settings-ui.json` 记忆；缺失/损坏/未知 key 回退「外观」）。
@@ -738,6 +740,7 @@ impl AppRoot {
             settings: None,
             sync_log: None,
             vault_size: None,
+            asset_gc: crate::dev_sync::AssetGcState::default(),
             settings_management_open: false,
             settings_section: SettingsSection::default(),
             shortcut_capture: None,
@@ -1763,6 +1766,104 @@ impl AppRoot {
     }
 
     /// 打开同步日志覆盖层（挂在设置页之上；只快照，不触发同步）。
+    /// 设置页「扫描未引用资产」：后台只读计划（不阻塞 UI）。
+    fn scan_asset_gc(&mut self, cx: &mut Context<Self>) {
+        let Some(shell) = self.main.clone() else {
+            self.asset_gc.fail("实例未打开");
+            cx.notify();
+            return;
+        };
+        if self.asset_gc.busy() {
+            return;
+        }
+        let vault = shell.read(cx).vault_handle();
+        self.asset_gc.begin_scan();
+        cx.notify();
+        let now = unix_now_secs();
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    menghunote_storage::plan_asset_gc(
+                        &vault,
+                        now,
+                        menghunote_storage::ASSET_GC_DEFAULT_GRACE_SECS,
+                        menghunote_storage::ASSET_GC_MAX_CANDIDATES,
+                    )
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                match result {
+                    Ok(plan) => root.asset_gc.scan_finished(plan),
+                    Err(error) => root.asset_gc.fail(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 「清理…」：进入二次确认（没有可立即清理候选时什么都不做）。
+    fn request_asset_gc_purge(&mut self, cx: &mut Context<Self>) {
+        if self.asset_gc.begin_confirm() {
+            cx.notify();
+        }
+    }
+
+    /// 取消二次确认。
+    fn cancel_asset_gc_purge(&mut self, cx: &mut Context<Self>) {
+        self.asset_gc.cancel_confirm();
+        cx.notify();
+    }
+
+    /// 「确认清理」：后台写事务清理（storage 内部重新扫描保护根）。
+    fn confirm_asset_gc_purge(&mut self, cx: &mut Context<Self>) {
+        if !self.asset_gc.begin_purge() {
+            return;
+        }
+        let Some(shell) = self.main.clone() else {
+            self.asset_gc.fail("实例未打开");
+            cx.notify();
+            return;
+        };
+        let vault = shell.read(cx).vault_handle();
+        cx.notify();
+        let now = unix_now_secs();
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    vault.purge_asset_gc(
+                        now,
+                        menghunote_storage::ASSET_GC_DEFAULT_GRACE_SECS,
+                        menghunote_storage::ASSET_GC_MAX_CANDIDATES,
+                    )
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                match result {
+                    Ok(report) => {
+                        root.asset_gc.purge_finished(report);
+                        // 清理后仓库大小会变：顺手刷新（只读统计）。
+                        root.vault_size = root
+                            .main
+                            .as_ref()
+                            .and_then(|shell| shell.read(cx).dev_sync_vault_size());
+                    }
+                    Err(error) => root.asset_gc.fail(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 测试/诊断：当前「未引用资产」状态。
+    #[must_use]
+    pub fn asset_gc_state(&self) -> &crate::dev_sync::AssetGcState {
+        &self.asset_gc
+    }
+
     fn open_sync_log(&mut self, cx: &mut Context<Self>) {
         if self.settings.is_none() {
             return;
@@ -7846,6 +7947,81 @@ impl AppRoot {
                             None => crate::ui_text::settings_vault_size_unavailable(),
                         })),
                 );
+                content = content.child(
+                    div()
+                        .debug_selector(|| "settings-asset-gc".to_string())
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_size(px(12.0)).child(SharedString::from(
+                                    crate::ui_text::settings_asset_gc_title(),
+                                )))
+                                .child(action_button(
+                                    "settings-asset-gc-scan",
+                                    if self.asset_gc.phase
+                                        == crate::dev_sync::AssetGcPhase::Scanning
+                                    {
+                                        crate::ui_text::settings_asset_gc_scanning()
+                                    } else {
+                                        crate::ui_text::settings_asset_gc_scan()
+                                    },
+                                    false,
+                                    !self.asset_gc.can_scan(),
+                                    cx,
+                                    |root, cx| root.scan_asset_gc(cx),
+                                ))
+                                .child(action_button(
+                                    "settings-asset-gc-clean",
+                                    crate::ui_text::settings_asset_gc_clean(),
+                                    false,
+                                    !self.asset_gc.can_clean(),
+                                    cx,
+                                    |root, cx| root.request_asset_gc_purge(cx),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "settings-asset-gc-status".to_string())
+                                .w_full()
+                                .text_size(px(11.0))
+                                .text_color(theme::status_bar_text())
+                                .child(SharedString::from(self.asset_gc.status_line())),
+                        ),
+                );
+                if self.asset_gc.confirming() {
+                    content = content.child(
+                        div()
+                            .debug_selector(|| "settings-asset-gc-confirm-row".to_string())
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(action_button(
+                                "settings-asset-gc-confirm",
+                                crate::ui_text::settings_asset_gc_confirm(),
+                                true,
+                                false,
+                                cx,
+                                |root, cx| root.confirm_asset_gc_purge(cx),
+                            ))
+                            .child(action_button(
+                                "settings-asset-gc-cancel",
+                                crate::ui_text::settings_asset_gc_cancel(),
+                                false,
+                                false,
+                                cx,
+                                |root, cx| root.cancel_asset_gc_purge(cx),
+                            )),
+                    );
+                }
                 let mut sync_content = div()
                     .id("settings-toggle-sync")
                     .debug_selector(|| "settings-toggle-sync".to_string())
@@ -9826,6 +10002,16 @@ impl AppRoot {
             )
         })
     }
+}
+
+/// 当前 Unix 秒（本地资产 GC 的宽限期基准；失败回退 0，只影响候选是否过期，
+/// 不会误删——`orphan_since` 还会与 `now - grace` 比较）。
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
 #[cfg(test)]

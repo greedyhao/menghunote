@@ -72,6 +72,12 @@ pub struct AssetGcCandidate {
     pub byte_len: u64,
     /// 资产 MIME；未知时为 `None`。
     pub media_type: Option<String>,
+    /// 第一次被观察到"无保护根"的 Unix 秒（`assets.orphan_since`）。
+    ///
+    /// `None` = 还没标记过（首次本地 GC 会把它置为 `now`，宽限期从这一刻起算）；
+    /// `Some(t)` 且 `t <= now - grace` 才允许物理删除（见
+    /// [`purge_asset_gc_in_transaction`]）。
+    pub orphan_since: Option<i64>,
 }
 
 /// 一次只读资产 GC 扫描的结果。
@@ -143,6 +149,193 @@ impl AssetGcReport {
     }
 }
 
+/// 本地资产 GC 的默认宽限期：7 天。
+///
+/// 只用于**本机**未引用字节的清理（`asset_refs` / 版本 / outbox / baseline 仍全部
+/// 保护）；不是 ADR 0006 的 relay 日志宽限，也不授权任何跨设备/relay 回收。
+pub const ASSET_GC_DEFAULT_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// 一次本地资产 GC 的**只读计划**（设置页 dry-run 用）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssetGcPlan {
+    /// 完整 dry-run 报告（保护根计数、候选列表；候选项带 `orphan_since`）。
+    pub report: AssetGcReport,
+    /// 本次计划使用的 Unix 秒（宽限期基准）。
+    pub now_unix: i64,
+    /// 宽限期（秒）。
+    pub grace_secs: i64,
+    /// 已过宽限期、可以立即清理的候选数（只统计 `report.candidates` 列表内）。
+    pub eligible_count: u64,
+    /// 已过宽限期的候选字节数。
+    pub eligible_bytes: u64,
+    /// 仍在宽限期内（含首次标记，`orphan_since = None`）的候选数。
+    pub within_grace_count: u64,
+    /// 仍在宽限期内的候选字节数。
+    pub within_grace_bytes: u64,
+    /// 本次计划是否因未知保护根 fail-closed（此时不允许清理）。
+    pub fail_closed: bool,
+}
+
+impl AssetGcPlan {
+    /// 是否有可立即清理的候选（且没有 fail-closed）。
+    #[must_use]
+    pub fn has_eligible(&self) -> bool {
+        !self.fail_closed && self.eligible_count > 0
+    }
+}
+
+/// 一次**本地**资产 GC 清理的结果。
+///
+/// 只删本机、当前没有任何保护根、且已过宽限期的 `assets` 字节；不触碰 relay、
+/// 不改 schema、不改 `asset_refs`/版本/outbox（这些本来就不会出现在候选里）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssetGcPurgeReport {
+    /// 保护根解析失败（fail-closed）：本次没有做任何写入。
+    pub fail_closed: bool,
+    /// 保护根解析错误总数。
+    pub parse_errors: u64,
+    /// 本次扫描到的无保护根候选总数（不受 `limit` 截断影响）。
+    pub candidate_count: u64,
+    /// 本次**首次标记**（`orphan_since = now`）的候选数。
+    pub marked_count: u64,
+    /// 本次清掉旧标记（资产已重新被引用/保护）的数量。
+    pub cleared_count: u64,
+    /// 本次物理删除的资产数。
+    pub purged_count: u64,
+    /// 本次物理删除的字节数（`assets.byte_len` 之和）。
+    pub purged_bytes: u64,
+    /// 候选里仍在宽限期内的数量。
+    pub within_grace_count: u64,
+    /// 因 `limit` 没有进入本轮候选列表的数量（下次再处理）。
+    pub remaining_eligible: u64,
+    /// 本轮实际生效的候选条数上限。
+    pub limit: usize,
+    /// 调用方传入的 `limit` 是否被硬上限截断。
+    pub limit_capped: bool,
+}
+
+/// 只读计划：扫描 + 按 `now/grace` 分类候选，**不写任何东西**。
+///
+/// # Errors
+///
+/// 与 [`scan_asset_gc`] 相同（快照打开/SQL 失败）。
+pub fn plan_asset_gc(
+    vault: &Vault,
+    now_unix: i64,
+    grace_secs: i64,
+    limit: usize,
+) -> Result<AssetGcPlan, StorageError> {
+    let report = scan_asset_gc(vault, limit)?;
+    Ok(plan_from_report(report, now_unix, grace_secs))
+}
+
+fn plan_from_report(report: AssetGcReport, now_unix: i64, grace_secs: i64) -> AssetGcPlan {
+    let cutoff = now_unix.saturating_sub(grace_secs);
+    let mut plan = AssetGcPlan {
+        fail_closed: report.fail_closed,
+        report,
+        now_unix,
+        grace_secs,
+        ..AssetGcPlan::default()
+    };
+    for candidate in &plan.report.candidates {
+        match candidate.orphan_since {
+            Some(since) if since <= cutoff => {
+                plan.eligible_count = plan.eligible_count.saturating_add(1);
+                plan.eligible_bytes = plan.eligible_bytes.saturating_add(candidate.byte_len);
+            }
+            _ => {
+                plan.within_grace_count = plan.within_grace_count.saturating_add(1);
+                plan.within_grace_bytes =
+                    plan.within_grace_bytes.saturating_add(candidate.byte_len);
+            }
+        }
+    }
+    plan
+}
+
+/// 在**写事务**里重新扫描并清理（`actor` 的 purge 命令调用）。
+///
+/// 安全性：
+/// - 扫描与写入在同一个 `BEGIN IMMEDIATE` 事务里，保护根不会在两者之间漂移；
+/// - 任何保护根解析失败 → 直接返回 `fail_closed`，一个字节都不写；
+/// - 只删 `assets` 行（候选按定义没有 `asset_refs`）；`asset_refs` 的 FK 安全；
+/// - 首次看到的候选只**标记** `orphan_since = now`，不删除；只有
+///   `orphan_since <= now - grace` 的才删；
+/// - 已重新被引用/保护的旧标记会清成 `NULL`，避免"旧时间戳让新孤儿提前过期"。
+pub(crate) fn purge_asset_gc_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    now_unix: i64,
+    grace_secs: i64,
+    limit: usize,
+) -> Result<AssetGcPurgeReport, StorageError> {
+    let effective_limit = limit.min(ASSET_GC_MAX_CANDIDATES);
+    let query = |sql: &str, params: &[Value]| crate::actor::query(tx, sql, params);
+    let outcome = scan_in_source(&query, effective_limit)?;
+    let report = outcome.report;
+    let mut out = AssetGcPurgeReport {
+        fail_closed: report.fail_closed,
+        parse_errors: report.parse_errors,
+        candidate_count: report.candidate_count,
+        limit: effective_limit,
+        limit_capped: limit > effective_limit,
+        ..AssetGcPurgeReport::default()
+    };
+    if report.fail_closed {
+        return Ok(out);
+    }
+    let cutoff = now_unix.saturating_sub(grace_secs);
+
+    // 1) 已重新被引用/保护的旧标记：清掉（写在候选处理之前；候选定义上不会被这些根命中）。
+    for hash in outcome.stamped_protected {
+        let affected = tx.execute(
+            "UPDATE assets SET orphan_since=NULL WHERE asset_hash=?1",
+            rusqlite::params![hash.to_vec()],
+        )?;
+        if affected == 1 {
+            out.cleared_count = out.cleared_count.saturating_add(1);
+        }
+    }
+
+    // 2) 候选：首次标记 / 过宽限期删除 / 仍在宽限期。
+    for candidate in &report.candidates {
+        match candidate.orphan_since {
+            None => {
+                let affected = tx.execute(
+                    "UPDATE assets SET orphan_since=?2 WHERE asset_hash=?1 AND orphan_since IS NULL",
+                    rusqlite::params![candidate.hash.to_vec(), now_unix],
+                )?;
+                if affected != 1 {
+                    return Err(StorageError::Corrupt {
+                        context: format!("资产 GC 标记未命中：{:02x?}", candidate.hash),
+                    });
+                }
+                out.marked_count = out.marked_count.saturating_add(1);
+            }
+            Some(since) if since <= cutoff => {
+                let affected = tx.execute(
+                    "DELETE FROM assets WHERE asset_hash=?1 AND data IS NOT NULL AND orphan_since=?2",
+                    rusqlite::params![candidate.hash.to_vec(), since],
+                )?;
+                if affected != 1 {
+                    return Err(StorageError::Corrupt {
+                        context: format!("资产 GC 删除未命中：{:02x?}", candidate.hash),
+                    });
+                }
+                out.purged_count = out.purged_count.saturating_add(1);
+                out.purged_bytes = out.purged_bytes.saturating_add(candidate.byte_len);
+            }
+            Some(_) => {
+                out.within_grace_count = out.within_grace_count.saturating_add(1);
+            }
+        }
+    }
+    out.remaining_eligible = report
+        .candidate_count
+        .saturating_sub(count_u64(report.candidates.len()));
+    Ok(out)
+}
+
 /// 扫描 `assets`，返回只读的 GC 候选报告。
 ///
 /// - `limit` 是候选**列表**条数上限（总条数/总字节仍会完整统计）；超过
@@ -159,17 +352,27 @@ impl AssetGcReport {
 pub fn scan_asset_gc(vault: &Vault, limit: usize) -> Result<AssetGcReport, StorageError> {
     let snapshot = vault.open_read_snapshot()?;
     begin_read_transaction(&snapshot)?;
-    let result = scan_in_snapshot(&snapshot, limit);
+    let result = scan_in_source(&|sql, params| snapshot.query(sql, params), limit);
     match result {
-        Ok(report) => {
+        Ok(outcome) => {
             commit_read_transaction(&snapshot)?;
-            Ok(report)
+            Ok(outcome.report)
         }
         Err(error) => {
             rollback_read_transaction(&snapshot);
             Err(error)
         }
     }
+}
+
+/// 扫描用的只读查询入口（快照连接或写事务连接）。
+type QueryFn<'a> = dyn Fn(&str, &[Value]) -> Result<Vec<crate::Row>, StorageError> + 'a;
+
+/// 一次扫描的完整结果（`stamped_protected` 只在 purge 里用来清旧标记）。
+struct ScanOutcome {
+    report: AssetGcReport,
+    /// 被保护根命中、但 `orphan_since` 非空的资产（需要把旧标记清掉）。
+    stamped_protected: Vec<[u8; 32]>,
 }
 
 /// 扫描过程中从某个保护根读出的 hash 集合与解析错误数。
@@ -188,29 +391,31 @@ struct ScannedAsset {
     media_type: Option<String>,
     has_data: bool,
     referenced: bool,
+    orphan_since: Option<i64>,
 }
 
-fn scan_in_snapshot(
-    snapshot: &ReadSnapshot,
+fn scan_in_source(
+    query: &QueryFn<'_>,
     requested_limit: usize,
-) -> Result<AssetGcReport, StorageError> {
+) -> Result<ScanOutcome, StorageError> {
     let effective_limit = requested_limit.min(ASSET_GC_MAX_CANDIDATES);
     let mut report = AssetGcReport {
         limit: effective_limit,
         limit_capped: requested_limit > effective_limit,
         ..AssetGcReport::default()
     };
+    let mut stamped_protected = Vec::new();
 
-    let versions = scan_versions(snapshot)?;
+    let versions = scan_versions(query)?;
     report.version_rows = versions.rows;
     report.version_hashes = count_u64(versions.hashes.len());
     report.version_parse_errors = versions.parse_errors;
 
-    let sync = scan_sync_outbox(snapshot)?;
+    let sync = scan_sync_outbox(query)?;
     report.sync_outbox_rows = sync.rows;
     report.sync_parse_errors = sync.parse_errors;
 
-    let baseline = scan_baseline_assets(snapshot)?;
+    let baseline = scan_baseline_assets(query)?;
     report.baseline_parse_errors = baseline.parse_errors;
 
     // 保护根解析失败 => 不知道谁被保护，整次扫描不能给出候选（fail-closed）。
@@ -219,11 +424,12 @@ fn scan_in_snapshot(
         || report.baseline_parse_errors > 0;
 
     scan_assets(
-        snapshot,
+        query,
         &versions.hashes,
         &sync.hashes,
         &baseline.hashes,
         &mut report,
+        &mut stamped_protected,
     )?;
 
     report.parse_errors = report
@@ -234,7 +440,10 @@ fn scan_in_snapshot(
     report.candidates_truncated = report
         .candidate_count
         .saturating_sub(count_u64(report.candidates.len()));
-    Ok(report)
+    Ok(ScanOutcome {
+        report,
+        stamped_protected,
+    })
 }
 
 /// `versions.asset_hashes` 的解析口径。
@@ -255,8 +464,8 @@ fn decode_version_asset_hashes(bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
     Some(hashes)
 }
 
-fn scan_versions(snapshot: &ReadSnapshot) -> Result<SourceScan, StorageError> {
-    let rows = snapshot.query(
+fn scan_versions(query: &QueryFn<'_>) -> Result<SourceScan, StorageError> {
+    let rows = query(
         "SELECT version_id, asset_hashes FROM versions ORDER BY version_id",
         &[],
     )?;
@@ -288,8 +497,8 @@ fn scan_versions(snapshot: &ReadSnapshot) -> Result<SourceScan, StorageError> {
 ///   `asset://<64 小写 hex>` 扫描；命中的 hash 属于"同步可能仍要传的正文引用"；
 /// - `object_id` 缺失/长度异常、payload 缺失/类型异常、state 无法识别 →
 ///   `parse_errors`，整次扫描 fail-closed。
-fn scan_sync_outbox(snapshot: &ReadSnapshot) -> Result<SourceScan, StorageError> {
-    let rows = snapshot.query(
+fn scan_sync_outbox(query: &QueryFn<'_>) -> Result<SourceScan, StorageError> {
+    let rows = query(
         "SELECT o.object_id, o.state, o.seq, u.payload \
          FROM sync_outbox o \
          LEFT JOIN loro_updates u ON u.doc_id=o.doc_id AND u.seq=o.seq \
@@ -411,8 +620,8 @@ fn is_lower_hex_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'a'..=b'f')
 }
 
-fn scan_baseline_assets(snapshot: &ReadSnapshot) -> Result<SourceScan, StorageError> {
-    let rows = snapshot.query("SELECT asset_hash FROM baseline_apply_assets", &[])?;
+fn scan_baseline_assets(query: &QueryFn<'_>) -> Result<SourceScan, StorageError> {
+    let rows = query("SELECT asset_hash FROM baseline_apply_assets", &[])?;
     let mut scan = SourceScan {
         rows: count_u64(rows.len()),
         ..SourceScan::default()
@@ -434,15 +643,17 @@ fn scan_baseline_assets(snapshot: &ReadSnapshot) -> Result<SourceScan, StorageEr
 }
 
 fn scan_assets(
-    snapshot: &ReadSnapshot,
+    query: &QueryFn<'_>,
     version_hashes: &HashSet<[u8; 32]>,
     sync_hashes: &HashSet<[u8; 32]>,
     baseline_hashes: &HashSet<[u8; 32]>,
     report: &mut AssetGcReport,
+    stamped_protected: &mut Vec<[u8; 32]>,
 ) -> Result<(), StorageError> {
-    let rows = snapshot.query(
+    let rows = query(
         "SELECT a.asset_hash, a.byte_len, a.media_type, a.data IS NOT NULL, \
-                EXISTS(SELECT 1 FROM asset_refs r WHERE r.asset_hash=a.asset_hash) \
+                EXISTS(SELECT 1 FROM asset_refs r WHERE r.asset_hash=a.asset_hash), \
+                a.orphan_since \
          FROM assets a ORDER BY a.asset_hash ASC",
         &[],
     )?;
@@ -453,7 +664,14 @@ fn scan_assets(
             report.skipped_unknown = report.skipped_unknown.saturating_add(1);
             continue;
         };
-        record_asset(asset, version_hashes, sync_hashes, baseline_hashes, report);
+        record_asset(
+            asset,
+            version_hashes,
+            sync_hashes,
+            baseline_hashes,
+            report,
+            stamped_protected,
+        );
     }
     Ok(())
 }
@@ -483,6 +701,11 @@ fn parse_asset_row(row: &crate::Row) -> Option<ScannedAsset> {
         Some(Value::Integer(1)) => true,
         _ => return None,
     };
+    let orphan_since = match row.get(5) {
+        Some(Value::Null) | None => None,
+        Some(Value::Integer(value)) => Some(*value),
+        _ => return None,
+    };
     // `assets` 的 CHECK 保证有字节就一定有 byte_len；外部损坏时跳过该行（fail-closed）。
     if has_data && byte_len.is_none() {
         return None;
@@ -493,6 +716,7 @@ fn parse_asset_row(row: &crate::Row) -> Option<ScannedAsset> {
         media_type,
         has_data,
         referenced,
+        orphan_since,
     })
 }
 
@@ -502,6 +726,7 @@ fn record_asset(
     sync_hashes: &HashSet<[u8; 32]>,
     baseline_hashes: &HashSet<[u8; 32]>,
     report: &mut AssetGcReport,
+    stamped_protected: &mut Vec<[u8; 32]>,
 ) {
     if asset.has_data {
         report.assets_with_data = report.assets_with_data.saturating_add(1);
@@ -533,6 +758,11 @@ fn record_asset(
 
     if protected {
         report.protected_total = report.protected_total.saturating_add(1);
+        // 旧标记（曾经是孤儿、现在又被引用/保护）需要在 purge 里清掉，
+        // 否则"旧时间戳"会让下一次孤儿提前过期。
+        if asset.orphan_since.is_some() {
+            stamped_protected.push(asset.hash);
+        }
         return;
     }
     if report.fail_closed {
@@ -557,6 +787,7 @@ fn record_asset(
             hash: asset.hash,
             byte_len,
             media_type: asset.media_type,
+            orphan_since: asset.orphan_since,
         });
     }
 }

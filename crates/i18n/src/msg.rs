@@ -154,6 +154,21 @@ define_messages! {
         // 仓库大小（只读统计；数字/单位动态，不翻译）。
         VAULT_SIZE_LINE = "settings.vault_size.line";
         VAULT_SIZE_UNAVAILABLE = "settings.vault_size.unavailable";
+        // 本地未引用资产清理（只删本机字节；数字/宽限期动态，不翻译）。
+        ASSET_GC_TITLE = "settings.asset_gc.title";
+        ASSET_GC_HINT = "settings.asset_gc.hint";
+        ASSET_GC_SCAN = "settings.asset_gc.scan";
+        ASSET_GC_SCANNING = "settings.asset_gc.scanning";
+        ASSET_GC_PURGING = "settings.asset_gc.purging";
+        ASSET_GC_CLEAN = "settings.asset_gc.clean";
+        ASSET_GC_CONFIRM = "settings.asset_gc.confirm";
+        ASSET_GC_CANCEL = "settings.asset_gc.cancel";
+        ASSET_GC_EMPTY = "settings.asset_gc.empty";
+        ASSET_GC_PLAN = "settings.asset_gc.plan";
+        ASSET_GC_DONE = "settings.asset_gc.done";
+        ASSET_GC_MARKED = "settings.asset_gc.marked";
+        ASSET_GC_FAIL_CLOSED = "settings.asset_gc.fail_closed";
+        ASSET_GC_ERROR = "settings.asset_gc.error";
     }
 
     sidebar {

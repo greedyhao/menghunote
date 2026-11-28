@@ -23,6 +23,11 @@
   - 目标不存在：「画布笔记不存在」
   - 渲染/解码失败：「画布预览失败」
   - 有别名时占位文案优先用别名（显示文本只用于占位）；
+- **空画布（正文为空串）是合法空场景**：新建画布还没画时，嵌入显示一张**空白画布
+  预览**，不再误报「画布笔记不存在」（2026-11-27 真机反馈修复；`scene_json_to_png`
+  把空串/纯空白按空场景导出）；
+- **离开画布自动保存**（2026-11-27）：切换笔记 / 重命名 / 删除 / 关窗时先写回未提交
+  场景，避免"画了但没点保存 → 重新打开空白"；「关闭（不保存）」仍显式丢弃。
 - `![[A.excalidraw|别名]]` 的 target 取 `|` **之前**（`A.excalidraw`），别名只用于占位；
 - 混排行内 `![[a.excalidraw]]`、代码块/围栏/表格/引用/列表/标题里的嵌入、
   目标不以 `.excalidraw` 结尾（大小写不敏感）的嵌入**都不是**画布对象，继续按普通
@@ -141,9 +146,9 @@ pub fn scene_json_to_png(scene_json: &str, dark: bool) -> Result<Vec<u8>, String
 | --- | --- |
 | `cargo test -p menghunote-markdown --lib drawing_tests` | 8 个：整行/大小写/别名/混排/缩进/代码/引用/列表/表格/HTML/CRLF/不产生 Image+Wiki |
 | `cargo test -p menghunote-editor --lib drawing` | 7 个：Object 载荷/投影占位/源码模式/别名/非画布保持原文/`drawing_of` |
-| `cargo test -p menghunote-app --lib drawing::tests` | 10 个（含既有画布覆盖层用例）：key 协议往返/非法 key/两种主题 PNG/损坏 JSON 不 panic |
+| `cargo test -p menghunote-app --lib drawing::tests` | 10 个（含既有画布覆盖层用例）：key 协议往返/非法 key/两种主题 PNG/损坏 JSON 不 panic/空串导出空白 PNG |
 | `cargo test -p menghunote-app --test headless_excalidraw_embed` | 2 个：真实 `EditorView` + fake provider（Ready/缺失/几何/点击事件/正文不变）|
-| `cargo test -p menghunote-app --test headless_excalidraw` | 21 个（含真实 vault provider 渲染预览、点击嵌入打开目标画布）|
+| `cargo test -p menghunote-app --test headless_excalidraw` | 25 个（含真实 vault provider 渲染预览、点击嵌入打开目标画布、空画布嵌入空白预览、离开画布自动保存）|
 
 headless 集成测试的 fake provider 命中 `drawing://` key 时返回 8×8 PNG；断言
 `display_text` 不出现 `![[...]]`、对象矩形 8×8、点击发出 `WikiLinkRequested`

@@ -9,7 +9,7 @@ use support::{commit_now, fresh_vault, seed_note, PEER_A};
 
 use menghunote_storage::{
     asset_content_hash, enqueue_sync_intent, insert_asset, link_asset_ref, local_sync_intent,
-    scan_asset_gc, set_asset_orphan_since, SyncContext, Value, Vault,
+    plan_asset_gc, scan_asset_gc, set_asset_orphan_since, SyncContext, Value, Vault,
 };
 
 const CTX: SyncContext = SyncContext {
@@ -345,4 +345,192 @@ fn hex_lower(hash: &[u8; 32]) -> String {
         write!(out, "{byte:02x}").expect("写十六进制");
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 本地物理 GC（2026-11-27，ADR 0019 §4 的本地未引用清理；不触碰 relay/schema）
+// ---------------------------------------------------------------------------
+
+/// 读单个资产的 `orphan_since`（不存在返回 `None`）。
+fn orphan_since_of(vault: &Vault, hash: &[u8; 32]) -> Option<i64> {
+    let rows = vault
+        .query(
+            "SELECT orphan_since FROM assets WHERE asset_hash=?1",
+            &[Value::Blob(hash.to_vec())],
+        )
+        .expect("读 orphan_since");
+    rows.first()
+        .and_then(|row| row.first())
+        .and_then(|value| match value {
+            Value::Null => None,
+            Value::Integer(value) => Some(*value),
+            other => panic!("orphan_since 类型异常：{other:?}"),
+        })
+}
+
+/// 首次只标记、宽限期内不删、过期后才删；删除是幂等的。
+#[test]
+fn purge_marks_then_deletes_only_after_grace_period() {
+    let (_dir, vault) = fresh_vault();
+    let hash = insert(&vault, b"orphan-gc", "text/plain");
+    let grace = 100_i64;
+
+    let first = vault.purge_asset_gc(1_000, grace, 10).expect("首次 GC");
+    assert!(!first.fail_closed);
+    assert_eq!(first.candidate_count, 1);
+    assert_eq!(first.marked_count, 1, "首次只能标记");
+    assert_eq!(first.purged_count, 0);
+    assert_eq!(first.within_grace_count, 0);
+    assert_eq!(orphan_since_of(&vault, &hash), Some(1_000));
+    assert_eq!(asset_rows(&vault).len(), 1, "首次不能删除");
+
+    let within = vault.purge_asset_gc(1_050, grace, 10).expect("宽限期 GC");
+    assert_eq!(within.within_grace_count, 1);
+    assert_eq!(within.purged_count, 0);
+    assert_eq!(asset_rows(&vault).len(), 1);
+
+    let purged = vault.purge_asset_gc(1_100, grace, 10).expect("过期 GC");
+    assert_eq!(purged.purged_count, 1);
+    assert_eq!(purged.purged_bytes, 9, "b\"orphan-gc\".len()");
+    assert!(asset_rows(&vault).is_empty(), "过期后必须删除 assets 行");
+
+    let again = vault.purge_asset_gc(1_200, grace, 10).expect("重复 GC");
+    assert_eq!(again.candidate_count, 0);
+    assert_eq!(again.purged_count, 0);
+}
+
+/// 全部已知保护根（引用/版本/outbox/baseline）与无字节占位都不允许删除；
+/// 受保护资产的旧标记会被清掉。
+#[test]
+fn purge_never_deletes_protected_or_placeholders() {
+    let (_dir, vault) = fresh_vault();
+    let doc = seed_note(&vault, "note-1", "doc-1");
+
+    let referenced = insert(&vault, b"referenced", "image/png");
+    link_asset_ref(&vault, "note-1", &referenced, 0, 1).expect("建立正文引用");
+    let versioned = insert(&vault, b"versioned", "image/png");
+    insert_version(&vault, "note-1", &[versioned]);
+    let synced = insert(&vault, b"synced", "image/png");
+    doc.insert_scalars(0, &format!("![图片](asset://{})", hex_lower(&synced)))
+        .expect("写正文");
+    let head = commit_now(&vault, &doc, "body-batch");
+    enqueue_outbox(&vault, doc.doc_id(), head.head_seq, &[0xEE; 32]);
+    let no_bytes = [0x44; 32];
+    insert_placeholder(&vault, &no_bytes);
+    let baseline = insert(&vault, b"baseline", "text/plain");
+    insert_baseline_asset(&vault, &baseline);
+    let orphan = insert(&vault, b"orphan", "application/octet-stream");
+
+    for hash in [&referenced, &versioned, &synced, &baseline, &orphan] {
+        set_asset_orphan_since(&vault, hash, Some(0)).expect("设旧标记");
+    }
+    set_asset_orphan_since(&vault, &no_bytes, Some(0)).expect("占位旧标记");
+
+    let report = vault.purge_asset_gc(10_000, 100, 10).expect("GC");
+    assert!(!report.fail_closed);
+    assert_eq!(report.purged_count, 1, "只有孤儿可删");
+    assert_eq!(report.purged_bytes, 6, "b\"orphan\".len()");
+    let rows = asset_rows(&vault);
+    assert_eq!(rows.len(), 5, "保护根与占位都必须保留（只删孤儿）");
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.first() == Some(&Value::Blob(orphan.to_vec()))),
+        "孤儿必须已被删除"
+    );
+
+    for hash in [&referenced, &versioned, &synced, &baseline, &no_bytes] {
+        assert_eq!(
+            orphan_since_of(&vault, hash),
+            None,
+            "受保护资产的旧标记必须清掉"
+        );
+    }
+}
+
+/// 旧标记后又重新被引用：标记必须清掉（否则旧时间戳会让下一次孤儿提前过期）。
+#[test]
+fn stale_stamp_is_cleared_when_asset_is_referenced_again() {
+    let (_dir, vault) = fresh_vault();
+    seed_note(&vault, "note-1", "doc-1");
+    let hash = insert(&vault, b"re-added", "image/png");
+    set_asset_orphan_since(&vault, &hash, Some(0)).expect("旧标记");
+    link_asset_ref(&vault, "note-1", &hash, 0, 1).expect("重新引用");
+
+    let report = vault.purge_asset_gc(10_000, 100, 10).expect("GC");
+    assert_eq!(report.cleared_count, 1);
+    assert_eq!(report.purged_count, 0);
+    assert_eq!(orphan_since_of(&vault, &hash), None);
+    assert_eq!(asset_rows(&vault).len(), 1);
+}
+
+/// 保护根解析失败（这里用长度非 32 倍数的 versions.asset_hashes）必须 fail-closed：
+/// 不删、不改标记。
+#[test]
+fn purge_fail_closed_writes_nothing() {
+    let (_dir, vault) = fresh_vault();
+    seed_note(&vault, "note-1", "doc-1");
+    let orphan = insert(&vault, b"orphan", "text/plain");
+    set_asset_orphan_since(&vault, &orphan, Some(0)).expect("旧标记");
+    vault
+        .exec(
+            "INSERT INTO versions(\
+               note_id,captured_at,generation,frontier,title,body_zstd,asset_hashes\
+             ) VALUES('note-1',0,1,X'00','坏版本',X'00',?1)",
+            &[Value::Blob(vec![1, 2, 3])],
+        )
+        .expect("写坏版本行");
+
+    let before = asset_rows(&vault);
+    let report = vault.purge_asset_gc(10_000, 100, 10).expect("GC");
+    assert!(report.fail_closed);
+    assert_eq!(report.purged_count, 0);
+    assert_eq!(report.marked_count, 0);
+    assert_eq!(asset_rows(&vault), before, "fail-closed 不得改库");
+    assert_eq!(orphan_since_of(&vault, &orphan), Some(0));
+}
+
+/// 计划把候选分成「可立即清理」与「仍在宽限期」，且只读。
+#[test]
+fn plan_classifies_eligible_and_within_grace() {
+    let (_dir, vault) = fresh_vault();
+    let old = insert(&vault, b"old-orphan", "text/plain");
+    let fresh = insert(&vault, b"fresh-orphan", "text/plain");
+    set_asset_orphan_since(&vault, &old, Some(0)).expect("旧标记");
+    set_asset_orphan_since(&vault, &fresh, Some(950)).expect("新标记");
+
+    let before = asset_rows(&vault);
+    let plan = plan_asset_gc(&vault, 1_000, 100, 10).expect("计划");
+    assert!(!plan.fail_closed);
+    assert!(plan.has_eligible());
+    assert_eq!(plan.eligible_count, 1);
+    assert_eq!(plan.eligible_bytes, 10, "b\"old-orphan\".len()");
+    assert_eq!(plan.within_grace_count, 1);
+    assert_eq!(plan.within_grace_bytes, 12, "b\"fresh-orphan\".len()");
+    assert_eq!(plan.report.candidates.len(), 2);
+    assert_eq!(asset_rows(&vault), before, "计划必须只读");
+}
+
+/// `limit` 只处理前 N 个候选，其余在报告里留下 `remaining_eligible`。
+#[test]
+fn purge_respects_limit_and_reports_remaining() {
+    let (_dir, vault) = fresh_vault();
+    let hashes = [
+        insert(&vault, b"a", "text/plain"),
+        insert(&vault, b"bb", "text/plain"),
+        insert(&vault, b"ccc", "text/plain"),
+    ];
+    for hash in &hashes {
+        set_asset_orphan_since(&vault, hash, Some(0)).expect("旧标记");
+    }
+
+    let first = vault.purge_asset_gc(1_000, 100, 1).expect("限一条");
+    assert_eq!(first.purged_count, 1);
+    assert_eq!(first.remaining_eligible, 2);
+    assert_eq!(asset_rows(&vault).len(), 2);
+
+    let second = vault.purge_asset_gc(1_000, 100, 10).expect("清剩余");
+    assert_eq!(second.purged_count, 2);
+    assert_eq!(second.remaining_eligible, 0);
+    assert!(asset_rows(&vault).is_empty());
 }

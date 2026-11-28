@@ -10,6 +10,8 @@
 //!   再在内容区叠一层 Excalidraw 覆盖层；vendor 命中已按画布原点校正，侧栏保持可见；
 //! - 保存 = 把 [`gpui_excalidraw::Editor::scene_json`] 一次性写回活动编辑器的源文
 //!   （一条 replace-all 编辑 / 一个撤销组），然后关闭覆盖层；
+//! - 离开画布（切换笔记 / 重命名当前画布 / 删除活动笔记 / 关窗）时**自动保存**
+//!   未提交的场景，用户不必记得点「保存并关闭」；显式「关闭（不保存）」仍然丢弃；
 //! - 取消 = 丢弃覆盖层，正文一个字节都不动。
 //!
 //! ## 为什么覆盖层是独立实体
@@ -105,8 +107,9 @@ pub const DRAWING_BACKGROUND_LIGHT: &str = "#ffffff";
 /// 供宿主资产 provider 在后台线程调用：
 ///
 /// 1. `gpui_excalidraw::Editor::new()` 是纯结构（不依赖 `App`/窗口），
-///    `load_scene_json` 解析信封；空串 / 纯空白 / 非 JSON / 结构损坏都返回
-///    `Err`（**不 panic**），调用方降级成「画布笔记不存在 / 预览失败」占位；
+///    `load_scene_json` 解析信封；**空串 / 纯空白 = 空场景**（新建画布笔记的正文
+///    就是空串，嵌入时应显示一张空白画布，而不是「不存在」）；非 JSON / 结构损坏
+///    返回 `Err`（**不 panic**），调用方降级成「预览失败」占位；
 /// 2. 用 `render::export::export_png` 把场景光栅化成 PNG；背景按深/浅色固定
 ///    （[`DRAWING_BACKGROUND_DARK`] / [`DRAWING_BACKGROUND_LIGHT`]），倍率
 ///    [`DRAWING_PREVIEW_SCALE`]。
@@ -117,7 +120,13 @@ pub const DRAWING_BACKGROUND_LIGHT: &str = "#ffffff";
 /// 不把错误写进正文。
 pub fn scene_json_to_png(scene_json: &str, dark: bool) -> Result<Vec<u8>, String> {
     let mut editor = Editor::new();
-    editor.load_scene_json(scene_json)?;
+    if scene_json.trim().is_empty() {
+        // 新建画布笔记的正文是空串（用户还没画）：这是**合法的空场景**，不是损坏。
+        // 直接导出空白 PNG，避免嵌入显示「画布笔记不存在」误导用户。
+        editor.replace_scene(Scene::new(), AppState::default());
+    } else {
+        editor.load_scene_json(scene_json)?;
+    }
     let background = if dark {
         DRAWING_BACKGROUND_DARK
     } else {
@@ -510,11 +519,21 @@ mod tests {
 
     #[test]
     fn scene_json_to_png_rejects_broken_scene_json_without_panicking() {
-        for source in ["", "   ", "not json", r#"{"elements": 42}"#] {
+        for source in ["not json", r#"{"elements": 42}"#] {
             let result = super::scene_json_to_png(source, false);
             assert!(
                 result.is_err(),
-                "损坏/空场景必须返回 Err（{source:?}）：{result:?}"
+                "损坏场景必须返回 Err（{source:?}）：{result:?}"
+            );
+        }
+        // 空串/纯空白 = 新建画布笔记的正文（用户还没画）：必须导出空白 PNG，
+        // 嵌入才能显示「空白画布」而不是「画布笔记不存在」。
+        for source in ["", "   ", "\n\t"] {
+            let blank = super::scene_json_to_png(source, false)
+                .unwrap_or_else(|error| panic!("空场景必须导出空白 PNG（{source:?}）：{error}"));
+            assert!(
+                blank.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                "空场景也必须是 PNG 字节（{source:?}）"
             );
         }
         // vendor 的 `json_to_scene` 把“没有 elements 键”当成空场景：导出成空白 PNG

@@ -28,9 +28,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    div, AppContext as _, Entity, InteractiveElement as _, Modifiers, ParentElement as _, Render,
-    Styled as _, TestAppContext, VisualTestContext,
+    div, point, px, AppContext as _, Entity, InteractiveElement as _, Modifiers,
+    ParentElement as _, Render, ScrollDelta, ScrollEvent, ScrollSource, Styled as _,
+    TestAppContext, TouchPhase, VisualTestContext,
 };
+use menghunote_app::dev_sync::AssetGcPhase;
 use menghunote_app::dev_vault;
 use menghunote_app::onboarding::app_root::SettingsSection;
 use menghunote_app::onboarding::layout::save_startup_preferences;
@@ -41,6 +43,9 @@ use menghunote_app::onboarding::{
 };
 use menghunote_app::shell::AppShell;
 use menghunote_app::ui_text;
+use menghunote_storage::{
+    asset_content_hash, asset_meta_by_hash, insert_asset, set_asset_orphan_since,
+};
 use menghunote_sync::create_link::{CreateLink, CreateTicket};
 use tempfile::{Builder as TempDirBuilder, TempDir};
 
@@ -934,4 +939,118 @@ async fn product_forms_have_no_dev_consent_and_create_submits_without_it(cx: &mu
         "Create 必须在预算内到达终态（连接被拒也应快速失败）"
     );
     cx.run_until_parked();
+}
+
+// ---------------------------------------------------------------------------
+// 本地未引用资产清理（设置页「同步」分类；只删本机字节，不改 relay/schema）
+// ---------------------------------------------------------------------------
+
+/// 把 `target` 滚进设置卡片可见区（真实滚轮事件；不 sleep）。
+fn scroll_settings_to(cx: &mut VisualTestContext, target: &'static str) {
+    let card = expect_bounds(cx, "settings-content");
+    let card_bottom = card.origin.y + card.size.height;
+    for _ in 0..40 {
+        let bounds = expect_bounds(cx, target);
+        let center = bounds.center();
+        if center.y > card.origin.y && center.y < card_bottom {
+            return;
+        }
+        assert!(
+            center.y >= card_bottom,
+            "{target} 需要在卡片上方（当前只支持向下滚动）：{bounds:?} / {card:?}"
+        );
+        cx.simulate_event(ScrollEvent {
+            position: card.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+    }
+    panic!("滚动后 {target} 仍不可见");
+}
+
+/// 设置页 →「同步」→ 扫描 → 确认清理：旧孤儿被物理删除，保护根/占位不受影响。
+#[gpui::test]
+async fn local_vault_asset_gc_scan_then_clean(cx: &mut TestAppContext) {
+    let (_dir, layout) = temp_layout("asset-gc");
+    let options = product_options(layout.clone());
+    let (root, cx) = cx.add_window_view(move |_window, cx| AppRoot::new(options, cx));
+    cx.run_until_parked();
+
+    // Welcome →「新建本地仓库」→ Main。
+    let new_local = expect_bounds(cx, "welcome-new-local");
+    cx.simulate_click(new_local.center(), Modifiers::default());
+    cx.run_until_parked();
+    let confirm = expect_bounds(cx, "welcome-new-local-confirm");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        root.update(cx, |root, _| root.state_label()),
+        RootStateLabel::Main,
+        "必须进入 Main"
+    );
+
+    // 在真实本地库里放一个"很老的未引用资产"（模拟历史遗留，已过宽限期）。
+    let shell = root.update(cx, |root, _| {
+        root.main_shell().cloned().expect("Main 必须有 AppShell")
+    });
+    let vault = cx.update(|_window, app| shell.read(app).vault_handle());
+    let data = b"orphan-asset-bytes";
+    let hash = asset_content_hash(data);
+    insert_asset(&vault, &hash, data.len() as u64, Some("text/plain"), data).expect("插入测试资产");
+    set_asset_orphan_since(&vault, &hash, Some(0)).expect("设旧孤儿标记");
+
+    // 设置页 →「同步」。
+    root.update(cx, |root, cx| root.open_settings(cx));
+    cx.run_until_parked();
+    let nav = expect_bounds(cx, "settings-nav-sync");
+    cx.simulate_click(nav.center(), Modifiers::default());
+    cx.run_until_parked();
+    expect_bounds(cx, "settings-section-sync");
+    scroll_settings_to(cx, "settings-asset-gc-status");
+    expect_bounds(cx, "settings-asset-gc-scan");
+    expect_bounds(cx, "settings-asset-gc-clean");
+
+    // 扫描：后台只读计划；状态机必须收敛到 Ready。
+    let scan = expect_bounds(cx, "settings-asset-gc-scan");
+    cx.simulate_click(scan.center(), Modifiers::default());
+    cx.run_until_parked();
+    let state = root.update(cx, |root, _| root.asset_gc_state().clone());
+    assert_eq!(state.phase, AssetGcPhase::Ready, "扫描必须完成：{state:?}");
+    assert!(state.can_clean(), "旧孤儿必须可清理：{state:?}");
+    assert!(
+        state.status_line().contains("候选") || state.status_line().contains("candidates"),
+        "状态行必须显示计划：{}",
+        state.status_line()
+    );
+
+    // 「清理…」→ 二次确认 → 确认清理。
+    scroll_settings_to(cx, "settings-asset-gc-clean");
+    let clean = expect_bounds(cx, "settings-asset-gc-clean");
+    cx.simulate_click(clean.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        root.update(cx, |root, _| root.asset_gc_state().confirming()),
+        "点「清理…」必须进入二次确认"
+    );
+    scroll_settings_to(cx, "settings-asset-gc-confirm");
+    let confirm = expect_bounds(cx, "settings-asset-gc-confirm");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let state = root.update(cx, |root, _| root.asset_gc_state().clone());
+    assert_eq!(state.phase, AssetGcPhase::Done, "清理必须完成：{state:?}");
+    assert_eq!(
+        state.report.as_ref().map(|report| report.purged_count),
+        Some(1),
+        "必须恰好删掉那个旧孤儿：{state:?}"
+    );
+    assert!(
+        asset_meta_by_hash(&vault, &hash)
+            .expect("读资产元数据")
+            .is_none(),
+        "清理后 assets 行必须消失"
+    );
 }

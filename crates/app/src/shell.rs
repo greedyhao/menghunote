@@ -3018,6 +3018,55 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 离开画布（切换笔记 / 重命名 / 删除 / 关窗）前**自动保存**未提交的场景。
+    ///
+    /// 覆盖层里的场景没有逐笔落盘：只在「保存并关闭」或本函数里写回正文。所有会
+    /// 丢弃覆盖层的路径都先走这里，用户不必记得点保存：
+    ///
+    /// - 没有覆盖层 / 场景未变化：直接丢弃（不写正文、不制造空撤销项）；
+    /// - 有未保存改动：序列化后整篇写回活动编辑器（一条 `EditRequest`/一个撤销组），
+    ///   随后丢弃覆盖层；
+    /// - 序列化或写入失败：**保留覆盖层**并返回 `false`，调用方必须中止离开
+    ///   （切换/重命名/删除/关窗），避免静默丢画布改动。
+    ///
+    /// 返回 `true` = 覆盖层已安全丢弃（或本来就没有），调用方可以继续。
+    fn autosave_drawing_overlay(&mut self, reason: &str, cx: &mut Context<Self>) -> bool {
+        let Some(overlay) = self.drawing.clone() else {
+            return true;
+        };
+        if !overlay.read(cx).dirty(cx) {
+            self.drawing = None;
+            self.drawing_events = None;
+            return true;
+        }
+        let Some(view) = self.active.as_ref().map(|active| active.view.clone()) else {
+            eprintln!("[menghunote] 画布自动保存（{reason}）失败：没有活动笔记");
+            self.notice = Some(crate::ui_text::drawing_save_failed("没有打开的笔记"));
+            cx.notify();
+            return false;
+        };
+        let json = match overlay.read(cx).scene_json(cx) {
+            Ok(json) => json,
+            Err(error) => {
+                eprintln!("[menghunote] 画布自动保存（{reason}）失败：序列化失败：{error}");
+                self.notice = Some(crate::ui_text::drawing_save_failed(&error));
+                cx.notify();
+                return false;
+            }
+        };
+        let applied = view.update(cx, |view, cx| view.replace_source_text(&json, cx));
+        if !applied {
+            eprintln!("[menghunote] 画布自动保存（{reason}）失败：编辑器未受理整篇替换");
+            self.notice = Some(crate::ui_text::drawing_save_failed("编辑器未受理整篇替换"));
+            cx.notify();
+            return false;
+        }
+        eprintln!("[menghunote] 画布自动保存（{reason}，{} 字节）", json.len());
+        self.drawing = None;
+        self.drawing_events = None;
+        true
+    }
+
     /// 其它**全屏模态**（搜索/图谱/设置/模板选择器）打开时画布覆盖层让位。
     ///
     /// 让位 = 实体保留（场景与撤销栈不丢）、只是不渲染：Excalidraw 编辑器每帧会
@@ -3948,6 +3997,15 @@ impl AppShell {
                 return false;
             }
         }
+        let renaming_active_note = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.node_id == node_id);
+        // 画布：重命名会关闭/重开覆盖层。只有重命名**当前活动**笔记时才需要先自动保存；
+        // 重命名别的节点绝不能丢弃当前画布。保存失败则中止重命名（保留覆盖层）。
+        if renaming_active_note && !self.autosave_drawing_overlay("重命名", cx) {
+            return false;
+        }
         let done = self
             .write_structure("重命名", |writer| {
                 writer.doc().rename(&node_id, &title, now_millis())?;
@@ -3956,8 +4014,11 @@ impl AppShell {
             .is_some();
         if done {
             eprintln!("[menghunote] 已重命名 node={node_id} → {title:?}");
-            // 标题可能变成/不再是画布笔记：关闭覆盖层，避免 stale 标题与场景。
-            self.close_drawing_overlay(cx);
+            // 标题可能变成/不再是画布笔记：只有重命名的是当前活动笔记时才关闭
+            // 覆盖层（自动保存已在上方完成；其它节点的重命名保持当前画布原样）。
+            if renaming_active_note {
+                self.close_drawing_overlay(cx);
+            }
             self.refresh_tree();
             self.selected_node_id = Some(node_id.clone());
             // 当前打开的就是这篇、且新标题是画布：立刻重新打开画布，
@@ -4488,12 +4549,15 @@ impl AppShell {
         in_scope: impl Fn(&str) -> bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        // 画布覆盖层与活动笔记绑定：删除任何节点前先丢弃（避免 stale note）。
-        self.close_drawing_overlay(cx);
         let active_in_scope = self
             .active
             .as_ref()
             .is_some_and(|active| in_scope(&active.node_id));
+        // 画布覆盖层与活动笔记绑定：只有删除**活动笔记自身/祖先**时才需要先自动保存
+        // 并丢弃覆盖层；删除别的节点不能丢当前画布。保存失败则中止删除。
+        if active_in_scope && !self.autosave_drawing_overlay("删除", cx) {
+            return false;
+        }
         if active_in_scope {
             // 删除当前笔记前也 flush 一个历史版本（与切换/关窗同一收敛点）。
             self.flush_active_history(cx);
@@ -5848,6 +5912,12 @@ impl AppShell {
             return false;
         };
 
+        // 画布：离开前自动保存未提交的场景。失败则**中止切换**（覆盖层保留），
+        // 与下面"旧文档排空失败就中止"同一原则：不许静默丢改动。
+        if !self.autosave_drawing_overlay("切换笔记", cx) {
+            return false;
+        }
+
         // 1) 先开新文档：失败就完全不动当前视图。
         // peer 来自身份（dev-sync）或默认常量；sync 上下文让 flush 在同事务里写 intent。
         let mut options = DriverOptions::default();
@@ -6349,9 +6419,11 @@ impl AppShell {
         // dev-only 同步面板：先请求停止（非阻塞，GUI 不 join）。
         #[cfg(feature = "sync-ui")]
         self.shutdown_dev_sync(cx);
-        // 画布覆盖层与活动笔记绑定：关窗前先丢弃（不写正文，与「关闭（不保存）」同义）。
-        self.drawing = None;
-        self.drawing_events = None;
+        // 画布：关窗前自动保存未提交的场景；失败则**中止关闭**（与文档 flush 失败
+        // 同一原则：不许静默丢画布改动，用户可回到覆盖层重试或显式「关闭（不保存）」）。
+        if !self.autosave_drawing_overlay("关窗", cx) {
+            return false;
+        }
         let Some(active) = self.active.take() else {
             return true;
         };
@@ -8932,6 +9004,12 @@ impl AppShell {
     #[must_use]
     pub fn dev_sync_vault_size(&self) -> Option<crate::dev_sync::VaultSizeReport> {
         crate::dev_sync::VaultSizeReport::measure(&self.vault).ok()
+    }
+
+    /// 本机 vault 句柄（克隆后走 actor；设置页后台统计/本地资产 GC 用）。
+    #[must_use]
+    pub fn vault_handle(&self) -> Vault {
+        self.vault.clone()
     }
 
     /// 当前安全暂停的脱敏类别（设置页「错误类别」用；`None` = 没有安全暂停）。

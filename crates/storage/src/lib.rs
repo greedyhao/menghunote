@@ -66,7 +66,10 @@ mod tags;
 mod tree_view;
 
 pub use actor::{AffectedGuard, Row, Statement, Vault};
-pub use asset_gc::{scan_asset_gc, AssetGcCandidate, AssetGcReport, ASSET_GC_MAX_CANDIDATES};
+pub use asset_gc::{
+    plan_asset_gc, scan_asset_gc, AssetGcCandidate, AssetGcPlan, AssetGcPurgeReport, AssetGcReport,
+    ASSET_GC_DEFAULT_GRACE_SECS, ASSET_GC_MAX_CANDIDATES,
+};
 pub use asset_store::{
     asset_content_hash, asset_meta_by_hash, count_unreferenced_assets, insert_asset,
     link_asset_ref, list_asset_refs, list_referenced_assets, replace_asset_refs,

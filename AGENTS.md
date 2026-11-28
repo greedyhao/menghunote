@@ -452,7 +452,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > **附件**：旧的侧栏「插入附件…」路径输入条**已移除**；粘贴（`Ctrl+V`/`Ctrl+Shift+V`）
 > 与拖放是唯一导入入口（ADR 0019 §8）。剪贴板分流优先级：本应用元数据文本 → 文件 →
 > 图片 → 普通文本；每批 ≤10 文件 / ≤100 MiB / 单资产 ≤20 MiB，整批一个撤销组；
-> 内容寻址去重；正文提交后按 `asset://` 扫描**整篇对账** `asset_refs`；无资产 GC。
+> 内容寻址去重；正文提交后按 `asset://` 扫描**整篇对账** `asset_refs`；本机未引用资产清理见下文（relay/跨设备 GC 仍后置）。
 > **Windows 真机（2026-11-14，用户确认）**：dev-sync Create/Join/自动同步闭环正常；
 > TLS/remote_tls 未测（按用户要求后置）。
 > **邀请链接（ADR 0014 S1）**：创建端生成 15min 一次性 `mn-pair://join?...`（token 仅
@@ -1007,6 +1007,34 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   已知限制：预览缓存 key 只含 theme+target（目标画布在别处改后同视图可能看到旧图）；
   无 DPI 重新渲染；真实 Windows 像素/DPI 待验。详见
   [`docs/notes/excalidraw-embed.md`](docs/notes/excalidraw-embed.md)。
+
+- **画布离开自动保存 + 空画布嵌入（2026-11-27，真机反馈修复）**：
+  真机反馈「画了没自动保存、重开空白」「`![[...]]` 显示画布笔记不存在」。根因两处：
+  ① 「切换笔记 / 重命名 / 删除 / 关窗」直接丢弃覆盖层，不写正文；② 新建画布正文是
+  空串，`scene_json_to_png` 把空串当损坏 → provider 返回 `None` → 占位「画布笔记不存在」。
+  现在所有会丢弃覆盖层的离开路径先 `autosave_drawing_overlay`：有未提交改动就整篇
+  写回活动编辑器（一条 `EditRequest`/一个撤销组），序列化或写入失败则**中止离开**
+  （覆盖层保留）；「关闭（不保存）」仍显式丢弃。空串/纯空白按**空场景**导出空白
+  PNG（嵌入显示空白画布，不再误报不存在）。重命名/删除**其它**节点不再误丢当前画布。
+  测试：`headless_excalidraw` **25**（新增切换自动保存、关窗自动保存、空画布嵌入
+  空白预览）、`drawing::tests` **10**；fmt/clippy 干净。**Windows 真机复验待用户
+  （画布内画几笔 → 直接切笔记或关窗 → 重开；嵌入空画布应显示空白）**。详见
+  [`docs/notes/excalidraw.md`](docs/notes/excalidraw.md) §8、
+  [`docs/notes/excalidraw-embed.md`](docs/notes/excalidraw-embed.md) §1。
+
+- **本地未引用资产 GC（2026-11-27，用户裁定本机 MVP）**：
+  只清**本机** `assets` 里没有任何保护根（`asset_refs` 任意 `body_seq`/`versions.asset_hashes`/
+  同步 outbox/baseline journal/无字节占位）的字节；**不碰 relay/wire/schema**。
+  `orphan_since` 懒标记 + 默认 7 天宽限期：首次扫描只标记，过期后才删；
+  已重新被引用/保护的旧标记在事务内清回 NULL。保护根解析失败一律 fail-closed，
+  整次不写；`Vault::purge_asset_gc` 在单个 `BEGIN IMMEDIATE` 事务里重新扫描并只删
+  `assets` 行（候选无引用，FK 安全；每轮 ≤4096）。
+  设置页「同步 → 未引用资产」（`settings-asset-gc*`）：后台扫描 → 显示候选/可清理/
+  宽限期 → 二次确认清理；完成后刷新仓库大小。文案中英 i18n。
+  测试：storage `asset_gc` **14**（新增 6）、app 状态机 **6**、
+  `sync_ui_product::local_vault_asset_gc_scan_then_clean` **1**；fmt/clippy 干净。
+  **Windows 真机观感待用户验收**。完整 lifecycle（墓碑/设备 ACK/relay 回收）仍后置；
+  详见 [`docs/notes/asset-gc-local.md`](docs/notes/asset-gc-local.md)。
 
 - **vault 新建 / 切换 / 路径选择（2026-11-20）**：
   默认 vault 不再写 `%LOCALAPPDATA%`：Create/Join 实例目录默认

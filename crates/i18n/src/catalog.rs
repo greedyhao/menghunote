@@ -187,6 +187,35 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.vault_size.unavailable",
         "仓库大小暂不可用：打开实例后重试",
     ),
+    ("settings.asset_gc.title", "未引用资产"),
+    (
+        "settings.asset_gc.hint",
+        "只清理本机、没有任何正文/版本/同步引用的字节（不改 relay、不改库结构）；宽限期 {days} 天，首次扫描只标记。",
+    ),
+    ("settings.asset_gc.scan", "扫描"),
+    ("settings.asset_gc.scanning", "扫描中…"),
+    ("settings.asset_gc.purging", "清理中…"),
+    ("settings.asset_gc.clean", "清理…"),
+    ("settings.asset_gc.confirm", "确认清理"),
+    ("settings.asset_gc.cancel", "取消"),
+    ("settings.asset_gc.empty", "没有未引用资产（或都还在保护根里）"),
+    (
+        "settings.asset_gc.plan",
+        "候选 {count} 个 / {bytes}；可立即清理 {eligible} 个 / {eligible_bytes}；{within} 个仍在宽限期",
+    ),
+    (
+        "settings.asset_gc.done",
+        "已清理 {count} 个 / {bytes}（SQLite 文件可能稍后释放空间）",
+    ),
+    (
+        "settings.asset_gc.marked",
+        "已标记 {count} 个候选，{days} 天后可清理",
+    ),
+    (
+        "settings.asset_gc.fail_closed",
+        "保护根无法解析，已停止清理（未删除任何字节）",
+    ),
+    ("settings.asset_gc.error", "资产清理失败：{reason}"),
     (
         "settings.relay.auto_mode",
         "relay 模式：按地址自动识别（https:// → remote_tls；http:// loopback → local_dev，仅 dev-sync 构建）；不再手动选择模式。",
@@ -740,6 +769,38 @@ pub const EN: &[(&str, &str)] = &[
         "settings.vault_size.unavailable",
         "Vault size unavailable: open an instance and retry",
     ),
+    ("settings.asset_gc.title", "Unreferenced assets"),
+    (
+        "settings.asset_gc.hint",
+        "Deletes only local bytes with no note/version/sync reference (no relay or schema changes). Grace period {days} days; the first scan only marks candidates.",
+    ),
+    ("settings.asset_gc.scan", "Scan"),
+    ("settings.asset_gc.scanning", "Scanning…"),
+    ("settings.asset_gc.purging", "Cleaning…"),
+    ("settings.asset_gc.clean", "Clean…"),
+    ("settings.asset_gc.confirm", "Confirm cleanup"),
+    ("settings.asset_gc.cancel", "Cancel"),
+    (
+        "settings.asset_gc.empty",
+        "No unreferenced assets (or all are still protected)",
+    ),
+    (
+        "settings.asset_gc.plan",
+        "{count} candidates / {bytes}; {eligible} / {eligible_bytes} eligible now; {within} still in grace period",
+    ),
+    (
+        "settings.asset_gc.done",
+        "Cleaned {count} / {bytes} (the SQLite file may shrink later)",
+    ),
+    (
+        "settings.asset_gc.marked",
+        "Marked {count} candidates; cleanable after {days} days",
+    ),
+    (
+        "settings.asset_gc.fail_closed",
+        "Protection roots could not be parsed; cleanup stopped (nothing deleted)",
+    ),
+    ("settings.asset_gc.error", "Asset cleanup failed: {reason}"),
     (
         "settings.relay.auto_mode",
         "Relay mode: inferred from the address (https:// -> remote_tls; http:// loopback -> local_dev, dev-sync builds only); no manual mode selection.",
@@ -1247,10 +1308,34 @@ mod tests {
     /// 占位符必须成对、只允许已知名字（防止模板拼写错误静默留在 UI 上）。
     #[test]
     fn placeholders_are_balanced_and_known() {
-        const ALLOWED: [&str; 21] = [
-            "count", "mode", "theme", "language", "status", "role", "id", "path", "folder", "name",
-            "title", "example", "reason", "format", "build", "version", "db", "wal", "assets",
-            "outbox", "inbox",
+        const ALLOWED: [&str; 26] = [
+            "count",
+            "mode",
+            "theme",
+            "language",
+            "status",
+            "role",
+            "id",
+            "path",
+            "folder",
+            "name",
+            "title",
+            "example",
+            "reason",
+            "format",
+            "build",
+            "version",
+            "db",
+            "wal",
+            "assets",
+            "outbox",
+            "inbox",
+            // 本地资产 GC（2026-11-27）：数量/字节/宽限期都是动态值。
+            "days",
+            "bytes",
+            "eligible",
+            "eligible_bytes",
+            "within",
         ];
         for locale in Locale::ALL {
             for (key, text) in entries(locale) {

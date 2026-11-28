@@ -162,8 +162,13 @@ fn inject_rectangle(overlay: &Entity<DrawingOverlay>, cx: &mut VisualTestContext
     let json =
         gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
             .expect("序列化注入场景失败");
+    // 直接写 vendor 编辑器：**不要**走 `DrawingOverlay::load_scene_json`——那会把
+    // 打开时的基准一起重置（`dirty == false`），模拟不出"用户画了但没保存"。
+    let editor = cx.update(|_window, app| overlay.read(app).editor_entity());
     cx.update(|_window, app| {
-        overlay.update(app, |overlay, cx| overlay.load_scene_json(&json, cx));
+        editor.update(app, |editor, _| {
+            editor.load_scene_json(&json).expect("注入场景失败");
+        });
     });
     cx.run_until_parked();
 }
@@ -299,6 +304,74 @@ async fn close_without_saving_keeps_source(cx: &mut TestAppContext) {
         shell.update(app, |shell, cx| shell.close_all(cx));
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn switching_away_autosaves_unsaved_canvas(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("autosave-switch");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let view = active_view(&host, cx);
+    assert_eq!(source_of(&view, cx), "", "新建画布正文必须为空");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    inject_rectangle(&overlay, cx);
+
+    // 不点「保存并关闭」，直接切到普通笔记：必须自动保存（不能静默丢弃）。
+    let plain_row = tree_row(&vault, "普通笔记");
+    let plain_selector: &'static str = Box::leak(format!("tree-row-{plain_row}").into_boxed_str());
+    click_selector(cx, plain_selector);
+    assert!(!overlay_open(&host, cx), "切换后覆盖层必须关闭");
+
+    // 切回画布：场景必须已经落库（重新打开读回）。
+    let drawing_row = tree_row(&vault, "未命名画布.excalidraw");
+    let drawing_selector: &'static str =
+        Box::leak(format!("tree-row-{drawing_row}").into_boxed_str());
+    click_selector(cx, drawing_selector);
+    let reopened = overlay_entity(&host, cx).expect("切回画布必须有覆盖层");
+    let scene_json = overlay_scene_json(&reopened, cx);
+    assert!(
+        scene_json.contains("\"rectangle\""),
+        "离开画布时必须自动保存未提交场景：{scene_json}"
+    );
+
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_all(cx));
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn closing_window_autosaves_unsaved_canvas(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("autosave-close");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    inject_rectangle(&overlay, cx);
+
+    let closed = cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_all(cx))
+    });
+    assert!(closed, "关窗必须成功（画布自动保存后）");
+
+    // 直接读库：关窗路径必须把未提交场景写进正文（不是只留在内存视图里）。
+    let tree = list_tree_sorted(&vault, TreeSort::NameAsc).expect("读树失败");
+    let entry = tree
+        .iter()
+        .find(|entry| entry.title == "未命名画布.excalidraw")
+        .expect("画布笔记必须存在");
+    let body_doc_id = entry.body_doc_id.clone().expect("画布笔记必须有正文");
+    let (doc, _) = load_body_doc(&vault, &body_doc_id, 1, None).expect("加载正文失败");
+    let source = doc.text();
+    assert!(
+        source.contains("\"rectangle\""),
+        "关窗时必须自动保存未提交场景：{source}"
+    );
 }
 
 #[gpui::test]
@@ -904,6 +977,46 @@ async fn note_history_buttons_are_disabled_without_history(cx: &mut TestAppConte
         active_title(&host, cx).as_deref(),
         Some("第一篇"),
         "历史开头的后退按钮必须拒绝点击"
+    );
+}
+
+#[gpui::test]
+async fn embedding_a_blank_canvas_renders_an_empty_preview(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("embed-blank");
+    seed_note(&vault, "空画布.excalidraw", "");
+    seed_note(&vault, "嵌入页", "![[空画布.excalidraw]]\n");
+    let (host, cx) = open_shell(cx, vault.clone());
+    let embed_row = tree_row(&vault, "嵌入页");
+    let selector: &'static str = Box::leak(format!("tree-row-{embed_row}").into_boxed_str());
+    click_selector(cx, selector);
+    let view = active_view(&host, cx);
+
+    // 新建画布笔记的正文就是空串（合法空场景）：嵌入必须渲染一张空白画布，
+    // 不能把「空场景」误报成「画布笔记不存在」（用户真机反馈）。
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(
+                view.settle_images(std::time::Duration::from_secs(10), cx),
+                "空白画布预览必须在有界时间内完成解码"
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let snapshots = cx.update(|_window, app| view.read(app).drawing_snapshots());
+    assert_eq!(snapshots.len(), 1, "必须识别一个画布嵌入");
+    let snapshot = &snapshots[0];
+    assert_eq!(
+        snapshot.state,
+        ObjectImageState::Ready,
+        "空画布必须显示空白画布预览，而不是「画布笔记不存在」；label={:?}",
+        snapshot.label
+    );
+    assert!(
+        snapshot
+            .size
+            .is_some_and(|(width, height)| width > 0.0 && height > 0.0),
+        "空白画布预览必须有非零尺寸"
     );
 }
 

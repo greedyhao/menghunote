@@ -67,6 +67,7 @@
 //! 不落盘）；[`cli::inspect`] / [`cli::publish_baseline`] 是"不开窗、打印完即退出"的
 //! 查询/发布路径，完整两实例步骤见 `docs/notes/dev-sync-manual-test.md`。
 
+pub mod asset_gc;
 pub mod autosync;
 /// dev CLI 交付（`--dev-sync-info`/`--dev-sync-publish`）；只在 dev 构建编译。
 #[cfg(feature = "dev-sync")]
@@ -86,6 +87,7 @@ pub mod state;
 pub mod sync_once;
 pub mod vault_size;
 
+pub use asset_gc::{AssetGcPhase, AssetGcState};
 pub use autosync::{
     classify_failure, classify_sync_error, durable_backlog, hhmm_local, AutoSync, AutoSyncConfig,
     Backlog, FailureClass, OpOrigin, RoundOutcome, SecurityCategory, StatusState, SyncStatus,

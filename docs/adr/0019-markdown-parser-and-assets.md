@@ -100,6 +100,13 @@
   不永久 ban 某 hash，旧 ASSET 重放不能自行复活墓碑。
 - 离线未吊销设备阻 GC；用户显式吊销须告知未同步数据风险；GC 不等于安全擦除。
 
+> **2026-11-27 本地 MVP（用户裁定）**：先做**本机**未引用清理，不启用跨设备/relay 的
+> 完整 lifecycle（加密删除意图/墓碑、设备 ACK、relay 对象回收仍后置）。实现见
+> [`docs/notes/asset-gc-local.md`](../notes/asset-gc-local.md)：复用保护根扫描
+> （引用/版本/outbox/baseline/无字节占位），fail-closed；`orphan_since` 懒标记 +
+> 7 天宽限期；`purge_asset_gc` 在单个 `BEGIN IMMEDIATE` 事务里重新扫描并只删本机
+> `assets` 行；不改 relay/wire/schema；设置页「同步 → 未引用资产」手动扫描/确认清理。
+
 ## 5. 切片
 
 - **S1**：解析器 + span adapter + 列表投影 + 普通源码复制粘贴；10 万字节混合文档性能基线。

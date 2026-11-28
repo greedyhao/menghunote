@@ -535,6 +535,117 @@ pub fn settings_vault_size_unavailable() -> String {
     t(msg::settings::VAULT_SIZE_UNAVAILABLE)
 }
 
+/// 设置页「未引用资产」标题。
+#[must_use]
+pub fn settings_asset_gc_title() -> String {
+    t(msg::settings::ASSET_GC_TITLE)
+}
+
+/// 「未引用资产」说明（含宽限期天数）。
+#[must_use]
+pub fn settings_asset_gc_hint(days: i64) -> String {
+    t_with(msg::settings::ASSET_GC_HINT, &[("days", &days.to_string())])
+}
+
+/// 「扫描」按钮。
+#[must_use]
+pub fn settings_asset_gc_scan() -> String {
+    t(msg::settings::ASSET_GC_SCAN)
+}
+
+/// 「扫描中…」。
+#[must_use]
+pub fn settings_asset_gc_scanning() -> String {
+    t(msg::settings::ASSET_GC_SCANNING)
+}
+
+/// 「清理中…」。
+#[must_use]
+pub fn settings_asset_gc_purging() -> String {
+    t(msg::settings::ASSET_GC_PURGING)
+}
+
+/// 「清理…」按钮。
+#[must_use]
+pub fn settings_asset_gc_clean() -> String {
+    t(msg::settings::ASSET_GC_CLEAN)
+}
+
+/// 「确认清理」。
+#[must_use]
+pub fn settings_asset_gc_confirm() -> String {
+    t(msg::settings::ASSET_GC_CONFIRM)
+}
+
+/// 「取消」。
+#[must_use]
+pub fn settings_asset_gc_cancel() -> String {
+    t(msg::settings::ASSET_GC_CANCEL)
+}
+
+/// 没有未引用资产。
+#[must_use]
+pub fn settings_asset_gc_empty() -> String {
+    t(msg::settings::ASSET_GC_EMPTY)
+}
+
+/// 计划摘要（候选/可立即清理/宽限期）。
+#[must_use]
+pub fn settings_asset_gc_plan(
+    count: u64,
+    bytes: &str,
+    eligible: u64,
+    eligible_bytes: &str,
+    within: u64,
+) -> String {
+    let count = count.to_string();
+    let eligible = eligible.to_string();
+    let within = within.to_string();
+    t_with(
+        msg::settings::ASSET_GC_PLAN,
+        &[
+            ("count", &count),
+            ("bytes", bytes),
+            ("eligible", &eligible),
+            ("eligible_bytes", eligible_bytes),
+            ("within", &within),
+        ],
+    )
+}
+
+/// 清理完成摘要。
+#[must_use]
+pub fn settings_asset_gc_done(count: u64, bytes: &str) -> String {
+    let count = count.to_string();
+    t_with(
+        msg::settings::ASSET_GC_DONE,
+        &[("count", &count), ("bytes", bytes)],
+    )
+}
+
+/// 首次扫描只标记时的摘要。
+#[must_use]
+pub fn settings_asset_gc_marked(count: u64, days: i64) -> String {
+    let count = count.to_string();
+    let days = days.to_string();
+    t_with(
+        msg::settings::ASSET_GC_MARKED,
+        &[("count", &count), ("days", &days)],
+    )
+}
+
+/// 保护根解析失败（fail-closed）。
+#[must_use]
+pub fn settings_asset_gc_fail_closed() -> String {
+    t(msg::settings::ASSET_GC_FAIL_CLOSED)
+}
+
+/// 清理失败（错误原文不翻译）。
+#[must_use]
+pub fn settings_asset_gc_error(reason: &str) -> String {
+    t_with(msg::settings::ASSET_GC_ERROR, &[("reason", reason)])
+}
+
 /// 实例未打开时的指纹占位。
 #[must_use]
 pub fn settings_fingerprint_instance_closed() -> String {

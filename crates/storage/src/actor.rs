@@ -154,6 +154,18 @@ enum Command {
         /// 结果回传通道。
         reply: Reply<()>,
     },
+    /// 本地资产 GC：在同一个 `BEGIN IMMEDIATE` 事务里重新扫描保护根，并清理
+    /// 已过宽限期的本机未引用资产（只删 `assets` 行，不碰 relay/schema）。
+    AssetGcPurge {
+        /// 当前 Unix 秒（宽限期基准）。
+        now_unix: i64,
+        /// 宽限期（秒）。
+        grace_secs: i64,
+        /// 本轮候选条数上限。
+        limit: usize,
+        /// 结果回传通道。
+        reply: Reply<crate::asset_gc::AssetGcPurgeReport>,
+    },
 }
 
 /// vault 数据库句柄，克隆后共享同一个工作线程。
@@ -348,6 +360,25 @@ impl Vault {
         })
     }
 
+    /// 本地资产 GC 清理：在写事务内重新扫描保护根，只删本机、无保护根、且
+    /// `orphan_since <= now - grace` 的 `assets` 字节。
+    ///
+    /// 不触碰 relay、不改 schema、不改 `asset_refs`/版本/outbox（这些本来就不会
+    /// 出现在候选里）；保护根解析失败时 fail-closed，一个字节都不写。
+    pub fn purge_asset_gc(
+        &self,
+        now_unix: i64,
+        grace_secs: i64,
+        limit: usize,
+    ) -> Result<crate::asset_gc::AssetGcPurgeReport, StorageError> {
+        self.call(|reply| Command::AssetGcPurge {
+            now_unix,
+            grace_secs,
+            limit,
+            reply,
+        })
+    }
+
     /// 原子批量写 inbox（storage 内部入口；外部请走
     /// [`crate::sync_bridge::store_inbox_verified_batch`]）。
     ///
@@ -453,7 +484,28 @@ fn handle_command(conn: &Connection, command: Command) {
         Command::AdvanceConsumedPrefix { prefix, reply } => {
             let _ = reply.send(sync_meta::advance_consumed_prefix_on(conn, prefix));
         }
+        Command::AssetGcPurge {
+            now_unix,
+            grace_secs,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(exec_asset_gc_purge(conn, now_unix, grace_secs, limit));
+        }
     }
+}
+
+/// 本地资产 GC 的写事务入口：`BEGIN IMMEDIATE` → 重新扫描 + 清理 → commit。
+fn exec_asset_gc_purge(
+    conn: &Connection,
+    now_unix: i64,
+    grace_secs: i64,
+    limit: usize,
+) -> Result<crate::asset_gc::AssetGcPurgeReport, StorageError> {
+    let tx = begin_immediate(conn)?;
+    let report = crate::asset_gc::purge_asset_gc_in_transaction(&tx, now_unix, grace_secs, limit)?;
+    tx.commit()?;
+    Ok(report)
 }
 
 /// 在连接上显式开启一个 **Immediate** 写事务（`BEGIN IMMEDIATE`）。
@@ -646,7 +698,11 @@ fn exec(conn: &Connection, sql: &str, params: &[Value]) -> Result<usize, Storage
 }
 
 /// 执行单条查询，把每一行转成 [`Row`]。
-fn query(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Row>, StorageError> {
+pub(crate) fn query(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<Row>, StorageError> {
     let mut statement = conn.prepare(sql)?;
     let column_count = statement.column_count();
     let mut rows = statement.query(rusqlite::params_from_iter(params))?;
