@@ -1362,3 +1362,28 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   测试：app 默认 **1043** / `--features dev-sync` **1194** / `--no-default-features` **875**；
   excalidraw **301**；workspace（除 app/excalidraw）**2217**；fmt/clippy 干净。
   **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪）仍需用户验收**。
+
+- **侧栏多选 + 整组拖拽（2026-11-25）**：
+  - **Shift+点击** = 从锚点到点击行的**可见区间**多选（折叠目录内的行不参与区间）；
+    **Alt / Ctrl / Cmd+点击** = 切换单行（Obsidian 用 Alt、资源管理器用 Ctrl，两种都收）；
+    两种多选都**不打开**笔记（活动文档保持不动），与 Obsidian 文件列表一致。
+  - 锚点是这次多选的第一次点击，连续 Shift+点击在同一锚点上重算区间；普通点击重新
+    开始一次单选。点侧栏空白 = 放弃多选（单选 lead 不动）；右键行 = 把多选收起到该行
+    （v1 菜单还没有批量动作，避免"菜单只作用一行、背景还亮着多选"）。
+  - 状态：`selected_node_id` 仍是唯一 lead（新建/重命名/F2 语义不变），多选集合
+    `multi_selection` + `multi_anchor`；**不变量**：集合必须包含 lead 才生效
+    （`multi_selection_active`），所以任何"按 node_id 打开笔记"的程序路径自然让旧多选失效；
+    `refresh_tree` 后 `prune_multi_selection` 摘掉已删节点。测试访问器
+    `multi_selected_node_ids()`；渲染标记 `tree-row-<i>-multi`（浅底；已打开的笔记仍是
+    蓝底 `-selected`）。
+  - **整组拖拽**：多选生效且从选中的行起拖 → payload 带整组（`SidebarDrag.nodes: Arc<Vec<…>>`，
+    渲染时整组只算一次，避免大范围多选 O(n²) 克隆）；组件里去掉"父级也在集合里"的项
+    （拖目录时子树跟着走，不会把子项拆出来）。drop 走 `move_nodes_to_parent`：与单项同一套
+    校验（目标必须是目录、不能是自己/后代）、已在目标里的项跳过、笔记在目标目录重名
+    （含批次内两篇同名）**整批拒绝**，合法时**一次结构提交**搬完整批 + 提示「已移动 N 项」；
+    单项拖拽仍走原 `move_node_to_parent`（行为/文案零变化）。
+  - 测试：新增 `tests/headless_sidebar_multiselect.rs` **10 条**（范围/锚点复用/普通点与
+    点空白清理/Alt·Ctrl 切换/目录行范围且不折叠/右键收起/整组拖拽/未选中行只拖自己/
+    目录+子项去重/批内重名拒绝）+ `shell` 单测 `multi_select_range` **2 条**；
+    app 默认全量、fmt/clippy 干净。**Windows 真机观感（多选浅底、拖拽 ghost、修饰键）
+    仍需用户验收**。

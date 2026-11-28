@@ -25,8 +25,8 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use gpui::prelude::*;
 use gpui::{
     canvas, div, point, px, svg, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, Point, Render, ScrollDelta, SharedString, Size, Window,
+    FontWeight, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, Point, Render, ScrollDelta, SharedString, Size, Window,
 };
 use menghunote_bases_core::context::NoteLookup;
 use menghunote_bases_query::{fresh_rng, SystemClock, ViewChange};
@@ -584,13 +584,9 @@ struct OpenNote {
     _base_events: Option<gpui::Subscription>,
 }
 
-/// 侧栏拖拽载荷（行 → 拖拽 ghost / drop 目标）。
-///
-/// 只带**结构节点 ID**与展示用的标题：drop 时重新按 ID 查树，树在这期间变了
-/// （同步/删除）也能给出明确提示，不会拿旧快照写入。文件夹拖拽天然包含整棵子树
-/// （storage 的 `move_node` 只改父指针）。
+/// 侧栏拖拽载荷里的一项（结构节点 ID + 展示用的标题/种类）。
 #[derive(Clone)]
-struct SidebarDrag {
+struct SidebarDragNode {
     /// 结构节点 ID（笔记/目录共用）。
     node_id: String,
     /// 行标题（ghost 卡片显示用）。
@@ -599,12 +595,40 @@ struct SidebarDrag {
     is_folder: bool,
 }
 
+/// 侧栏拖拽载荷（行 → 拖拽 ghost / drop 目标）。
+///
+/// **多选生效且从选中的行起拖**时一次带整组（Obsidian/资源管理器同款）；否则只有
+/// 当前行。只带**结构节点 ID**与展示用的标题：drop 时重新按 ID 查树，树在这期间变了
+/// （同步/删除）也能给出明确提示，不会拿旧快照写入。文件夹拖拽天然包含整棵子树
+/// （storage 的 `move_node` 只改父指针）。
+///
+/// 组用 `Arc` 共享：渲染时每一行都要挂一份 payload，若每行都复制整组
+/// （大范围多选是 O(n²) 次 String 克隆）会拖慢侧栏；整组只在渲染时算一次。
+#[derive(Clone)]
+struct SidebarDrag {
+    /// 本次拖拽的节点（至少一项；正常路径不会为空）。
+    nodes: std::sync::Arc<Vec<SidebarDragNode>>,
+}
+
+impl SidebarDrag {
+    /// 单行载荷（不多选时每行都是这一份）。
+    fn single(entry: &TreeEntry) -> Self {
+        Self {
+            nodes: std::sync::Arc::new(vec![SidebarDragNode {
+                node_id: entry.node_id.clone(),
+                title: entry.title.clone(),
+                is_folder: entry.is_folder(),
+            }]),
+        }
+    }
+}
+
 impl Render for SidebarDrag {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let label = if self.is_folder {
-            format!("▾ {}", self.title)
-        } else {
-            self.title.clone()
+        let label = match self.nodes.as_slice() {
+            [only] if only.is_folder => format!("▾ {}", only.title),
+            [only] => only.title.clone(),
+            nodes => format!("{} 项", nodes.len()),
         };
         div()
             // 测试元数据（只读断言用）：拖拽 ghost 画出来 = 拖拽真的启动了。
@@ -721,7 +745,18 @@ pub struct AppShell {
     /// 侧栏排序菜单是否打开（`false` = 关闭）。
     sort_menu: bool,
     /// 当前**选中**的节点（与"已打开的笔记"是两件事：选中可以是目录）。
+    ///
+    /// 多选（Shift 范围 / Alt·Ctrl 切换）时这里是**lead**（最后一次点击的那一行）：
+    /// 「新建笔记落到哪个目录」「F2 重命名谁」等既有语义继续只认这一个节点。
     selected_node_id: Option<String>,
+    /// 侧栏多选集合（按加入顺序；空 = 普通单选）。
+    ///
+    /// **不变量**：只有包含 `selected_node_id`（lead）时才生效（见
+    /// [`Self::multi_selection_active`]）。所以任何"按 node_id 打开笔记"的程序路径
+    /// 改了 `selected_node_id` 之后，旧多选会自动失效，不需要逐个清理。
+    multi_selection: Vec<String>,
+    /// Shift 范围多选的锚点（这次多选的第一次点击）；`None` = 没有多选。
+    multi_anchor: Option<String>,
     /// 右键行弹出的菜单；`None` = 没有菜单。
     menu: Option<ContextMenu>,
     /// 笔记菜单里的「删除」是否已进入二次确认。
@@ -1947,6 +1982,19 @@ impl AppShell {
         self.selected_node_id.as_deref()
     }
 
+    /// 侧栏多选的节点 ID（按加入顺序；空 = 普通单选）。
+    ///
+    /// 只读投影：多选只有包含 lead 时才生效，失效的旧集合按空处理
+    /// （见 [`Self::multi_selection_active`]）。
+    #[must_use]
+    pub fn multi_selected_node_ids(&self) -> &[String] {
+        if self.multi_selection_active() {
+            &self.multi_selection
+        } else {
+            &[]
+        }
+    }
+
     /// 侧栏当前展示顺序的标题（先序 DFS；headless 断言"文件夹优先 + 排序键"用）。
     ///
     /// 只读投影，不触发任何 IO；`tree-row-<i>` 的下标就是这里的下标。
@@ -2056,6 +2104,8 @@ impl AppShell {
             sidebar_sort: sidebar_sort(),
             sort_menu: false,
             selected_node_id: None,
+            multi_selection: Vec::new(),
+            multi_anchor: None,
             menu: None,
             menu_delete_armed: false,
             editing: None,
@@ -3232,6 +3282,15 @@ impl AppShell {
             position.x.as_f32(),
             position.y.as_f32()
         );
+        // 右键 = 针对**这一行**操作：v1 的菜单还没有批量动作，先把多选收起并把选中态
+        // 指到该行，避免"菜单只作用一行、背景却还亮着多选"的误导。
+        if self.multi_selection_active()
+            || self.selected_node_id.as_deref() != Some(entry.node_id.as_str())
+        {
+            self.clear_multi_selection();
+            self.selected_node_id = Some(entry.node_id.clone());
+            cx.notify();
+        }
         // 目录 → 新建菜单；笔记 → 删除菜单（重命名等行内输入框做好再加）。
         let viewport = window.bounds().size;
         let panel = Size {
@@ -3743,7 +3802,7 @@ impl AppShell {
     /// - 子笔记/子文件夹行 → 其父文件夹（也就是展开后整个目录范围都可作为拖入区）；
     /// - 根级笔记行 → 根级（`None`；把子级节点拖到这里 = 移回根）。
     ///
-    /// 自指/后代/目标失效等校验统一由 [`Self::move_node_to_parent`] 负责，
+    /// 自指/后代/目标失效等校验统一由 [`Self::move_dragged_nodes`] 负责，
     /// 保证拖放与 headless 测试走同一条路径、一次合法移动只写一次结构。
     fn on_sidebar_row_drop(
         &mut self,
@@ -3751,12 +3810,59 @@ impl AppShell {
         target_parent: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.move_node_to_parent(drag.node_id.clone(), target_parent, cx);
+        self.move_dragged_nodes(drag, target_parent, cx);
     }
 
     /// 侧栏空白/根容器 drop：移动到根级。
     fn on_sidebar_root_drop(&mut self, drag: &SidebarDrag, cx: &mut Context<Self>) {
-        self.move_node_to_parent(drag.node_id.clone(), None, cx);
+        self.move_dragged_nodes(drag, None, cx);
+    }
+
+    /// 拖放统一入口：单项走既有的 [`Self::move_node_to_parent`]（校验/文案完全不变），
+    /// 多项走 [`Self::move_nodes_to_parent`]（一次结构提交）。
+    fn move_dragged_nodes(
+        &mut self,
+        drag: &SidebarDrag,
+        target_parent: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match drag.nodes.as_slice() {
+            [] => {}
+            [only] => self.move_node_to_parent(only.node_id.clone(), target_parent, cx),
+            nodes => {
+                let ids = nodes.iter().map(|node| node.node_id.clone()).collect();
+                self.move_nodes_to_parent(ids, target_parent, cx);
+            }
+        }
+    }
+
+    /// 多选整组的拖拽节点（**纯投影**；渲染时整组只算一次，见 `SidebarDrag`）。
+    ///
+    /// 去掉"父级也在选中集合里"的项：拖目录时子树自然跟着走，重复带上子项会把
+    /// 子项从目录里拆出来。返回空表示没有有效多选（调用方退回单行载荷）。
+    fn drag_group(&self) -> Vec<SidebarDragNode> {
+        if !self.multi_selection_active() {
+            return Vec::new();
+        }
+        let selected: Vec<&TreeEntry> = self
+            .multi_selection
+            .iter()
+            .filter_map(|id| self.tree.iter().find(|candidate| candidate.node_id == *id))
+            .collect();
+        selected
+            .iter()
+            .filter(|candidate| {
+                !selected.iter().any(|other| {
+                    other.node_id != candidate.node_id
+                        && self.is_descendant_of(&candidate.node_id, &other.node_id)
+                })
+            })
+            .map(|entry| SidebarDragNode {
+                node_id: entry.node_id.clone(),
+                title: entry.title.clone(),
+                is_folder: entry.is_folder(),
+            })
+            .collect()
     }
 
     /// 把节点移动到 `parent`（`None` = 根级）。**拖放与 headless 测试共用这一条路径**。
@@ -3853,6 +3959,140 @@ impl AppShell {
         self.notice = None;
         eprintln!(
             "[menghunote] 移动节点「{moved_title}」（node={node_id}）→ {}",
+            parent.as_deref().unwrap_or("根级")
+        );
+        cx.notify();
+    }
+
+    /// 批量把多个节点移动到 `parent`（`None` = 根级）：**一次结构提交**搬完整批。
+    ///
+    /// 校验口径与 [`Self::move_node_to_parent`] 相同，另外两点：
+    /// - 目标不能是任一被拖节点自身/后代（整批拒绝，不写库）；
+    /// - 笔记在目标目录重名（目标里已有，或批次内部两篇同名）→ 整批拒绝；
+    ///   已经在目标里的项跳过，全部都在 = 不写库、只提示。
+    ///
+    /// 失败时树保持原样；成功时选中跟随被移动的节点（多选高亮一起跟过去）。
+    pub fn move_nodes_to_parent(
+        &mut self,
+        node_ids: Vec<String>,
+        parent: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // 按当前树解析（重复 ID 只处理一次；已失效的 ID 直接忽略）。
+        let mut wanted: Vec<TreeEntry> = Vec::new();
+        for node_id in node_ids {
+            if wanted.iter().any(|entry| entry.node_id == node_id) {
+                continue;
+            }
+            if let Some(entry) = self
+                .tree
+                .iter()
+                .find(|entry| entry.node_id == node_id)
+                .cloned()
+            {
+                wanted.push(entry);
+            }
+        }
+        if wanted.is_empty() {
+            self.notice = Some("要移动的节点已不在列表里".to_owned());
+            cx.notify();
+            return;
+        }
+        if let Some(parent_id) = &parent {
+            let Some(target) = self
+                .tree
+                .iter()
+                .find(|entry| entry.node_id == *parent_id)
+                .cloned()
+            else {
+                self.notice = Some("目标文件夹已不存在".to_owned());
+                cx.notify();
+                return;
+            };
+            if !target.is_folder() {
+                self.notice = Some(format!(
+                    "「{}」不是文件夹，不能作为拖放目标（可拖到文件夹或侧栏空白处）",
+                    target.title
+                ));
+                cx.notify();
+                return;
+            }
+            if let Some(blocked) = wanted.iter().find(|entry| {
+                target.node_id == entry.node_id
+                    || self.is_descendant_of(&target.node_id, &entry.node_id)
+            }) {
+                let reason = if target.node_id == blocked.node_id {
+                    format!("不能把「{}」拖到它自己上面", blocked.title)
+                } else {
+                    format!("不能把「{}」移进它自己的子文件夹", blocked.title)
+                };
+                self.notice = Some(reason);
+                cx.notify();
+                return;
+            }
+        }
+        // 已经在目标里的项跳过（避免无意义的结构提交）。
+        let pending: Vec<TreeEntry> = wanted
+            .into_iter()
+            .filter(|entry| entry.parent_id != parent)
+            .collect();
+        if pending.is_empty() {
+            self.notice = Some("选中的节点都已经在该位置".to_owned());
+            cx.notify();
+            return;
+        }
+        // 同文件夹下笔记标题唯一：目标里已有同名 / 批次内两篇同名 → 整批拒绝。
+        for (position, entry) in pending.iter().enumerate() {
+            if !entry.is_note() {
+                continue;
+            }
+            if let Some(duplicate) =
+                self.same_folder_note_title(&entry.node_id, parent.as_deref(), &entry.title)
+            {
+                self.notice = Some(format!("目标文件夹里已有同名笔记「{duplicate}」，不能移动"));
+                cx.notify();
+                return;
+            }
+            let normalized = normalize_title(&entry.title);
+            if pending[..position]
+                .iter()
+                .any(|earlier| earlier.is_note() && normalize_title(&earlier.title) == normalized)
+            {
+                self.notice = Some(format!(
+                    "要移动的笔记里有两篇同名「{}」，先把名字区分开",
+                    entry.title
+                ));
+                cx.notify();
+                return;
+            }
+        }
+        let ids: Vec<String> = pending.iter().map(|entry| entry.node_id.clone()).collect();
+        let moved = ids.len();
+        let done = self
+            .write_structure("批量移动节点", |writer| {
+                for entry in &pending {
+                    writer
+                        .doc()
+                        .move_node(&entry.node_id, parent.as_deref(), now_millis())?;
+                }
+                Ok(ids.join(","))
+            })
+            .is_some();
+        if !done {
+            // 结构写入失败：树没有刷新，节点仍在原位；提示已由 `write_structure` 写入。
+            cx.notify();
+            return;
+        }
+        // 目标目录若折叠，展开它，否则"移动成功但看不见"。
+        if let Some(parent_id) = &parent {
+            self.collapsed.remove(parent_id);
+        }
+        self.refresh_tree();
+        // 选中跟随整组（多选集合里这些 ID 还在，刷新后 prune 不会拆散它）。
+        self.selected_node_id = ids.last().cloned();
+        self.notice = Some(format!("已移动 {moved} 项"));
+        eprintln!(
+            "[menghunote] 批量移动 {moved} 项 → {}",
             parent.as_deref().unwrap_or("根级")
         );
         cx.notify();
@@ -4026,6 +4266,9 @@ impl AppShell {
                     tree.iter().filter(|entry| entry.is_folder()).count()
                 );
                 self.tree = tree;
+                // 结构可能变了（删除/移动/同步）：多选里已经不存在的节点直接摘掉，
+                // 剩下不足两项就回到单选（避免高亮指向不存在的行）。
+                self.prune_multi_selection();
                 // 补全索引与侧栏树同源；编辑器持有 Arc，下一次渲染即可看到。
                 // 写锁只包住拷贝，解析路径/排序仍在锁外完成。
                 let notes = crate::wiki_suggest::build_wiki_index(&self.tree);
@@ -4310,10 +4553,143 @@ impl AppShell {
         open
     }
 
+    /// 多选是否生效：集合至少两项，且包含当前 lead（`selected_node_id`）。
+    ///
+    /// 只做一次内存判断；失效的旧集合按空处理，因此程序路径改 `selected_node_id`
+    /// 之后不需要额外清理多选。
+    fn multi_selection_active(&self) -> bool {
+        self.multi_selection.len() > 1
+            && self
+                .selected_node_id
+                .as_ref()
+                .is_some_and(|lead| self.multi_selection.iter().any(|id| id == lead))
+    }
+
+    /// 清空多选（回到普通单选；不动 `selected_node_id`）。
+    fn clear_multi_selection(&mut self) {
+        self.multi_selection.clear();
+        self.multi_anchor = None;
+    }
+
+    /// 结构树刷新后清理多选：摘掉已不存在的节点，剩不足两项就回到单选。
+    fn prune_multi_selection(&mut self) {
+        if self.multi_selection.is_empty() {
+            return;
+        }
+        let tree = &self.tree;
+        self.multi_selection
+            .retain(|id| tree.iter().any(|entry| entry.node_id == *id));
+        if self.multi_selection.len() <= 1 {
+            self.clear_multi_selection();
+        } else if self
+            .multi_anchor
+            .as_ref()
+            .is_some_and(|anchor| !self.multi_selection.contains(anchor))
+        {
+            self.multi_anchor = self.multi_selection.first().cloned();
+        }
+    }
+
+    /// Shift+点击：把锚点到点击行的**可见区间**设为多选（不打开笔记）。
+    ///
+    /// 锚点（第一次点击）在多选生效期间保持不动：连续 Shift+点击是在同一锚点上
+    /// 重算区间（资源管理器/Obsidian 的行为）；普通点击会重新开始一次单选。
+    fn extend_multi_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(clicked) = self.tree.get(index).map(|entry| entry.node_id.clone()) else {
+            return;
+        };
+        // 锚点：已有多选时用它的起点；否则用当前 lead，再退回"已打开笔记"。
+        let anchor = if self.multi_selection_active() {
+            self.multi_anchor
+                .clone()
+                .or_else(|| self.selected_node_id.clone())
+        } else {
+            self.selected_node_id
+                .clone()
+                .or_else(|| self.active.as_ref().map(|active| active.node_id.clone()))
+        };
+        let visible = visible_rows(&self.tree, &self.collapsed);
+        let range = anchor
+            .as_deref()
+            .and_then(|anchor_id| multi_select_range(&self.tree, &visible, anchor_id, index));
+        match (anchor, range) {
+            // 正常区间（含两项以上）：记账并保持"不打开"。
+            (Some(anchor_id), Some(ids)) if ids.len() > 1 => {
+                self.multi_anchor = Some(anchor_id);
+                self.multi_selection = ids;
+                self.selected_node_id = Some(clicked);
+                self.notice = None;
+            }
+            // 没有锚点 / 锚点不在可见行（被折叠或删掉）/ 区间只有自己：退回单选这一行。
+            _ => {
+                self.clear_multi_selection();
+                self.selected_node_id = Some(clicked);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Alt / Ctrl / Cmd+点击：切换单行的多选状态（不打开笔记）。
+    ///
+    /// Obsidian 用 Alt+点击、资源管理器用 Ctrl+点击；本应用两种修饰键都接受
+    /// （侧栏里两者原本都没有绑定，不冲突）。
+    /// 与 Shift 不同，这里**不清空**已有选择，只增删这一项；唯一选中项再点一次
+    /// 保持单选（不制造"零选中"的中间态）。lead 跟着最后点击走。
+    fn toggle_multi_selection(&mut self, clicked: &str, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = if self.multi_selection_active() {
+            self.multi_selection.clone()
+        } else {
+            self.selected_node_id.clone().into_iter().collect()
+        };
+        if let Some(position) = ids.iter().position(|id| id == clicked) {
+            ids.remove(position);
+            if ids.is_empty() {
+                // 防御：正常路径下 `ids.len() <= 1` 的分支已经处理了唯一项。
+                self.clear_multi_selection();
+                self.selected_node_id = Some(clicked.to_owned());
+            } else if ids.len() == 1 {
+                // 只剩一项 = 回到单选。
+                self.selected_node_id = ids.first().cloned();
+                self.clear_multi_selection();
+            } else {
+                // 取消的不是 lead 时，lead 保持不动；取消的正是 lead 才挪到剩余最后一项。
+                let lead_survives = self
+                    .selected_node_id
+                    .as_ref()
+                    .is_some_and(|lead| lead != clicked && ids.iter().any(|id| id == lead));
+                if !lead_survives {
+                    self.selected_node_id = ids.last().cloned();
+                }
+                if self.multi_anchor.as_deref() == Some(clicked) {
+                    self.multi_anchor = ids.first().cloned();
+                }
+                self.multi_selection = ids;
+            }
+        } else {
+            ids.push(clicked.to_owned());
+            if ids.len() <= 1 {
+                self.selected_node_id = Some(clicked.to_owned());
+                self.clear_multi_selection();
+            } else {
+                self.multi_selection = ids;
+                self.selected_node_id = Some(clicked.to_owned());
+                // Ctrl 点成的新项成为下次 Shift 的锚点（与资源管理器一致）。
+                self.multi_anchor = Some(clicked.to_owned());
+            }
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
     /// 点击侧栏第 `index` 行。
     ///
+    /// - 普通点击 = 单选并打开（目录 = 折叠/展开）；
+    /// - **Shift+点击** = 从锚点扩到该行的可见区间，多选高亮，**不打开**笔记；
+    /// - **Alt / Ctrl / Cmd+点击** = 切换单行多选，**不打开**笔记。
+    ///
     /// 目录不打开文档；当前笔记重复点击直接忽略。
-    fn on_row_click(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn on_row_click(&mut self, index: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
         // 这次 mouse-up 属于"关闭覆盖层"的同一次手势 → 吞掉（见 `row_click_armed`）。
         if !std::mem::take(&mut self.row_click_armed) {
             return;
@@ -4335,12 +4711,39 @@ impl AppShell {
         if self.title_edit.is_some() && !self.commit_title_edit(cx) {
             return;
         }
+        // 提交重命名可能重排/刷新树（按标题排序）：重新按 node_id 定位，别用旧下标。
+        let Some(index) = self
+            .tree
+            .iter()
+            .position(|candidate| candidate.node_id == entry.node_id)
+        else {
+            return;
+        };
+        if modifiers.shift {
+            trace_menu!(
+                "[menghunote] 行 Shift 点击 node={} kind={}（范围多选，不打开）",
+                entry.node_id,
+                if entry.is_folder() { "Folder" } else { "Note" }
+            );
+            self.extend_multi_selection(index, cx);
+            return;
+        }
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            trace_menu!(
+                "[menghunote] 行 Ctrl/Alt 点击 node={} kind={}（切换多选，不打开）",
+                entry.node_id,
+                if entry.is_folder() { "Folder" } else { "Note" }
+            );
+            self.toggle_multi_selection(&entry.node_id, cx);
+            return;
+        }
         trace_menu!(
             "[menghunote] 行点击 node={} kind={}（会 toggle/打开）",
             entry.node_id,
             if entry.is_folder() { "Folder" } else { "Note" }
         );
         // 选中与"打开"分开：目录也能被选中（新建会建在它下面）。
+        self.clear_multi_selection();
         self.selected_node_id = Some(entry.node_id.clone());
         self.notice = None;
         self.open_entry(index, cx);
@@ -5694,12 +6097,24 @@ impl AppShell {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let note_count = self.tree.iter().filter(|entry| entry.is_note()).count();
         let visible = visible_rows(&self.tree, &self.collapsed);
+        // 多选集合按 node_id 判成员（失效的旧集合按空处理，见 `multi_selection_active`）。
+        let multi_ids: HashSet<&str> = self
+            .multi_selected_node_ids()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        // 整组拖拽载荷只算一次（每行都会挂一份 payload，见 `SidebarDrag` 的 `Arc` 说明）。
+        let drag_group: Option<std::sync::Arc<Vec<SidebarDragNode>>> = {
+            let group = self.drag_group();
+            (!group.is_empty()).then(|| std::sync::Arc::new(group))
+        };
         let rows: Vec<_> = visible
             .into_iter()
             .map(|index| {
                 let entry = &self.tree[index];
-                // 两种状态分开：`selected` = 当前打开的笔记（蓝底），
-                // `is_selected` = 侧栏选中的节点（浅底，可以是目录）。
+                // 三种状态分开：`selected` = 当前打开的笔记（蓝底），
+                // `is_selected` = 侧栏选中的节点（浅底，可以是目录），
+                // `is_multi` = Shift/Alt/Ctrl 多选里的其它行（同样是浅底）。
                 let selected = self
                     .active
                     .as_ref()
@@ -5708,10 +6123,10 @@ impl AppShell {
                     .selected_node_id
                     .as_deref()
                     .is_some_and(|node_id| node_id == entry.node_id);
+                let is_multi = multi_ids.contains(entry.node_id.as_str());
                 let is_folder = entry.is_folder();
                 // 行级闭包必须是 `'static`：先克隆，别让 `entry` 的借用逃出本帧。
                 let row_node_id = entry.node_id.clone();
-                let row_title = entry.title.clone();
                 // 拖放落点 = 该行最近的祖先文件夹：文件夹行是自身，子笔记/子文件夹行
                 // 是父文件夹（文件夹展开后的整个目录范围都能拖入）；根级笔记行是根。
                 let row_drop_parent = if is_folder {
@@ -5759,10 +6174,10 @@ impl AppShell {
                         theme::text_color()
                     })
                     .bg(if selected {
-                        // 已打开 = 蓝色高亮
+                        // 已打开 = 蓝色高亮（多选里的 lead 若正好是它，仍保持蓝色）
                         theme::selection_bg()
-                    } else if is_selected {
-                        // 已选中但没打开（可能是目录）= 浅色
+                    } else if is_selected || is_multi {
+                        // 已选中但没打开（可能是目录），或多选区间里的其它行 = 浅色
                         theme::sidebar_selected_bg()
                     } else {
                         theme::sidebar_bg()
@@ -5785,9 +6200,17 @@ impl AppShell {
                                     .text_ellipsis()
                                     // 选中态标记挂在这层（同一个 div 只能记一个
                                     // `debug_selector`，行本身已占用 `tree-row-N`）。
+                                    // 已打开的笔记优先画 `-selected`；多选里的其它行画
+                                    // `-multi`（lead 本身必然也在多选集合里，但视觉上仍是
+                                    // 蓝色，所以这里只标记"浅色多选"行）。
                                     .when(selected, |this| {
                                         this.debug_selector(move || {
                                             format!("tree-row-{index}-selected")
+                                        })
+                                    })
+                                    .when(is_multi && !selected, |this| {
+                                        this.debug_selector(move || {
+                                            format!("tree-row-{index}-multi")
                                         })
                                     })
                                     .child(SharedString::from(label)),
@@ -5801,17 +6224,22 @@ impl AppShell {
                     // mouse-down——因此从行上拖起**不会**顺带触发打开/折叠。
                     // （早先用 `on_mouse_down` 时会先折叠目录再开始拖拽，用户看到的是
                     // "刚拖一下目录就收起来了"。）
+                    //
+                    // Shift = 范围多选，Alt / Ctrl / Cmd = 切换多选（都不打开笔记，
+                    // 见 `on_row_click`）；修饰键从 `ClickEvent` 的 mouse-up 取。
                     .on_click(
-                        cx.listener(move |shell, _event: &gpui::ClickEvent, _window, cx| {
-                            shell.on_row_click(index, cx);
+                        cx.listener(move |shell, event: &gpui::ClickEvent, _window, cx| {
+                            shell.on_row_click(index, event.modifiers(), cx);
                         }),
                     )
-                    // 行可拖起（笔记与文件夹都行）：载荷只带节点 ID/标题。
+                    // 行可拖起（笔记与文件夹都行）：多选生效且该行在多选里 → 整组拖，
+                    // 否则只拖这一行（见 `drag_group` / `SidebarDrag`）。
                     .on_drag(
-                        SidebarDrag {
-                            node_id: row_node_id.clone(),
-                            title: row_title,
-                            is_folder,
+                        match drag_group.as_ref() {
+                            Some(group) if is_multi => SidebarDrag {
+                                nodes: group.clone(),
+                            },
+                            _ => SidebarDrag::single(entry),
                         },
                         |drag, _, _, cx| cx.new(|_| drag.clone()),
                     )
@@ -6052,6 +6480,13 @@ impl AppShell {
                                     }
                                     if shell.editing.is_some() {
                                         shell.commit_editing_from_outside(cx);
+                                    }
+                                    // 点空白 = 放弃这次多选（与资源管理器/Obsidian 一致）。
+                                    // 单选 `selected_node_id` 保持不动（既有语义：新建仍
+                                    // 落到最后选中的目录）。
+                                    if shell.multi_selection_active() {
+                                        shell.clear_multi_selection();
+                                        cx.notify();
                                     }
                                 },
                             ))
@@ -11554,9 +11989,38 @@ fn visible_rows(tree: &[TreeEntry], collapsed: &HashSet<String>) -> Vec<usize> {
 #[allow(dead_code)]
 fn _assert_app(_: &App) {}
 
+/// Shift 范围多选的节点区间（**纯函数**）：锚点到目标行在可见顺序里的闭区间。
+///
+/// `visible` 是 [`visible_rows`] 的结果（`tree` 的先序子序列）。锚点或目标行不在
+/// 可见行里（被折叠/删掉）时返回 `None`，调用方退回单选。
+#[must_use]
+fn multi_select_range(
+    tree: &[TreeEntry],
+    visible: &[usize],
+    anchor_id: &str,
+    target_index: usize,
+) -> Option<Vec<String>> {
+    let target = visible.iter().position(|&index| index == target_index)?;
+    let anchor = visible.iter().position(|&index| {
+        tree.get(index)
+            .is_some_and(|entry| entry.node_id == anchor_id)
+    })?;
+    let (low, high) = if anchor <= target {
+        (anchor, target)
+    } else {
+        (target, anchor)
+    };
+    Some(
+        visible[low..=high]
+            .iter()
+            .filter_map(|&index| tree.get(index).map(|entry| entry.node_id.clone()))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{plan_frontmatter_set, visible_rows};
+    use super::{multi_select_range, plan_frontmatter_set, visible_rows};
     use gpui::{px, Point, Size};
     use menghunote_storage::{NodeKind, TreeEntry};
     use std::collections::HashSet;
@@ -11953,5 +12417,46 @@ mod tests {
     #[test]
     fn empty_tree_renders_nothing() {
         assert_eq!(visible_rows(&[], &HashSet::new()), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn multi_select_range_covers_visible_rows_between_endpoints() {
+        // A / ├ A1 / ├ A2 / └ A3 / B
+        let tree = sample();
+        let open = visible_rows(&tree, &HashSet::new());
+        // 正向：A1 → B 覆盖 A1/A2/A3/B（区间按**可见行**，不是先序深度）。
+        assert_eq!(
+            multi_select_range(&tree, &open, "A1", 4),
+            Some(vec!["A1".into(), "A2".into(), "A3".into(), "B".into()])
+        );
+        // 反向（Shift 点上方）：B → A1 同样覆盖同一段，只是锚点在心里不变。
+        assert_eq!(
+            multi_select_range(&tree, &open, "B", 1),
+            Some(vec!["A1".into(), "A2".into(), "A3".into(), "B".into()])
+        );
+        // 折叠 A：可见行只剩 [A, B]，区间不含被藏起来的子项。
+        let folded = visible_rows(&tree, &collapse(&["A"]));
+        assert_eq!(
+            multi_select_range(&tree, &folded, "A", 4),
+            Some(vec!["A".into(), "B".into()])
+        );
+        // 锚点被折叠遮住 / 目标不在可见行 → None（调用方退回单选）。
+        assert_eq!(multi_select_range(&tree, &folded, "A1", 4), None);
+        assert_eq!(multi_select_range(&tree, &open, "A", 99), None);
+    }
+
+    #[test]
+    fn multi_select_range_handles_single_row_and_unknown_ids() {
+        let tree = sample();
+        let open = visible_rows(&tree, &HashSet::new());
+        // 锚点 = 目标行：区间只有自己（调用方据此回到单选）。
+        assert_eq!(
+            multi_select_range(&tree, &open, "A2", 2),
+            Some(vec!["A2".into()])
+        );
+        // 树里没有的锚点 → None。
+        assert_eq!(multi_select_range(&tree, &open, "ghost", 4), None);
+        // 空可见行（全部折叠的极端输入）→ None。
+        assert_eq!(multi_select_range(&tree, &[], "A", 0), None);
     }
 }

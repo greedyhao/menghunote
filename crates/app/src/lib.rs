@@ -59,7 +59,7 @@ pub mod property_input;
 pub mod property_types;
 // 回收站保留策略（本机设置 + 设置页分区）。
 pub mod trash_settings;
-// 属性值历史补全（按 key 扫全库去重缓存）。
+// 属性补全缓存：全库属性 key 列表 + 按 key 的历史值（扫全库去重后缓存）。
 pub mod property_suggestions;
 // 笔记「历史记录…」时间线覆盖层（ADR 0024 H1，本机历史）：只读本地 versions 表，
 // 恢复=新建一篇新笔记（append-only）。默认构建也编进来，不依赖同步/dev-sync。

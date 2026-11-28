@@ -673,6 +673,86 @@ async fn tag_suggestions_merge_into_the_existing_list(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn key_suggestions_complete_from_the_whole_vault(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("key-suggest");
+    // A 是被编辑的笔记；B 提供可补全的 key（A 自己的 tags 会被排除）。
+    seed_note_materialized(&vault, "A", "---\ntags: []\n---\n正文");
+    seed_note_materialized(&vault, "B", "---\nstatus: Done\ntype: MOC\n---\n正文");
+
+    let (host, cx) = open_shell(cx, vault.clone());
+    let view = open_note_row(&host, cx, 0);
+    click_selector(cx, "properties-add");
+    // 新属性默认 key 是 `property`（全选），输入前缀把它替换掉。
+    cx.simulate_input("st");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("property-key-suggestions").is_some(),
+        "输入 key 前缀时必须弹全库属性名下拉"
+    );
+    assert!(
+        cx.debug_bounds("property-key-suggestion-0").is_some(),
+        "前缀 st 必须匹配到 B 笔记的 status"
+    );
+    click_selector(cx, "property-key-suggestion-0");
+    let source = source_of(&view, cx);
+    assert!(
+        source.contains("status: \n"),
+        "点选 key 建议必须写回 status：{source:?}"
+    );
+    assert!(
+        cx.debug_bounds("property-edit").is_some(),
+        "选完 key 后应直接进入 value 编辑"
+    );
+    cx.simulate_input("Doing");
+    cx.run_until_parked();
+    click_editor(cx);
+    assert!(
+        source_of(&view, cx).contains("status: Doing\n"),
+        "key 补全后必须能继续填值"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
+async fn key_suggestions_exclude_keys_already_in_the_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("key-suggest-exclude");
+    seed_note_materialized(&vault, "A", "---\ntags: []\nstatus: Done\n---\n正文");
+    seed_note_materialized(&vault, "B", "---\nstatus: Done\ntype: MOC\n---\n正文");
+
+    let (host, cx) = open_shell(cx, vault.clone());
+    let view = open_note_row(&host, cx, 0);
+    // 编辑已有 key status：它已在当前笔记里，不能被补全成自己。
+    click_selector(cx, "property-key-1");
+    cx.simulate_input("st");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("property-key-suggestions").is_none(),
+        "当前笔记已有的 key 必须从补全列表里排除"
+    );
+    // Esc 取消这次半截输入，再试一个只存在于另一篇笔记的 key。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("property-edit").is_none(),
+        "Esc 必须取消 key 输入"
+    );
+    click_selector(cx, "property-key-1");
+    cx.simulate_input("ty");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("property-key-suggestions").is_some(),
+        "type 只存在于另一篇笔记，必须弹补全"
+    );
+    click_selector(cx, "property-key-suggestion-0");
+    let source = source_of(&view, cx);
+    assert!(
+        source.contains("type: Done\n"),
+        "改名为 type 后原来的值 Done 必须保留：{source:?}"
+    );
+    close_shell(&host, cx);
+}
+
+#[gpui::test]
 async fn property_context_menu_splits_type_icon_and_key_targets(cx: &mut TestAppContext) {
     let (_dir, vault) = temp_vault("property-menu");
     seed_note(

@@ -5540,6 +5540,22 @@ impl EditorView {
         }
     }
 
+    /// 全库出现过的属性 key（key 自动补全；未注入上下文时为空）。
+    #[must_use]
+    pub(crate) fn property_suggestion_keys(&self) -> Vec<String> {
+        self.property_suggestions
+            .as_ref()
+            .map_or_else(Vec::new, |suggestions| suggestions.keys())
+    }
+
+    /// 属性 key 提交成功后补进 key 补全缓存（未物化的新 key 也能在同一会话里被
+    /// 其它笔记补全到）。
+    pub(crate) fn remember_property_key(&self, key: &str) {
+        if let Some(suggestions) = &self.property_suggestions {
+            suggestions.remember_key(key);
+        }
+    }
+
     /// 该 **display** 行首对应的源码行是否是分隔线（绘制层画横线）。
     #[must_use]
     pub fn is_thematic_display_row(&self, display_byte: usize) -> bool {

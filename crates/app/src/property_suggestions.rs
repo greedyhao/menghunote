@@ -1,14 +1,19 @@
-//! 属性值的 vault 级历史值自动补全（Text / 系统 `tags`）。
+//! 属性面板的 vault 级自动补全：**属性 key 列表** + 属性值历史值（Text / 系统 `tags`）。
 //!
 //! 数据源是 storage 的派生表 `note_frontmatter_prop`（每篇笔记 frontmatter 的
-//! `key + raw_value`）。面板在**第一次编辑**某个属性时按需查询全库同名 key 的
-//! 去重值，之后缓存在内存里；本次会话里任何一次属性提交都会把新值补进缓存，
-//! 因此不需要每次按键都扫库。
+//! `key + raw_value`）：
+//!
+//! - 编辑 key 时按需查询全库出现过的属性名（[`PropertySuggestions::keys`]），
+//!   首次查询后缓存在内存里；本次会话提交过的新 key 也会补进缓存；
+//! - 编辑 value 时按需查询全库同名 key 的去重值（[`PropertySuggestions::values`]），
+//!   本次会话里任何一次属性提交都会把新值补进缓存。
+//!
+//! 两种补全都只查一次库，之后按前缀在渲染层过滤，不需要每次按键都扫库。
 //!
 //! 边界（刻意保守）：
 //! - 只读取已物化的 frontmatter 值；正文里临时输入的 preedit 不会被扫描；
 //! - 查询失败 / 表为空都只返回空列表（补全只是锦上添花，不阻塞属性编辑）；
-//! - 缓存按 key 存**原始值**，显示时再按类型解析（Text 去引号、Tags 拆 flow list），
+//! - 值缓存按 key 存**原始值**，显示时再按类型解析（Text 去引号、Tags 拆 flow list），
 //!   类型切换不需要清缓存。
 
 use std::collections::{HashMap, HashSet};
@@ -20,11 +25,13 @@ use menghunote_storage::{Value, Vault};
 /// 共享的补全值提供者。
 pub type SharedPropertySuggestions = Arc<PropertySuggestions>;
 
-/// vault 级属性值缓存。
+/// vault 级属性补全缓存。
 pub struct PropertySuggestions {
     vault: Vault,
     /// key → 全库出现过的原始 value（未解析、未排序）。
     cache: RwLock<HashMap<String, Vec<String>>>,
+    /// 全库出现过的属性 key（已排序）；`None` = 还没查过库。
+    keys: RwLock<Option<Vec<String>>>,
 }
 
 impl PropertySuggestions {
@@ -34,7 +41,55 @@ impl PropertySuggestions {
         Arc::new(Self {
             vault: vault.clone(),
             cache: RwLock::new(HashMap::new()),
+            keys: RwLock::new(None),
         })
+    }
+
+    /// 全库出现过的属性 key（已去重，按不区分大小写排序）。
+    ///
+    /// 返回**不按 prefix 过滤**的完整列表；过滤在渲染层做，避免每次按键都重查。
+    /// 查询失败 / 表为空都返回空列表（补全不阻塞属性编辑）。
+    #[must_use]
+    pub fn keys(&self) -> Vec<String> {
+        {
+            let cache = match self.keys.read() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(keys) = cache.as_ref() {
+                return keys.clone();
+            }
+        }
+        let keys = self.query_keys();
+        let mut cache = match self.keys.write() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *cache = Some(keys.clone());
+        keys
+    }
+
+    /// 属性 key 提交成功后补进缓存（不重新扫库）。
+    ///
+    /// 只补进**已加载**的缓存：没加载过就让下一次 [`Self::keys`] 走一次完整查询，
+    /// 避免把刚输入、尚未物化的 key 误当成整库历史。
+    pub fn remember_key(&self, key: &str) {
+        let key = key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let mut cache = match self.keys.write() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(keys) = cache.as_mut() else {
+            return;
+        };
+        if keys.iter().any(|existing| existing == key) {
+            return;
+        }
+        keys.push(key.to_owned());
+        sort_keys(keys);
     }
 
     /// 某个属性在整库出现过的、按当前类型可读的值（已去重，按不区分大小写排序）。
@@ -125,6 +180,39 @@ impl PropertySuggestions {
             })
             .collect()
     }
+
+    fn query_keys(&self) -> Vec<String> {
+        let rows = match self
+            .vault
+            .query("SELECT DISTINCT prop_key FROM note_frontmatter_prop", &[])
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("[menghunote] 读取属性 key 列表失败：{error}");
+                return Vec::new();
+            }
+        };
+        let mut keys: Vec<String> = rows
+            .into_iter()
+            .filter_map(|row| match row.into_iter().next() {
+                Some(Value::Text(key)) => Some(key),
+                _ => None,
+            })
+            .filter(|key| !key.trim().is_empty())
+            .collect();
+        sort_keys(&mut keys);
+        keys
+    }
+}
+
+/// 属性 key 的稳定展示顺序：不区分大小写升序，完全相同时再按原大小写。
+fn sort_keys(keys: &mut Vec<String>) {
+    keys.sort_by(|left, right| {
+        left.to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    keys.dedup();
 }
 
 /// 一条原始 value 在当前类型下拆出的可补全文本。
@@ -147,7 +235,7 @@ fn values_of_raw(property_type: PropertyType, raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::values_of_raw;
+    use super::{sort_keys, values_of_raw};
     use menghunote_editor::model::frontmatter::PropertyType;
 
     #[test]
@@ -165,5 +253,17 @@ mod tests {
             vec!["x".to_owned(), "y".to_owned()]
         );
         assert!(values_of_raw(PropertyType::Number, "3").is_empty());
+    }
+
+    #[test]
+    fn keys_sort_case_insensitively_and_drop_exact_duplicates() {
+        let mut keys = vec![
+            "status".to_owned(),
+            "Tags".to_owned(),
+            "date_modified".to_owned(),
+            "status".to_owned(),
+        ];
+        sort_keys(&mut keys);
+        assert_eq!(keys, vec!["date_modified", "status", "Tags"]);
     }
 }

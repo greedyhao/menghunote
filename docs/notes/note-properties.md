@@ -1,7 +1,8 @@
 # 笔记属性（YAML frontmatter）
 
 > 2026-11-19 首版；2026-11-23 增加**属性类型 + 失焦保存 + 日期选择器**；
-> 同日再改为**显式类型表 + tags 系统类型 + 历史值补全 + 右键菜单**。
+> 同日再改为**显式类型表 + tags 系统类型 + 历史值补全 + 右键菜单**；
+> 2026-11-25 增加**属性 key 自动补全**（全库已有属性名 + 类型图标，点选后进入值编辑）。
 > Obsidian 风格：笔记最开头写 `---` 后，编辑器把它变成「笔记属性」面板，
 > 源码里的 YAML 不再铺成正文。
 
@@ -71,9 +72,23 @@ name: "123"
 类型菜单固定 5 项（Text/Number/Checkbox/Date/List）；`Tags` 是系统类型，不出现在
 切换菜单里。
 
-### 2.3 历史值补全（Text / Tags）
+### 2.3 自动补全（key / 历史值）
 
-- 输入 Text 或 Tags 的 value 时，实时按**当前输入前缀**过滤并弹出下拉
+编辑 **key** 时：
+
+- 实时按当前输入前缀（不区分大小写）过滤**全库出现过的属性名**
+  （`note_frontmatter_prop.prop_key`；首次查询后缓存，本次会话提交过的新 key 也补进
+  缓存，未物化的新 key 在同一会话里也能被其它笔记补全到）；
+- **排除当前笔记里已有的 key**（含正在编辑的这一条），避免补出重复属性；
+- 下拉 `property-key-suggestions` 贴在 key 输入框正下方，宽度固定 220px；每项显示
+  **类型图标 + 属性名**（类型来自显式类型表），最多 8 条；
+- 点选后立即写入 key，并**直接进入该行的 value 编辑**（Obsidian 语义：先选属性名，
+  紧接着填值）；Checkbox / Date 没有文本值输入，只写入 key；
+- 空输入也弹列表（相当于从全库属性名里挑一个）；没有候选时不显示浮层。
+
+编辑 **value** 时（只对 Text / Tags 生效）：
+
+- 实时按**当前输入前缀**过滤并弹出下拉
   （`property-suggestions`，最多 8 条）：
   - Text 用整段输入做前缀；
   - Tags 用**最后一个逗号后**的片段做前缀，点选后合并进当前列表（当前片段是前缀
@@ -191,7 +206,7 @@ frontmatter 之后、正文里的 `---`（以及 `***` / `___`）按 CommonMark 
 | --- | --- |
 | 纯解析/类型枚举/列表渲染 | `crates/markdown/src/frontmatter.rs`（editor 侧 `pub use` 兼容导出） |
 | 显式类型表（vault meta） | `crates/app/src/property_types.rs` |
-| 历史值扫描/缓存 | `crates/app/src/property_suggestions.rs` |
+| 属性 key 列表 / 历史值扫描缓存 | `crates/app/src/property_suggestions.rs` |
 | 投影隐藏 + 初始 caret | `crates/editor/src/model/markdown.rs`、`controller.rs` |
 | 自动补全 | `crates/app/src/editor/view.rs`（`try_open_frontmatter`） |
 | 属性面板 / 类型菜单 / 日期选择器 | `crates/app/src/note_properties.rs` |
@@ -215,8 +230,10 @@ frontmatter 之后、正文里的 `---`（以及 `***` / `___`）按 CommonMark 
 | `property-type-submenu` | 类型子菜单 |
 | `property-type-submenu-checkbox/date/list/number/text` | 子菜单类型项 |
 | `property-context-cut/copy/paste/remove` | 右键菜单剪贴板/移除 |
-| `property-suggestions` | 历史值补全下拉 |
-| `property-suggestion-<index>` | 补全候选项 |
+| `property-suggestions` | value 历史值补全下拉 |
+| `property-suggestion-<index>` | value 补全候选项 |
+| `property-key-suggestions` | key 补全下拉 |
+| `property-key-suggestion-<index>` | key 补全候选项 |
 | `property-key-<index>` | 点击编辑 key |
 | `property-value-<index>` | 点击编辑 value / 打开日期选择器 |
 | `property-check-<index>` | 复选框方框（点击切换） |
@@ -237,7 +254,7 @@ frontmatter 之后、正文里的 `---`（以及 `***` / `___`）按 CommonMark 
 cargo test -p menghunote-markdown frontmatter
 
 # app：默认 Text / 显式类型持久化与跨笔记生效、类型菜单转换、复选框、
-#      失焦保存、数字/列表提交、日期选择器、Esc、引号文本、Text/Tags 补全、
+#      失焦保存、数字/列表提交、日期选择器、Esc、引号文本、key/Text/Tags 补全、
 #      右键菜单（类型图标 vs key、tags 固定类型）
 cargo test -p menghunote-app --test headless_properties
 
@@ -264,8 +281,9 @@ cargo clippy -p menghunote-app -p menghunote-markdown --all-targets -- -D warnin
 - 日期选择器只按本地时区取「今天」，不做时区/日历系统（农历等）转换；
 - 点侧栏其它笔记会重建面板，**未提交的属性输入随旧面板丢弃**（该手势不产生
   正文失焦）；需要保存时先点正文/标题等可聚焦控件；
-- 补全只读已物化的 `note_frontmatter_prop`；刚写、尚未物化完成的其它笔记值可能
-  要等下一次查询才出现；缓存不随外部同步/其它进程写入自动失效；
+- 补全只读已物化的 `note_frontmatter_prop`；刚写、尚未物化完成的其它笔记值/key
+  可能要等下一次查询才出现（本会话提交过的 key 会先补进缓存）；缓存不随外部同步/
+  其它进程写入自动失效；
 - 没有属性重命名全部/属性查询/按类型排序过滤；
 - 面板属性很多时整体下推正文（没有独立滚动区）；
 - 不做 `![[xxx.excalidraw]]` 嵌入、不做属性查询/模板变量。

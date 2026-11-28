@@ -21,6 +21,10 @@
 //!
 //! 输入框统一用 [`PropertyInput`]（包一层侧栏重命名的 IME 输入框），
 //! **失焦即保存**是默认行为，Enter 仍然保存，Esc 取消。
+//! 编辑 key 时按 vault 已有属性名补全（点选后直接进入 value 编辑）；编辑 value 时
+//! 按同 key 的历史值补全（Text / Tags）。
+
+use std::collections::HashSet;
 
 use chrono::{Datelike, NaiveDate};
 use gpui::prelude::*;
@@ -50,6 +54,9 @@ const KEY_SEGMENT_WIDTH: f32 = ROW_PAD_X + ICON_WIDTH + 8.0 + KEY_WIDTH + ROW_PA
 const VALUE_COLUMN_LEFT: f32 = ROW_PAD_X + KEY_SEGMENT_WIDTH;
 /// 历史值补全下拉：行高（`absolute`，不参与面板高度；宽度由左右边界拉伸）。
 const SUGGESTION_ROW_HEIGHT: f32 = 24.0;
+/// key 补全下拉的宽度：比 key 列宽（key 列只有 108px，太窄放不下较长的属性名）。
+/// 固定宽度不跟面板拉伸，避免下拉横跨整个编辑器。
+const KEY_SUGGESTION_WIDTH: f32 = 220.0;
 /// 属性右键菜单：宽度 / 行高 / 内边距（绝对定位，不参与面板高度）。
 const MENU_WIDTH: f32 = 150.0;
 const MENU_ROW_HEIGHT: f32 = 24.0;
@@ -366,6 +373,10 @@ impl NotePropertiesPanel {
                     return;
                 }
                 property.key = key.to_owned();
+                // 新 key 还没物化，也补进本次会话的 key 补全缓存（其它笔记可用）。
+                if let Some(view) = self.view.upgrade() {
+                    view.read(cx).remember_property_key(key);
+                }
             }
             PropertyField::Value => {
                 let next = match property_type {
@@ -1090,11 +1101,11 @@ impl NotePropertiesPanel {
         .into_any_element()
     }
 
-    /// 当前输入框的历史值补全候选（只对 Text / 系统 Tags 生效）。
+    /// 编辑 value 时的历史值补全候选（只对 Text / 系统 Tags 生效）。
     ///
     /// 过滤按**输入前缀**实时做：Text 用整段文本；Tags 用最后一个逗号后的片段。
     /// 列表按 `views` 返回的顺序截断到 8 条，避免浮层过高。
-    fn suggestion_items(&self, edit: &PropertyEdit, cx: &App) -> Vec<String> {
+    fn value_suggestion_items(&self, edit: &PropertyEdit, cx: &App) -> Vec<String> {
         if edit.field != PropertyField::Value {
             return Vec::new();
         }
@@ -1123,13 +1134,62 @@ impl NotePropertiesPanel {
             .collect()
     }
 
-    /// 补全下拉浮层：贴在当前 value 输入框正下方；`absolute` 不参与面板高度。
+    /// 编辑 key 时的候选：全库出现过的属性名，按不区分大小写的前缀过滤。
+    ///
+    /// **排除当前笔记里已有的 key**（含正在编辑的这一条）：同一篇笔记里重复 key
+    /// 会破坏 YAML 语义，把已有 key 再补全一次也没有意义。
+    fn key_suggestion_items(&self, edit: &PropertyEdit, cx: &App) -> Vec<(String, PropertyType)> {
+        if edit.field != PropertyField::Key {
+            return Vec::new();
+        }
+        let Some(view) = self.view.upgrade() else {
+            return Vec::new();
+        };
+        let Some(source) = self.source(cx) else {
+            return Vec::new();
+        };
+        let Some(frontmatter) = frontmatter::parse(&source) else {
+            return Vec::new();
+        };
+        let existing: HashSet<&str> = frontmatter
+            .properties
+            .iter()
+            .map(|property| property.key.as_str())
+            .collect();
+        let current = edit.input.read(cx).text(cx);
+        let prefix = current.trim().to_lowercase();
+        view.read(cx)
+            .property_suggestion_keys()
+            .into_iter()
+            .filter(|key| !existing.contains(key.as_str()))
+            .filter(|key| key.to_lowercase().starts_with(&prefix))
+            .take(8)
+            .map(|key| {
+                let property_type = view.read(cx).property_type(&key);
+                (key, property_type)
+            })
+            .collect()
+    }
+
+    /// 补全下拉浮层：key 用全库属性名，value 用历史值；`absolute` 不参与面板高度。
     fn render_suggestions(
         &self,
         edit: &PropertyEdit,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let items = self.suggestion_items(edit, cx);
+        match edit.field {
+            PropertyField::Key => self.render_key_suggestions(edit, cx),
+            PropertyField::Value => self.render_value_suggestions(edit, cx),
+        }
+    }
+
+    /// 补全下拉浮层：贴在当前 value 输入框正下方；`absolute` 不参与面板高度。
+    fn render_value_suggestions(
+        &self,
+        edit: &PropertyEdit,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let items = self.value_suggestion_items(edit, cx);
         if items.is_empty() {
             return None;
         }
@@ -1177,7 +1237,7 @@ impl NotePropertiesPanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                            panel.apply_suggestion(edit_index, item.clone(), cx);
+                            panel.apply_value_suggestion(edit_index, item.clone(), cx);
                             cx.stop_propagation();
                         }),
                     ),
@@ -1186,9 +1246,97 @@ impl NotePropertiesPanel {
         Some(list.into_any_element())
     }
 
+    /// key 补全下拉：与 key 输入浮层同一条左边界，每项显示类型图标 + 属性名。
+    ///
+    /// 宽度固定为 [`KEY_SUGGESTION_WIDTH`]，不跟随面板拉伸（否则一条属性名会横跨
+    /// 整个编辑器，跟属性行的视觉结构不符）。
+    fn render_key_suggestions(
+        &self,
+        edit: &PropertyEdit,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let items = self.key_suggestion_items(edit, cx);
+        if items.is_empty() {
+            return None;
+        }
+        let edit_index = edit.index;
+        let left = px(ICON_WIDTH + ROW_PAD_X);
+        let top = px(ROW_PAD_X + HEADER_HEIGHT + edit_index as f32 * ROW_HEIGHT + ROW_HEIGHT + 2.0);
+        let mut list = div()
+            .id("property-key-suggestions")
+            .debug_selector(|| "property-key-suggestions".to_string())
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(px(KEY_SUGGESTION_WIDTH))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::input_border())
+            .bg(theme::menu_bg())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_panel, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+        for (item_index, (key, property_type)) in items.into_iter().enumerate() {
+            let selector = format!("property-key-suggestion-{item_index}");
+            list = list.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .h(px(SUGGESTION_ROW_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px_2()
+                    .rounded_sm()
+                    .text_size(px(12.0))
+                    .text_color(theme::text_color())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(theme::status_bar_text())
+                            .child(type_icon(property_type)),
+                    )
+                    .child(SharedString::from(key.clone()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |panel, _event: &MouseDownEvent, window, cx| {
+                            panel.apply_key_suggestion(edit_index, key.clone(), window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        Some(list.into_any_element())
+    }
+
+    /// 点选 key 补全：写入 key 后直接进入 value 编辑（Obsidian 同款：先选属性名，
+    /// 紧接着填写值）。Checkbox / Date 类型没有文本值输入，`begin_edit` 会直接返回。
+    fn apply_key_suggestion(
+        &mut self,
+        index: usize,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit.take().is_none() {
+            return;
+        }
+        self.commit_text(index, PropertyField::Key, key, cx);
+        self.begin_edit(index, PropertyField::Value, window, cx);
+    }
+
     /// 点补全项：Text 直接作为新值；Tags 合并进当前逗号列表（当前片段是前缀则替换）。
     /// 选择后立即提交并关闭输入框（与 Obsidian 点选建议的“填值”语义等价）。
-    fn apply_suggestion(&mut self, index: usize, suggestion: String, cx: &mut Context<Self>) {
+    fn apply_value_suggestion(&mut self, index: usize, suggestion: String, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.take() else {
             return;
         };
