@@ -17,6 +17,7 @@ use crate::{
     i18n::{I18n, Language},
     render::bucket_fill::BucketFillError,
     state::{Document, DragMode, History, ResizeHandle, Tool, screen_to_world, selection_bounds},
+    ui::input,
 };
 
 const CLICK_DEFAULT_SIZE: f64 = 100.0;
@@ -58,6 +59,8 @@ pub struct Editor {
     pub history: History,
     pub i18n: I18n,
     drawing: bool,
+    /// 手写模式：开启后鼠标/触摸不再落笔，只允许手写笔（以及选择/抓手平移）。
+    handwriting_mode: bool,
     drag_start: Option<Point>,
     last_point: Option<Point>,
     current_points: Vec<Point>,
@@ -150,6 +153,8 @@ pub struct Editor {
     /// 上游命中把 `MouseDownEvent.position` 直接当画布坐标；嵌在笔记内容区时
     /// 必须减去这个原点，否则会整体偏移侧栏宽度。
     canvas_origin: Rc<Cell<gpui::Point<gpui::Pixels>>>,
+    /// 画布在窗口里的完整矩形（`canvas` prepaint 时更新；触摸命中用）。
+    canvas_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
     image_sources: HashMap<String, Arc<RenderImage>>,
     pending_image_pick: bool,
 
@@ -223,6 +228,7 @@ impl Editor {
             history: History::new(100),
             i18n: I18n::new(Language::detect()),
             drawing: false,
+            handwriting_mode: false,
             drag_start: None,
             last_point: None,
             current_points: Vec::new(),
@@ -279,6 +285,10 @@ impl Editor {
             show_help: false,
             viewport: (800.0, 600.0),
             canvas_origin: Rc::new(Cell::new(gpui::point(px(0.0), px(0.0)))),
+            canvas_bounds: Rc::new(Cell::new(gpui::bounds(
+                gpui::point(px(0.0), px(0.0)),
+                gpui::size(px(0.0), px(0.0)),
+            ))),
             image_sources: HashMap::new(),
             pending_image_pick: false,
             pending_scene_open: false,
@@ -957,6 +967,63 @@ impl Editor {
         self.cursor_world = None;
     }
 
+    /// 手写模式是否开启。
+    #[must_use]
+    pub fn handwriting_mode(&self) -> bool {
+        self.handwriting_mode
+    }
+
+    /// 手动/自动进入或退出手写模式。
+    pub fn set_handwriting_mode(&mut self, enabled: bool) {
+        self.handwriting_mode = enabled;
+    }
+
+    /// 切换手写模式。
+    pub fn toggle_handwriting_mode(&mut self) {
+        self.handwriting_mode = !self.handwriting_mode;
+    }
+
+    /// 手写模式下鼠标能否落笔。
+    ///
+    /// 手写笔合成事件放行；选择/抓手仍允许鼠标操作（不会画线），其它工具禁止。
+    fn allows_mouse_drawing(&self) -> bool {
+        !self.handwriting_mode
+            || input::is_pen_event()
+            || matches!(self.document.tool, Tool::Selection | Tool::Hand)
+    }
+
+    /// 画布在窗口里的原点（窗口坐标；app 的触摸手势用它换算局部坐标）。
+    #[must_use]
+    pub fn canvas_origin(&self) -> gpui::Point<gpui::Pixels> {
+        self.canvas_origin.get()
+    }
+
+    /// 画布在窗口里的完整矩形（触摸命中/缩放中心用）。
+    #[must_use]
+    pub fn canvas_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.canvas_bounds.get()
+    }
+
+    /// 以画布局部坐标 `(x, y)` 为中心缩放 `factor` 倍（触摸 pinch / 触控板 pinch）。
+    ///
+    /// 与滚轮 `Ctrl+缩放` 共用同一套 scroll 补偿：缩放中心下的世界点保持不动。
+    pub fn pinch_zoom(&mut self, x: f32, y: f32, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let old = self.document.zoom;
+        let new = (old * factor as f64).clamp(0.05, 8.0);
+        if (new - old).abs() < f64::EPSILON {
+            return;
+        }
+        let ratio = new / old;
+        let cx = x as f64;
+        let cy = y as f64;
+        self.document.zoom = new;
+        self.document.scroll.x = cx - (cx - self.document.scroll.x) * ratio;
+        self.document.scroll.y = cy - (cy - self.document.scroll.y) * ratio;
+    }
+
     /// 中键拖动画布：开始平移（与空格/抓手工具共用 panning 状态）。
     pub fn start_pan(&mut self, x: f32, y: f32) {
         self.panning = true;
@@ -1001,6 +1068,12 @@ impl Editor {
             self.panning = true;
             self.pan_start = Some(Point::new(x as f64, y as f64));
             self.pan_scroll = Some(self.document.scroll);
+            return;
+        }
+
+        // 手写模式下物理鼠标/触摸不能落笔；选择/抓手仍然可用（不会产生线条）。
+        // 手写笔的合成鼠标事件由 `input::with_pen_event` 标记，照常绘制。
+        if !self.allows_mouse_drawing() {
             return;
         }
 
@@ -4931,6 +5004,7 @@ impl Render for Editor {
             CursorStyle::Crosshair
         };
         let canvas_origin = self.canvas_origin.clone();
+        let canvas_bounds = self.canvas_bounds.clone();
         let weak_editor = cx.entity().downgrade();
         let canvas_area = div()
             .absolute()
@@ -5013,13 +5087,23 @@ impl Render for Editor {
                     this.document.scroll.y -= dy;
                 }
             }))
+            .on_pinch(Self::act(cx, |this, e: &PinchEvent, _, _| {
+                let position = this.local_point(e.position);
+                this.pinch_zoom(
+                    position.x.to_f64() as f32,
+                    position.y.to_f64() as f32,
+                    1.0 + e.delta,
+                );
+            }))
             .child(
                 canvas(
                     move |_bounds, _window, _cx| (),
                     move |bounds, _state, window, cx| {
                         let previous_origin = canvas_origin.replace(bounds.origin);
-                        if previous_origin != bounds.origin {
-                            // 内容区原点变化（首次排版/侧栏/窗口变化）：再排一帧，
+                        let canvas_bounds = canvas_bounds.clone();
+                        let previous_bounds = canvas_bounds.replace(bounds);
+                        if previous_origin != bounds.origin || previous_bounds != bounds {
+                            // 内容区原点/尺寸变化（首次排版/侧栏/窗口变化）：再排一帧，
                             // 让 `viewport_from_window` 用正确的画布尺寸重算工具栏/缩放。
                             window.request_animation_frame();
                         }
@@ -10558,7 +10642,7 @@ mod toolbar_tests {
     use super::Editor;
     use super::extra_tools_trigger;
     use crate::ui::Tool;
-    use gpui_kit::{point, px};
+    use gpui_kit::{bounds, point, px, size};
 
     #[test]
     fn canvas_local_point_subtracts_origin() {
@@ -10567,6 +10651,69 @@ mod toolbar_tests {
         let local = editor.local_point(point(px(300.0), px(100.0)));
         assert_eq!(local.x, px(36.0));
         assert_eq!(local.y, px(88.0));
+    }
+
+    #[test]
+    fn canvas_origin_is_exposed_for_touch_mapping() {
+        let editor = Editor::new();
+        editor.canvas_origin.set(point(px(264.0), px(12.0)));
+        assert_eq!(editor.canvas_origin(), point(px(264.0), px(12.0)));
+    }
+
+    #[test]
+    fn handwriting_mode_blocks_mouse_drawing_but_allows_pen_and_pan_tools() {
+        use crate::ui::input;
+
+        let mut editor = Editor::new();
+        editor.document.tool = Tool::FreeDraw;
+        assert!(editor.allows_mouse_drawing());
+        editor.set_handwriting_mode(true);
+        assert!(!editor.allows_mouse_drawing());
+        editor.on_canvas_mouse_down(0.0, 0.0, gpui_kit::Modifiers::default(), 1);
+        assert!(!editor.drawing, "手写模式下鼠标按下不能开始自由笔");
+        editor.document.tool = Tool::Selection;
+        assert!(editor.allows_mouse_drawing());
+        editor.document.tool = Tool::Hand;
+        assert!(editor.allows_mouse_drawing());
+        editor.document.tool = Tool::FreeDraw;
+        assert!(input::with_pen_event(|| editor.allows_mouse_drawing()));
+        input::with_pen_event(|| {
+            editor.on_canvas_mouse_down(0.0, 0.0, gpui_kit::Modifiers::default(), 1);
+        });
+        assert!(editor.drawing, "笔合成事件必须能开始自由笔");
+        editor.toggle_handwriting_mode();
+        assert!(!editor.handwriting_mode());
+        assert!(editor.allows_mouse_drawing());
+    }
+
+    #[test]
+    fn canvas_bounds_are_exposed_for_touch_hit_testing() {
+        let editor = Editor::new();
+        assert_eq!(editor.canvas_bounds(), gpui_kit::Bounds::default());
+        editor.canvas_bounds.set(bounds(
+            point(px(264.0), px(12.0)),
+            size(px(900.0), px(600.0)),
+        ));
+        let bounds = editor.canvas_bounds();
+        assert_eq!(bounds.origin, point(px(264.0), px(12.0)));
+        assert_eq!(bounds.size.width, px(900.0));
+        assert_eq!(bounds.size.height, px(600.0));
+    }
+
+    #[test]
+    fn pinch_zoom_keeps_anchor_and_clamps() {
+        let mut editor = Editor::new();
+        editor.document.zoom = 1.0;
+        editor.document.scroll = crate::core::geometry::Point::new(0.0, 0.0);
+        editor.pinch_zoom(100.0, 50.0, 2.0);
+        assert!((editor.document.zoom - 2.0).abs() < 1e-9);
+        assert!((editor.document.scroll.x + 100.0).abs() < 1e-9);
+        assert!((editor.document.scroll.y + 50.0).abs() < 1e-9);
+
+        editor.pinch_zoom(0.0, 0.0, 100.0);
+        assert!((editor.document.zoom - 8.0).abs() < 1e-9, "上限 8x");
+        editor.pinch_zoom(0.0, 0.0, 0.0001);
+        assert!((editor.document.zoom - 0.05).abs() < 1e-9, "下限 0.05x");
     }
 
     #[test]

@@ -665,6 +665,16 @@ impl EditorElement {
                 {
                     return;
                 }
+                // 只读子视图（普通笔记转写）：点击只打开目标，不落 caret/不聚焦。
+                if down_view
+                    .update(cx, |view, _| view.is_read_only())
+                    .unwrap_or(false)
+                {
+                    down_view
+                        .update(cx, |view, cx| view.activate_embedded_note(cx))
+                        .ok();
+                    return;
+                }
                 // 鼠标点击是"活动"：闪烁立刻回到可见并重新计时（点击同一位置也一样）。
                 down_view
                     .update(cx, |view, _| view.reset_caret_blink())
@@ -878,6 +888,13 @@ impl EditorElement {
                 if !phase.bubble()
                     || event.button != MouseButton::Right
                     || !bounds.contains(&event.position)
+                {
+                    return;
+                }
+                // 只读转写：右键不开菜单。
+                if right_view
+                    .update(cx, |view, _| view.is_read_only())
+                    .unwrap_or(false)
                 {
                     return;
                 }

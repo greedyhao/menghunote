@@ -4,7 +4,11 @@
 //! 公共读接口。`read_doc_for_export` 还会做 head CAS 复核，避免导出期间被新编辑
 //! 悄悄改到一半。
 
+use std::collections::HashMap;
+
 use rusqlite::types::Value;
+
+use menghunote_markdown::parse as parse_markdown;
 
 use crate::error::StorageError;
 use crate::store;
@@ -179,6 +183,114 @@ pub fn list_assets(vault: &Vault) -> Result<Vec<AssetMeta>, StorageError> {
             })
         })
         .collect()
+}
+
+/// 一条资产在「全部附件」窗口里的使用情况。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetUsage {
+    /// 资产元数据（不含字节）。
+    pub asset: AssetMeta,
+    /// `asset_refs` 行数（同一笔记多处引用分别计数）。
+    pub ref_count: u64,
+    /// 引用它的笔记标题（去重、按标题升序）。
+    pub note_titles: Vec<String>,
+    /// 正文链接里出现的原文件名/链接文字（去重、升序；可能为空）。
+    ///
+    /// 来自已物化 `notes.body_md` 的 Markdown 链接/图片文字；`assets` 本身没有
+    /// 名称列，正文未物化时为空，app 回退到内容哈希名。
+    pub labels: Vec<String>,
+}
+
+/// 列出全部资产及其引用情况（不加载 `assets.data`）。
+///
+/// 与 [`list_assets`] 一样按 `asset_hash` 升序；未引用/仅占位的资产也会列出。
+pub fn list_asset_usage(vault: &Vault) -> Result<Vec<AssetUsage>, StorageError> {
+    let assets = list_assets(vault)?;
+    let rows = vault.query(
+        "SELECT r.asset_hash, n.title FROM asset_refs r \
+         JOIN notes n ON n.note_id=r.note_id \
+         ORDER BY r.asset_hash ASC, n.title ASC",
+        &[],
+    )?;
+    let mut usage: HashMap<[u8; 32], (u64, Vec<String>)> = HashMap::new();
+    for row in &rows {
+        let hash = asset_hash_of(row, 0)?;
+        let title = text_of(row, 1, "notes.title")?;
+        let entry = usage.entry(hash).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        // SQL 已按 (hash, title) 排序：同一标题只保留一次。
+        if entry.1.last() != Some(&title) {
+            entry.1.push(title);
+        }
+    }
+    // 从已物化正文里补原文件名：`assets` 本身没有名称列，名称只在 Markdown 链接
+    // 文字里。解析失败/正文未物化时回退为空，UI 用 hash 名。
+    let body_rows = vault.query(
+        "SELECT n.body_md FROM notes n \
+         WHERE n.body_md IS NOT NULL \
+           AND EXISTS(SELECT 1 FROM asset_refs r WHERE r.note_id=n.note_id)",
+        &[],
+    )?;
+    let mut labels: HashMap<[u8; 32], Vec<String>> = HashMap::new();
+    for row in &body_rows {
+        let body = text_of(row, 0, "notes.body_md")?;
+        let parsed = parse_markdown(&body);
+        for link in parsed.links {
+            let Some(hash) = asset_hash_from_dest(&link.dest) else {
+                continue;
+            };
+            let label = body
+                .get(link.content.start..link.content.end)
+                .unwrap_or_default()
+                .trim();
+            push_label(&mut labels, hash, label);
+        }
+        for image in parsed.images {
+            let Some(hash) = asset_hash_from_dest(&image.dest) else {
+                continue;
+            };
+            let label = body
+                .get(image.content.start..image.content.end)
+                .unwrap_or_default()
+                .trim();
+            push_label(&mut labels, hash, label);
+        }
+    }
+
+    Ok(assets
+        .into_iter()
+        .map(|asset| {
+            let (ref_count, note_titles) = usage.remove(&asset.asset_hash).unwrap_or_default();
+            let mut labels = labels.remove(&asset.asset_hash).unwrap_or_default();
+            labels.sort();
+            labels.dedup();
+            AssetUsage {
+                asset,
+                ref_count,
+                note_titles,
+                labels,
+            }
+        })
+        .collect())
+}
+
+fn push_label(labels: &mut HashMap<[u8; 32], Vec<String>>, hash: [u8; 32], label: &str) {
+    if label.is_empty() {
+        return;
+    }
+    labels.entry(hash).or_default().push(label.to_owned());
+}
+
+fn asset_hash_from_dest(dest: &str) -> Option<[u8; 32]> {
+    let hex = dest.strip_prefix("asset://")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut hash = [0_u8; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(hash)
 }
 
 /// 单个资产元数据；不存在返回 `None`。

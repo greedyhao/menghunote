@@ -52,7 +52,7 @@ use menghunote_bases_query::ViewDocChange;
 #[cfg(feature = "sync-ui")]
 use menghunote_storage::{load_head, STRUCTURE_DOC_ID};
 
-use crate::editor::view::EditorEvent;
+use crate::editor::view::{note_embed_key, EditorEvent};
 // 图谱（G1/G2）：模型/视口数学全在 `graph` 模块，这里只做覆盖层与交互。
 // `hint_line` / `scroll_zoom_factor` / `GraphLod` / `arrow_head` 都是纯函数，
 // UI 与测试共用同一份口径。
@@ -610,6 +610,14 @@ enum EmbeddedBaseTarget {
 }
 
 /// 一个嵌入的 BaseView 实体（宿主持有订阅，写回后重建文档）。
+/// 普通笔记转写：只读子视图 + 事件订阅（父视图按 key 渲染）。
+struct EmbeddedNoteEntry {
+    /// 只读子视图。
+    view: Entity<EditorView>,
+    /// 子视图点击打开目标的订阅。
+    _events: gpui::Subscription,
+}
+
 struct EmbeddedBaseEntry {
     /// 嵌入视图。
     view: Entity<BaseView>,
@@ -837,6 +845,8 @@ pub struct AppShell {
     active: Option<OpenNote>,
     /// 正文里嵌入的 BaseView（key = 文件目标 / fenced YAML 源码）。
     embedded_bases: std::collections::HashMap<String, EmbeddedBaseEntry>,
+    /// 普通笔记转写子视图（key = target:line）。
+    embedded_notes: std::collections::HashMap<String, EmbeddedNoteEntry>,
     /// 浏览器式笔记历史（只存 node_id；打开失败不入栈）。
     history: Vec<HistoryEntry>,
     /// 当前历史位置（`history[history_index]` 是正在看的笔记）。
@@ -2245,6 +2255,7 @@ impl AppShell {
             wiki_notes,
             active: None,
             embedded_bases: std::collections::HashMap::new(),
+            embedded_notes: std::collections::HashMap::new(),
             history: Vec::new(),
             history_index: 0,
             title_edit: None,
@@ -3155,6 +3166,118 @@ impl AppShell {
     #[must_use]
     pub fn drawing_overlay_entity(&self) -> Option<Entity<DrawingOverlay>> {
         self.drawing.clone()
+    }
+
+    /// 画布当前是否处于手写模式（没有画布时为 `false`）。
+    fn drawing_handwriting_mode(&self, cx: &gpui::App) -> bool {
+        self.drawing
+            .as_ref()
+            .is_some_and(|overlay| overlay.read(cx).editor_entity().read(cx).handwriting_mode())
+    }
+
+    /// 检测到手写笔进入画布范围时自动进入手写模式。
+    fn auto_enter_handwriting(&mut self, cx: &mut Context<Self>) {
+        if !crate::platform::touch::take_pen_detected() {
+            return;
+        }
+        if self.drawing.is_none() || self.drawing_yields_to_modal() {
+            return;
+        }
+        let Some(overlay) = self.drawing.clone() else {
+            return;
+        };
+        let editor = overlay.read(cx).editor_entity();
+        editor.update(cx, |editor, cx| {
+            if !editor.handwriting_mode() {
+                editor.set_handwriting_mode(true);
+                cx.notify();
+            }
+        });
+        crate::platform::touch::set_handwriting_mode(true);
+        cx.notify();
+    }
+
+    /// 手动切换画布手写模式。
+    fn toggle_drawing_handwriting(&self, cx: &mut Context<Self>) {
+        let Some(overlay) = self.drawing.clone() else {
+            return;
+        };
+        let editor = overlay.read(cx).editor_entity();
+        editor.update(cx, |editor, cx| {
+            editor.toggle_handwriting_mode();
+            cx.notify();
+        });
+        crate::platform::touch::set_handwriting_mode(editor.read(cx).handwriting_mode());
+        cx.notify();
+    }
+
+    /// 当前画布在窗口逻辑坐标中的矩形；不可用时 `None`（触摸/笔按普通鼠标走）。
+    fn canvas_touch_rect(&self, cx: &gpui::App) -> Option<(f32, f32, f32, f32)> {
+        if self.drawing.is_none() || self.drawing_yields_to_modal() {
+            return None;
+        }
+        let overlay = self.drawing.as_ref()?;
+        let editor = overlay.read(cx).editor_entity();
+        let bounds = editor.read(cx).canvas_bounds();
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        (width > 0.0 && height > 0.0).then_some((
+            bounds.origin.x.as_f32(),
+            bounds.origin.y.as_f32(),
+            width,
+            height,
+        ))
+    }
+
+    /// 消费 Windows 触摸队列：单指平移、双指缩放直接驱动画布。
+    ///
+    /// 触摸坐标是**窗口逻辑坐标**，这里减去画布原点换算成 vendor 期望的局部坐标。
+    /// 非 Windows 平台队列恒空，方法本身跨平台编译。
+    fn drain_touch_gestures(&mut self, cx: &mut Context<Self>) {
+        let events = crate::platform::touch::drain();
+        if events.is_empty() {
+            return;
+        }
+        if self.drawing.is_none() || self.drawing_yields_to_modal() {
+            return;
+        }
+        let Some(overlay) = self.drawing.clone() else {
+            return;
+        };
+        let editor = overlay.read(cx).editor_entity();
+        for event in events {
+            editor.update(cx, |editor, cx| {
+                let origin = editor.canvas_origin();
+                let x = match event {
+                    crate::platform::touch::TouchInput::PanStart { x, .. }
+                    | crate::platform::touch::TouchInput::PanMove { x, .. }
+                    | crate::platform::touch::TouchInput::PanEnd { x, .. }
+                    | crate::platform::touch::TouchInput::Pinch { x, .. } => x - origin.x.as_f32(),
+                };
+                let y = match event {
+                    crate::platform::touch::TouchInput::PanStart { y, .. }
+                    | crate::platform::touch::TouchInput::PanMove { y, .. }
+                    | crate::platform::touch::TouchInput::PanEnd { y, .. }
+                    | crate::platform::touch::TouchInput::Pinch { y, .. } => y - origin.y.as_f32(),
+                };
+                match event {
+                    crate::platform::touch::TouchInput::PanStart { .. } => {
+                        editor.start_pan(x, y);
+                    }
+                    crate::platform::touch::TouchInput::PanMove { .. } => {
+                        editor.on_canvas_mouse_move(x, y, gpui::Modifiers::default());
+                    }
+                    crate::platform::touch::TouchInput::PanEnd { .. } => {
+                        editor.on_canvas_mouse_up(x, y, gpui::Modifiers::default());
+                    }
+                    crate::platform::touch::TouchInput::Pinch { factor, .. } => {
+                        editor.pinch_zoom(x, y, factor);
+                    }
+                }
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     /// 当前活动笔记是否是画布笔记。
@@ -5033,7 +5156,7 @@ impl AppShell {
     ///
     /// 解析不到/歧义时只写提示，不自动创建笔记（L1 的明确约束）。`heading` 目前
     /// 只参与语法识别，L1 打开笔记即可；滚动到标题留给后续切片。
-    fn open_wiki_link(&mut self, target: String, _heading: Option<String>, cx: &mut Context<Self>) {
+    fn open_wiki_link(&mut self, target: String, heading: Option<String>, cx: &mut Context<Self>) {
         let raw = target.trim();
         let normalized = raw
             .trim_end_matches(".md")
@@ -5055,6 +5178,14 @@ impl AppShell {
         self.selected_node_id = self.tree.get(index).map(|entry| entry.node_id.clone());
         self.notice = None;
         self.open_entry(index, cx);
+        // `[[Note#标题]]` / 转写点击：打开后滚动到标题（找不到只给非阻塞提示）。
+        if let Some(heading) = heading.filter(|heading| !heading.trim().is_empty()) {
+            if let Some(active) = self.active_editor_view() {
+                active.update(cx, |view, cx| {
+                    view.scroll_to_heading(&heading, cx);
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -6045,6 +6176,8 @@ impl AppShell {
             return false;
         }
 
+        // 切换笔记：旧父视图马上 drop，嵌入转写子视图/会话一并释放。
+        self.embedded_notes.clear();
         // 1) 先开新文档：失败就完全不动当前视图。
         // peer 来自身份（dev-sync）或默认常量；sync 上下文让 flush 在同事务里写 intent。
         let mut options = DriverOptions::default();
@@ -6113,6 +6246,9 @@ impl AppShell {
             }
             EditorEvent::InlineBaseRequested { source, line } => {
                 ensure_embedded_base_inline(shell, source, *line, cx);
+            }
+            EditorEvent::NoteEmbedRequested { target, line } => {
+                ensure_note_embed(shell, target, *line, cx);
             }
             EditorEvent::SearchRequested => {
                 // 编辑器只发事件；窗口在宿主手里（事件回调拿不到 `&mut Window`），
@@ -6518,6 +6654,7 @@ impl AppShell {
     }
 
     pub fn close_all(&mut self, cx: &mut Context<Self>) -> bool {
+        self.embedded_notes.clear();
         // 不可恢复的 flush 不能静默关窗：先复制 live 正文并保留窗口，让用户至少能
         // 手工导出；返回 false 给 `on_window_should_close` 取消关闭。
         if let Some(active) = &self.active {
@@ -8305,6 +8442,7 @@ impl AppShell {
         let mut right = div().flex().flex_row().items_center().gap_2();
         if self.active_is_drawing() {
             let title = self.active_title();
+            let handwriting = self.drawing_handwriting_mode(cx);
             right = right
                 .child(
                     div()
@@ -8315,6 +8453,31 @@ impl AppShell {
                         .child(SharedString::from(crate::ui_text::drawing_bar_title(
                             crate::drawing::display_title(&title),
                         ))),
+                )
+                .child(
+                    div()
+                        .id("drawing-handwriting")
+                        .debug_selector(|| "drawing-handwriting".to_string())
+                        .h_full()
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(if handwriting {
+                            theme::text_color()
+                        } else {
+                            theme::status_bar_text()
+                        })
+                        .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                        .child(SharedString::from(crate::ui_text::drawing_handwriting(
+                            handwriting,
+                        )))
+                        .on_click(
+                            cx.listener(|shell, _event: &gpui::ClickEvent, _window, cx| {
+                                shell.toggle_drawing_handwriting(cx);
+                            }),
+                        ),
                 )
                 .child(
                     div()
@@ -12030,6 +12193,128 @@ fn embedded_base_error_document() -> BaseDocument {
     )
 }
 
+/// 正文里 `![[普通笔记]]`：为当前编辑器创建一个**只读转写子视图**。
+///
+/// 子视图自己跑 `SessionDriver`（独立正文会话），只读、不接收编辑；点击任意处由
+/// 子视图发 `WikiLinkRequested`，宿主沿用 wiki 打开路径跳到目标笔记。
+/// 目标缺失/自嵌入/打开失败时只写占位文案，不影响父笔记。
+fn ensure_note_embed(shell: &mut AppShell, target: &str, line: usize, cx: &mut Context<AppShell>) {
+    let key = note_embed_key(target, line);
+    if let Some(entry) = shell.embedded_notes.get(&key) {
+        if let Some(editor) = shell.active_editor_view() {
+            let child = entry.view.clone();
+            editor.update(cx, |view, cx| view.set_embedded_note(&key, child, cx));
+        }
+        return;
+    }
+
+    let raw = target.trim();
+    let (note_part, heading) = match raw.split_once('#') {
+        Some((note, heading)) => {
+            let heading = heading.trim();
+            (
+                note.trim(),
+                (!heading.is_empty()).then(|| heading.to_owned()),
+            )
+        }
+        None => (raw, None),
+    };
+    let normalized = note_part
+        .trim_end_matches(".md")
+        .trim_matches('/')
+        .replace('\\', "/")
+        .to_lowercase();
+
+    let failure = |shell: &mut AppShell, message: &str, cx: &mut Context<AppShell>| {
+        if let Some(editor) = shell.active_editor_view() {
+            editor.update(cx, |view, cx| {
+                view.set_note_embed_error(&key, message.to_owned(), cx)
+            });
+        }
+    };
+
+    if normalized.is_empty() {
+        failure(shell, "嵌入目标为空", cx);
+        return;
+    }
+    let Some(index) = shell.resolve_wiki_target(&normalized) else {
+        failure(shell, "笔记不存在", cx);
+        return;
+    };
+    let Some(entry) = shell.tree.get(index).cloned() else {
+        failure(shell, "笔记不存在", cx);
+        return;
+    };
+    if shell
+        .active
+        .as_ref()
+        .is_some_and(|active| active.node_id == entry.node_id)
+    {
+        failure(shell, "正在编辑的笔记不能嵌套转写", cx);
+        return;
+    }
+    let Some(body_doc_id) = entry.body_doc_id.clone() else {
+        failure(shell, "笔记没有正文", cx);
+        return;
+    };
+
+    let mut options = DriverOptions::default();
+    options.session.peer_id = shell.peer_id;
+    options.session.sync = shell.sync;
+    let driver = match SessionDriver::open(&shell.vault, &body_doc_id, options) {
+        Ok(driver) => driver,
+        Err(error) => {
+            eprintln!("[menghunote] 打开转写笔记 {body_doc_id} 失败：{error:?}");
+            failure(shell, "打开笔记失败", cx);
+            return;
+        }
+    };
+    let controller = match EditorController::open(driver.session().snapshot()) {
+        Ok(controller) => controller,
+        Err(error) => {
+            eprintln!("[menghunote] 转写笔记初始化失败（{body_doc_id}）：{error}");
+            failure(shell, "打开笔记失败", cx);
+            return;
+        }
+    };
+    let asset_provider = vault_asset_provider(&shell.vault);
+    let import_writer = crate::attachment::VaultAssetWriter::shared(&shell.vault);
+    let vault_label = shell.vault_label.clone();
+    let child = cx.new(|cx| {
+        EditorView::new_read_only(
+            controller,
+            driver,
+            vault_label,
+            asset_provider,
+            import_writer,
+            cx,
+        )
+    });
+    let title = entry.title.clone();
+    child.update(cx, |view, cx| {
+        view.set_note_embeds_enabled(false, cx);
+        view.set_embed_click_target(title, heading, cx);
+    });
+    let events = cx.subscribe(&child, |shell, _child, event: &EditorEvent, cx| {
+        if let EditorEvent::WikiLinkRequested { target, heading } = event {
+            shell.open_wiki_link(target.clone(), heading.clone(), cx);
+        }
+    });
+    let child_for_parent = child.clone();
+    shell.embedded_notes.insert(
+        key.clone(),
+        EmbeddedNoteEntry {
+            view: child,
+            _events: events,
+        },
+    );
+    if let Some(editor) = shell.active_editor_view() {
+        editor.update(cx, |view, cx| {
+            view.set_embedded_note(&key, child_for_parent, cx)
+        });
+    }
+}
+
 /// 正文里 `![[X.base]]`：按标题/文件名找 `.base` 笔记，创建完整可交互的 BaseView。
 fn ensure_embedded_base_file(
     shell: &mut AppShell,
@@ -12500,6 +12785,14 @@ enum SyncOnceFinish {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 触摸/手写笔平台适配：安装窗口子类（幂等），消费上一帧累积的触摸手势。
+        // 只把画布矩形内的 pointer 当触摸/笔；矩形外继续走鼠标，侧栏/设置不受影响。
+        crate::platform::touch::install(window);
+        self.auto_enter_handwriting(cx);
+        crate::platform::touch::set_handwriting_mode(self.drawing_handwriting_mode(cx));
+        let canvas_rect = self.canvas_touch_rect(cx);
+        crate::platform::touch::set_canvas_rect(canvas_rect);
+        self.drain_touch_gestures(cx);
         // ADR 0021 P2：系统外观（浅色/深色）变化 → 全局主题 + 重绘；只订阅一次。
         self.observe_appearance_once(window, cx);
         // 输入框刚创建时拿不到 `&mut Window`（订阅回调里没有），在这一帧补一次焦点。

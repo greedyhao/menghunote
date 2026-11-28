@@ -420,3 +420,38 @@ fn drawing_embed_sources_are_scanned_and_rewritten() {
     assert_eq!(report.links_rewritten, 1, "{report:?}");
     assert_eq!(body_md(&vault, "note-src"), "![[新画布.excalidraw]]");
 }
+
+#[test]
+fn note_embed_sources_are_scanned_and_rewritten() {
+    let (_dir, vault) = fresh_vault();
+    let target = seed_tree_note(&vault, "node-dst", "note-dst", "doc-dst", "旧笔记");
+    let source = seed_tree_note(&vault, "node-src", "note-src", "doc-src", "入口");
+    source.insert_scalars(0, "![[旧笔记]]").expect("写正文");
+    target.insert_scalars(0, "目标正文").expect("写目标正文");
+    commit_and_materialize(&vault, "note-src", &source);
+    commit_and_materialize(&vault, "note-dst", &target);
+    vault
+        .exec(
+            "UPDATE tree SET title = '新笔记' WHERE note_id = 'note-dst'",
+            &[],
+        )
+        .expect("改标题");
+
+    let sources = drawing_embed_sources_for_title(&vault, "旧笔记").expect("扫描普通笔记嵌源");
+    assert_eq!(sources.len(), 1, "{sources:?}");
+    assert_eq!(sources[0].note_id, "note-src");
+    let report = rewrite_drawing_embed_sources(
+        &vault,
+        &sources,
+        "旧笔记",
+        "新笔记",
+        RenameLinkOptions {
+            peer_id: PEER_A,
+            sync: None,
+            timeout: Duration::from_millis(1500),
+        },
+    );
+    assert_eq!(report.notes_updated, 1, "{report:?}");
+    assert_eq!(report.links_rewritten, 1, "{report:?}");
+    assert_eq!(body_md(&vault, "note-src"), "![[新笔记]]");
+}

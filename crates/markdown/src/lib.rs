@@ -641,7 +641,20 @@ pub struct ImageSpan {
     pub dest: String,
 }
 
-/// 一整个**内嵌笔记**的源码元数据（画布 `.excalidraw` / 数据库 `.base`）。
+/// 整行 `![[...]]` 内嵌的目标种类。
+///
+/// 解析器只负责**语法**；具体渲染由 app 决定（画布预览 / 数据库视图 / 笔记转写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedKind {
+    /// 画布笔记（`![[X.excalidraw]]`）。
+    Drawing,
+    /// 数据库文件（`![[X.base]]`）。
+    Base,
+    /// 普通笔记（`![[X]]` / `![[X#标题]]`）。
+    Note,
+}
+
+/// 一整个**整行嵌入**的源码元数据（画布 `.excalidraw` / 数据库 `.base` / 普通笔记）。
 ///
 /// 普通 Markdown 笔记里写一行
 ///
@@ -676,6 +689,8 @@ pub struct DrawingSpan {
     pub alias: Option<Span>,
     /// 源码行号（0 起）。
     pub line: usize,
+    /// 目标种类（画布 / 数据库 / 普通笔记）。
+    pub kind: EmbedKind,
     /// 是否可投影成 Object Block（当前恒为 `true`）。
     pub block: bool,
 }
@@ -2339,8 +2354,6 @@ fn base_block_is_object(line_infos: &[LineInfo], block: &FencedBaseBlock) -> boo
 /// `span` 只覆盖 trimmed 行内容（不含行尾空白/换行），因此 Object 占位不会吞掉
 /// 行尾换行；target/alias 区间同样已 trim，端点都在 UTF-8 char 边界上。
 fn scan_drawings(source: &str, line_infos: &[LineInfo], excluded: &[Span]) -> Vec<DrawingSpan> {
-    /// 可内嵌笔记的后缀（大小写不敏感；画布 / 数据库）。
-    const EMBED_SUFFIXES: [&[u8]; 2] = [b".excalidraw", b".base"];
     let bytes = source.as_bytes();
     let mut drawings = Vec::new();
     for (line, info) in line_infos.iter().enumerate() {
@@ -2397,13 +2410,24 @@ fn scan_drawings(source: &str, line_infos: &[LineInfo], excluded: &[Span]) -> Ve
         let Some(target_text) = source.get(target.start..target.end) else {
             continue;
         };
-        if !EMBED_SUFFIXES.iter().any(|suffix| {
-            target_text.len() >= suffix.len()
-                && target_text.as_bytes()[target_text.len() - suffix.len()..]
-                    .eq_ignore_ascii_case(suffix)
-        }) {
+        // 目标种类只影响渲染；`![[note]]` / `![[note#heading]]` 也是合法内嵌。
+        // 已知二进制/媒体后缀继续按普通文本（wiki 图片/附件嵌入尚未实现；不要把它
+        // 误报成“笔记不存在”）。
+        let lower = target_text.to_ascii_lowercase();
+        const MEDIA_SUFFIXES: [&str; 12] = [
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".mp3", ".mp4", ".wav",
+            ".ogg", ".webm",
+        ];
+        if MEDIA_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
             continue;
         }
+        let kind = if lower.ends_with(".excalidraw") {
+            EmbedKind::Drawing
+        } else if lower.ends_with(".base") {
+            EmbedKind::Base
+        } else {
+            EmbedKind::Note
+        };
         let alias = pipe.and_then(|pipe| {
             let alias = trim_span(source, Span::new(pipe + 1, inner_end));
             (!alias.is_empty()).then_some(alias)
@@ -2413,6 +2437,7 @@ fn scan_drawings(source: &str, line_infos: &[LineInfo], excluded: &[Span]) -> Ve
             target,
             alias,
             line,
+            kind,
             block: true,
         });
     }
@@ -2723,7 +2748,11 @@ mod drawing_tests {
             let source = format!("![[{target}]]\n");
             assert_eq!(drawings(&source).len(), 1, "后缀大小写不敏感：{source:?}");
         }
-        assert!(drawings("![[a.base.md]]\n").is_empty());
+        assert_eq!(
+            drawings("![[a.base.md]]\n").len(),
+            1,
+            "a.base.md 是普通笔记目标"
+        );
         assert!(drawings("![[a.base]] 后\n").is_empty());
     }
 
@@ -2747,11 +2776,10 @@ mod drawing_tests {
     }
 
     #[test]
-    fn mixed_line_and_non_drawing_targets_stay_plain_text() {
+    fn mixed_line_and_invalid_embeds_stay_plain_text() {
         let cases = [
             "前 ![[a.excalidraw]] 后\n",
             "![[a.png]]\n",
-            "![[a.excalidraw.md]]\n",
             "![[a.excalidraw\n",
             "a.excalidraw]]\n",
             "![[a.excalidraw]] 后\n",
@@ -2763,8 +2791,14 @@ mod drawing_tests {
         for source in cases {
             assert!(
                 drawings(source).is_empty(),
-                "不应解析为画布对象：{source:?}"
+                "不应解析为整行嵌入：{source:?}"
             );
+        }
+        // 普通笔记目标（无后缀 / `.md` / 任意后缀）也内嵌，只是 kind=Note。
+        for source in ["![[a.excalidraw.md]]\n", "![[普通笔记]]\n"] {
+            let found = drawings(source);
+            assert_eq!(found.len(), 1, "普通笔记目标必须解析：{source:?}");
+            assert_eq!(found[0].kind, super::EmbedKind::Note);
         }
     }
 

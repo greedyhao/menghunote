@@ -1,0 +1,50 @@
+# 全部附件窗口（设置 → 同步 →「查看所有附件…」）
+
+> 2026-11-28。补的是**只读查看**：设置页原来只有「扫描 / 清理」未引用资产，
+> 看不到 `assets` 表里到底有哪些附件、被谁引用、哪些只是占位。
+
+## 入口与行为
+
+- 设置 →「同步」→「未引用资产」行 →「查看所有附件…」。
+- 覆盖层标题「全部附件」；打开时后台读取，不阻塞 UI；支持「刷新」「关闭」、
+  点遮罩关闭、`Esc`（先关附件窗口，再关设置）。
+- 列表列出**全部** `assets` 行，包括：
+  - 已引用（`asset_refs` 有行）；
+  - 未引用（有本地字节、没有引用，GC 候选）；
+  - 仅占位（`data IS NULL`，尚未下载/同步）。
+- 每行显示：展示名（优先取正文 Markdown 链接文字里的原文件名；正文未物化/没有
+  链接时回退 `附件-<hash8>.<ext>`）、媒体类型、字节大小、状态、引用次数，以及
+  引用它的笔记标题（最多 3 个，其余显示「等 N 篇」）。
+- 排序：已引用 → 未引用 → 仅占位（同组按内容哈希），便于先看正常附件、再看清理候选。
+- **只读**：不提供删除/保存；删除仍走同一区域的「扫描 / 清理…」二次确认。
+
+## 数据与代码
+
+| 层 | 位置 | 说明 |
+| --- | --- | --- |
+| storage 只读 API | `crates/storage/src/read_api.rs` `list_asset_usage` | `list_assets` 全量 + `asset_refs JOIN notes` 的引用次数/标题 + 已物化正文链接文字；不加载 `data` |
+| app 状态 | `crates/app/src/onboarding/attachment_list.rs` | 加载/失败/空态、摘要、展示名/媒体标签/状态、引用标题行；纯状态单测 |
+| AppRoot | `crates/app/src/onboarding/app_root.rs` | 后台读取（代次防过期）、覆盖层渲染、Esc/遮罩/关闭、设置关闭时清理 |
+| i18n | `crates/i18n/src/msg.rs` / `catalog.rs` | `settings.attachment_list.*` 中英文 |
+
+### selector（测试用，业务不得依赖）
+
+`settings-attachment-list-open`、`attachment-list-panel`、`attachment-list-list`、
+`attachment-list-summary`、`attachment-list-count`、`attachment-list-loading`、
+`attachment-list-empty`、`attachment-list-error`、`attachment-list-refresh`、
+`attachment-list-close`、`attachment-row-<i>`。
+
+## 已知限制
+
+- `assets` 表没有原文件名字段；展示名优先从已物化正文的 Markdown 链接文字恢复，
+  正文未物化/链接缺失时才回退 `附件-<hash8>.<ext>`。
+- 列表是只读视图；保存附件仍通过正文 `asset://` 链接点击（选择目录保存）。
+- 不做分页/虚拟滚动；附件很多时一次性渲染全部行（首版可接受，后续按需优化）。
+- 引用标题来自 `notes.title`；已删除笔记的历史引用仍可能显示标题。
+
+## 验证
+
+- `crates/storage`：`asset_store::tests::list_asset_usage_includes_all_assets_and_reference_titles`
+- `crates/app` 单测：`onboarding::attachment_list::tests` 3 个
+- `crates/app/tests/sync_ui_product.rs`：`local_vault_attachment_list_shows_all_assets`
+  （真实本地库 + AppRoot 设置页 → 打开窗口 → 2 行 → 关闭）

@@ -466,6 +466,50 @@ mod tests {
     }
 
     #[test]
+    fn list_asset_usage_includes_all_assets_and_reference_titles() {
+        let (_dir, vault) = fresh_vault("usage");
+        seed_note(&vault, "note-1", "doc-1");
+        insert_asset(&vault, &hash(0x11), 1, Some("image/png"), b"a").unwrap();
+        insert_asset(&vault, &hash(0x22), 2, Some("application/pdf"), b"bc").unwrap();
+        insert_asset(&vault, &hash(0x33), 3, Some("text/plain"), b"def").unwrap();
+        replace_asset_refs(
+            &vault,
+            "note-1",
+            1,
+            &[(hash(0x11), 0), (hash(0x11), 8), (hash(0x22), 16)],
+        )
+        .unwrap();
+        let body = "[附件：one.png](asset://1111111111111111111111111111111111111111111111111111111111111111)\n\
+                    [附件：two.pdf](asset://2222222222222222222222222222222222222222222222222222222222222222)\n";
+        vault
+            .exec(
+                "UPDATE notes SET body_md=?1 WHERE note_id=?2",
+                &[
+                    Value::Text(body.to_owned()),
+                    Value::Text("note-1".to_owned()),
+                ],
+            )
+            .unwrap();
+
+        let usage = crate::list_asset_usage(&vault).unwrap();
+        assert_eq!(usage.len(), 3, "未引用资产也必须出现在列表里");
+        let first = usage
+            .iter()
+            .find(|usage| usage.asset.asset_hash == hash(0x11))
+            .expect("0x11");
+        assert_eq!(first.ref_count, 2, "同一笔记两处引用分别计数");
+        assert_eq!(first.note_titles, vec!["对账测试".to_owned()]);
+        assert_eq!(first.labels, vec!["附件：one.png".to_owned()]);
+        let unreferenced = usage
+            .iter()
+            .find(|usage| usage.asset.asset_hash == hash(0x33))
+            .expect("0x33");
+        assert_eq!(unreferenced.ref_count, 0);
+        assert!(unreferenced.note_titles.is_empty());
+        assert_eq!(unreferenced.asset.media_type.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
     fn replace_asset_refs_rewrites_the_whole_ledger_atomically() {
         let (_dir, vault) = fresh_vault("replace");
         seed_note(&vault, "note-1", "doc-1");

@@ -107,6 +107,9 @@
 //! | `sync-log-panel` / `sync-log-list` / `sync-log-empty` | 同步日志覆盖层：最近 256 条轨迹、空态 |
 //! | `sync-log-filter-{all,info,warn,error}` | 日志等级筛选按钮 |
 //! | `sync-log-refresh` / `sync-log-copy` / `sync-log-close` / `sync-log-count` / `sync-log-notice` | 刷新/复制全部/关闭/条数/「已复制」提示 |
+//! | `settings-attachment-list-open` | 「查看所有附件…」入口（打开全部附件覆盖层） |
+//! | `attachment-list-panel` / `attachment-list-list` / `attachment-list-summary` / `attachment-list-count` | 全部附件覆盖层：列表/摘要/条数 |
+//! | `attachment-list-refresh` / `attachment-list-close` / `attachment-list-loading` / `attachment-list-empty` / `attachment-list-error` / `attachment-row-<i>` | 刷新/关闭/加载/空态/错误/行 |
 //! | `settings-vault-size` | 「仓库大小」一行（主库+WAL/资产/待同步/待应用；只读快照） |
 //! | `settings-close` | 非 relay 分类的关闭按钮（即时设置已保存） |
 //! | `settings-error` / `settings-notice` | relay 分类的内联错误 / 提示（含「重启后生效」） |
@@ -143,6 +146,9 @@ use crate::editor::theme;
 use crate::shell::{AppShell, RIBBON_WIDTH};
 use crate::shortcuts::{CommandId, KeyCombo};
 
+use super::attachment_list::{
+    display_name, media_label, notes_line, refs_line, status_line, AttachmentListState,
+};
 use super::create::{CreateEvent, CreateJob, CreateOutcome, CreateRequest, CREATE_PUMP_INTERVAL};
 use super::fingerprint::FingerprintState;
 use super::input::{FormInput, FormInputEvent};
@@ -603,6 +609,10 @@ pub struct AppRoot {
     settings: Option<SettingsState>,
     /// 同步日志覆盖层（挂在设置页之上；`None` = 关闭）。
     sync_log: Option<SyncLogState>,
+    /// 「全部附件」覆盖层（挂在设置页之上；`None` = 关闭）。
+    attachment_list: Option<AttachmentListState>,
+    /// 附件列表异步读取代次；关闭/重开时递增，丢弃过期结果。
+    attachment_list_generation: u64,
     /// 打开设置页时的本地仓库大小快照（切到「同步」分类/重新打开时重算）。
     vault_size: Option<VaultSizeReport>,
     /// 设置页「未引用资产」清理状态（本机 GC；见 `dev_sync::asset_gc`）。
@@ -733,6 +743,8 @@ impl AppRoot {
             plugin_settings_subs: Vec::new(),
             settings: None,
             sync_log: None,
+            attachment_list: None,
+            attachment_list_generation: 0,
             vault_size: None,
             asset_gc: crate::dev_sync::AssetGcState::default(),
             settings_management_open: false,
@@ -1590,6 +1602,7 @@ impl AppRoot {
         self.pending_daily_template_picker = false;
         self.pending_focus_daily_template = false;
         self.sync_log = None;
+        self.reset_attachment_list();
         // 设置页/左下角切换菜单/管理仓库三选一：打开设置时收起另外两个覆盖层。
         self.clear_vault_overlays();
         // 底部动作行盖在 `AppShell` 之上，点「设置」不会经过侧栏菜单遮罩：主动收起，
@@ -1755,13 +1768,13 @@ impl AppRoot {
         self.daily_template_picker_events = None;
         self.pending_daily_template_picker = false;
         self.pending_focus_daily_template = false;
-        // 日志覆盖层是设置页的子层：设置关闭时一起卸载（轨迹本身仍在 sync crate）。
+        // 日志/附件覆盖层是设置页的子层：设置关闭时一起卸载。
         self.sync_log = None;
+        self.reset_attachment_list();
         if self.state == State::Main {
             // 下一帧把焦点还给编辑器（设置打开时焦点在 relay 输入框）。
             self.pending_focus_restore = true;
         }
-        self.sync_log = None;
         cx.notify();
     }
 
@@ -1864,11 +1877,82 @@ impl AppRoot {
         &self.asset_gc
     }
 
+    /// 测试/诊断：当前「全部附件」窗口状态。
+    #[must_use]
+    pub fn attachment_list_state(&self) -> Option<&AttachmentListState> {
+        self.attachment_list.as_ref()
+    }
+
+    /// 打开「全部附件」窗口：后台读取 `assets` 全部行 + 引用计数。
+    fn open_attachment_list(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            return;
+        }
+        // 两个覆盖层互斥：附件窗口在设置页之上，不再叠日志。
+        self.sync_log = None;
+        self.attachment_list = Some(AttachmentListState::loading());
+        self.start_attachment_list_load(cx);
+    }
+
+    /// 「刷新」：保留窗口，重新后台读取。
+    fn refresh_attachment_list(&mut self, cx: &mut Context<Self>) {
+        if self.attachment_list.is_none() {
+            return;
+        }
+        self.attachment_list = Some(AttachmentListState::loading());
+        self.start_attachment_list_load(cx);
+    }
+
+    /// 关闭「全部附件」窗口（设置页保持打开）。
+    fn close_attachment_list(&mut self, cx: &mut Context<Self>) {
+        if self.attachment_list.take().is_some() {
+            self.attachment_list_generation = self.attachment_list_generation.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// 设置页关闭时清空附件窗口，并让正在跑的读取结果失效。
+    fn reset_attachment_list(&mut self) {
+        self.attachment_list = None;
+        self.attachment_list_generation = self.attachment_list_generation.wrapping_add(1);
+    }
+
+    /// 异步读取附件列表；代次不匹配（关闭/重开）时丢弃结果。
+    fn start_attachment_list_load(&mut self, cx: &mut Context<Self>) {
+        // 先递增代次：即使实例已关，旧任务也不能再覆盖 failed 状态。
+        self.attachment_list_generation = self.attachment_list_generation.wrapping_add(1);
+        let generation = self.attachment_list_generation;
+        let Some(shell) = self.main.clone() else {
+            self.attachment_list = Some(AttachmentListState::failed("实例未打开"));
+            cx.notify();
+            return;
+        };
+        let vault = shell.read(cx).vault_handle();
+        cx.notify();
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { menghunote_storage::list_asset_usage(&vault) })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                if root.attachment_list_generation == generation && root.attachment_list.is_some() {
+                    root.attachment_list = Some(match result {
+                        Ok(entries) => AttachmentListState::loaded(entries),
+                        Err(error) => AttachmentListState::failed(error.to_string()),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_sync_log(&mut self, cx: &mut Context<Self>) {
         if self.settings.is_none() {
             return;
         }
         self.sync_log = Some(SyncLogState::capture());
+        self.reset_attachment_list();
         cx.notify();
     }
 
@@ -6061,6 +6145,8 @@ impl Render for AppRoot {
         let daily_template_picker = self.daily_template_picker.clone();
         // 同步日志覆盖层：挂在设置页之上（设置页关闭时会被清理）。
         let sync_log = self.render_sync_log(window, cx);
+        // 「全部附件」覆盖层：与同步日志同层；打开附件窗口时同步日志已关闭。
+        let attachment_list = self.render_attachment_list(window, cx);
         div()
             .relative()
             .size_full()
@@ -6130,6 +6216,7 @@ impl Render for AppRoot {
             .when_some(settings, |this, settings| this.child(settings))
             .when_some(daily_template_picker, |this, picker| this.child(picker))
             .when_some(sync_log, |this, log| this.child(log))
+            .when_some(attachment_list, |this, list| this.child(list))
     }
 }
 
@@ -7372,6 +7459,249 @@ impl AppRoot {
         )
     }
 
+    /// 「全部附件」覆盖层：本机 assets 全量 + 引用计数 + 状态。
+    ///
+    /// 只读列表；写操作仍由设置页的扫描/清理承担。窗口打开时关闭同步日志，
+    /// 避免两个设置子层叠加。
+    fn render_attachment_list(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self.attachment_list.as_ref()?;
+        let height = (window.bounds().size.height.as_f32() - 160.0).clamp(260.0, 620.0);
+
+        let mut list = div()
+            .id("attachment-list-list")
+            .debug_selector(|| "attachment-list-list".to_string())
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pr(px(4.0))
+            .on_scroll(
+                cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+
+        for (index, usage) in state.entries.iter().enumerate() {
+            let name = display_name(usage);
+            let media = media_label(usage.asset.media_type.as_deref());
+            let size = if usage.asset.has_data {
+                usage
+                    .asset
+                    .byte_len
+                    .and_then(|bytes| u64::try_from(bytes).ok())
+                    .map_or_else(|| "—".to_owned(), crate::dev_sync::vault_size::format_bytes)
+            } else {
+                "—".to_owned()
+            };
+            let status = status_line(usage);
+            let status_color = if !usage.asset.has_data {
+                theme::danger_text()
+            } else if usage.ref_count == 0 {
+                theme::search_warn_text()
+            } else {
+                theme::status_bar_text()
+            };
+            let mut meta = Vec::new();
+            if let Some(refs) = refs_line(usage) {
+                meta.push(refs);
+            }
+            if let Some(notes) = notes_line(usage) {
+                meta.push(notes);
+            }
+            let meta = meta.join(" · ");
+            let selector = format!("attachment-row-{index}");
+            let row = div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(4.0))
+                .bg(theme::window_bg())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(theme::text_color())
+                                .child(SharedString::from(name)),
+                        )
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .text_size(px(11.0))
+                                .text_color(theme::status_bar_text())
+                                .child(SharedString::from(media)),
+                        )
+                        .child(
+                            div()
+                                .w(px(78.0))
+                                .text_size(px(11.0))
+                                .text_color(theme::status_bar_text())
+                                .child(SharedString::from(size)),
+                        )
+                        .child(
+                            div()
+                                .w(px(156.0))
+                                .text_size(px(11.0))
+                                .text_color(status_color)
+                                .child(SharedString::from(status)),
+                        ),
+                )
+                .when(!meta.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(meta)),
+                    )
+                });
+            list = list.child(row);
+        }
+        if state.loading {
+            list = list.child(
+                div()
+                    .debug_selector(|| "attachment-list-loading".to_string())
+                    .text_size(px(11.0))
+                    .text_color(theme::status_bar_text())
+                    .child(SharedString::from(
+                        crate::ui_text::settings_attachment_list_loading(),
+                    )),
+            );
+        } else if let Some(error) = &state.error {
+            list = list.child(
+                div()
+                    .debug_selector(|| "attachment-list-error".to_string())
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(theme::danger_text())
+                    .child(SharedString::from(
+                        crate::ui_text::settings_attachment_list_error(error),
+                    )),
+            );
+        } else if state.is_empty() {
+            list = list.child(
+                div()
+                    .debug_selector(|| "attachment-list-empty".to_string())
+                    .text_size(px(11.0))
+                    .text_color(theme::status_bar_text())
+                    .child(SharedString::from(
+                        crate::ui_text::settings_attachment_list_empty(),
+                    )),
+            );
+        }
+
+        let panel = div()
+            .id("attachment-list-panel")
+            .debug_selector(|| "attachment-list-panel".to_string())
+            .w(px(760.0))
+            .h(px(height))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(14.0))
+            .bg(theme::menu_bg())
+            .border_1()
+            .border_color(theme::sidebar_border())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(
+                cx.listener(|_root, _event: &gpui::ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(title_text(crate::ui_text::settings_attachment_list_title()))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .debug_selector(|| "attachment-list-count".to_string())
+                            .text_size(px(11.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(format!("{}", state.entries.len()))),
+                    )
+                    .child(action_button(
+                        "attachment-list-refresh",
+                        crate::ui_text::settings_attachment_list_refresh(),
+                        false,
+                        state.loading,
+                        cx,
+                        |root, cx| root.refresh_attachment_list(cx),
+                    ))
+                    .child(action_button(
+                        "attachment-list-close",
+                        crate::ui_text::settings_attachment_list_close(),
+                        false,
+                        false,
+                        cx,
+                        |root, cx| root.close_attachment_list(cx),
+                    )),
+            )
+            .child(hint_text(crate::ui_text::settings_attachment_list_hint()))
+            .child(
+                div()
+                    .debug_selector(|| "attachment-list-summary".to_string())
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(theme::status_bar_text())
+                    .child(SharedString::from(state.summary_line())),
+            )
+            .child(list);
+
+        Some(
+            div()
+                .id("app-root-attachment-list-backdrop")
+                .debug_selector(|| "app-root-attachment-list-backdrop".to_string())
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme::overlay_scrim())
+                .occlude()
+                .on_scroll(
+                    cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
+                    root.close_attachment_list(cx);
+                    cx.stop_propagation();
+                }))
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
     /// 同步日志覆盖层：进程内 trace 快照 + 等级筛选 + 复制全部。
     ///
     /// 挂在设置页之上；日志行只展示已脱敏字段（与 stderr 的失败诊断同形）。
@@ -7956,6 +8286,14 @@ impl AppRoot {
                                     !self.asset_gc.can_clean(),
                                     cx,
                                     |root, cx| root.request_asset_gc_purge(cx),
+                                ))
+                                .child(action_button(
+                                    "settings-attachment-list-open",
+                                    crate::ui_text::settings_attachment_list_open(),
+                                    false,
+                                    false,
+                                    cx,
+                                    |root, cx| root.open_attachment_list(cx),
                                 )),
                         )
                         .child(
@@ -8172,8 +8510,10 @@ impl AppRoot {
                         .on_key_down(cx.listener(
                             |root, event: &gpui::KeyDownEvent, _window, cx| {
                                 if event.keystroke.key == "escape" {
-                                    // 日志覆盖层在设置页之上：Esc 先关日志，再关设置。
-                                    if root.sync_log.take().is_some() {
+                                    // 子层顺序：附件窗口 → 同步日志 → 设置页。
+                                    if root.attachment_list.is_some() {
+                                        root.close_attachment_list(cx);
+                                    } else if root.sync_log.take().is_some() {
                                         cx.notify();
                                     } else {
                                         root.close_settings(cx);

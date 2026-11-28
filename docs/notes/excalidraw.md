@@ -109,6 +109,8 @@ pub fn display_title(title: &str) -> &str;      // 当前保留原样（含后�
   没有压感、倾斜、橡皮擦或笔类型；Windows 平板的笔按鼠标处理，能画但**没有真压感**。
   自由笔的粗细变化来自 `simulate_pressure`（按速度模拟），不是硬件压力。
   要做真压感需要平台层接 `WM_POINTER` 并把压力/倾斜带进 GPUI 事件，属于后续平台切片。
+  接入契约与触摸/笔仲裁见 [ADR 0034](../adr/0034-stylus-input-reservation.md)
+  与 [`canvas-touch-input.md`](canvas-touch-input.md)（压感仍后置）。
 
 - vendor 的 `viewport` 由窗口尺寸减去画布原点得到；首帧原点尚未建立时可能有一帧
   尺寸偏差，之后自动校正。

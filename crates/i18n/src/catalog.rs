@@ -216,6 +216,33 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "保护根无法解析，已停止清理（未删除任何字节）",
     ),
     ("settings.asset_gc.error", "资产清理失败：{reason}"),
+    ("settings.attachment_list.open", "查看所有附件…"),
+    ("settings.attachment_list.title", "全部附件"),
+    (
+        "settings.attachment_list.hint",
+        "本机 assets 表里的全部附件；名称优先取正文链接文字，没有则用内容哈希；已引用、未引用和仅占位（未下载）都会列出。",
+    ),
+    ("settings.attachment_list.refresh", "刷新"),
+    ("settings.attachment_list.close", "关闭"),
+    ("settings.attachment_list.loading", "读取附件列表…"),
+    ("settings.attachment_list.empty", "还没有附件"),
+    ("settings.attachment_list.error", "读取附件列表失败：{reason}"),
+    (
+        "settings.attachment_list.summary",
+        "共 {total} 个附件 · {bytes} · 已引用 {referenced} · 未引用 {unreferenced} · 仅占位 {missing}",
+    ),
+    ("settings.attachment_list.referenced", "已引用"),
+    ("settings.attachment_list.unreferenced", "未引用"),
+    ("settings.attachment_list.missing", "仅占位（未下载）"),
+    (
+        "settings.attachment_list.orphan",
+        "未引用 · 已标记待清理",
+    ),
+    ("settings.attachment_list.refs", "引用 {count} 处"),
+    ("settings.attachment_list.notes", "引用：{titles}"),
+    ("settings.attachment_list.more", " 等 {count} 篇"),
+    ("settings.attachment_list.name", "附件-{hash}"),
+    ("settings.attachment_list.unknown", "未知"),
     (
         "settings.relay.auto_mode",
         "relay 模式：按地址自动识别（https:// → remote_tls；http:// loopback → local_dev，仅 dev-sync 构建）；不再手动选择模式。",
@@ -645,6 +672,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("drawing.save", "保存并关闭"),
     ("drawing.save_failed", "画布保存失败：{reason}"),
     ("drawing.saved", "画布已保存"),
+    ("drawing.handwriting_on", "手写模式：开"),
+    ("drawing.handwriting_off", "手写模式：关"),
     ("drawing.placeholder", "画布笔记"),
     ("drawing.placeholder_hint", "画布内容已隐藏；点「打开画布」继续编辑"),
     ("drawing.open", "打开画布"),
@@ -1534,6 +1563,36 @@ pub const EN: &[(&str, &str)] = &[
         "Protection roots could not be parsed; cleanup stopped (nothing deleted)",
     ),
     ("settings.asset_gc.error", "Asset cleanup failed: {reason}"),
+    ("settings.attachment_list.open", "View all attachments…"),
+    ("settings.attachment_list.title", "All attachments"),
+    (
+        "settings.attachment_list.hint",
+        "Every attachment in the local assets table. Names come from note links when available, otherwise the content hash; referenced, unreferenced, and placeholder rows are listed.",
+    ),
+    ("settings.attachment_list.refresh", "Refresh"),
+    ("settings.attachment_list.close", "Close"),
+    ("settings.attachment_list.loading", "Loading attachments…"),
+    ("settings.attachment_list.empty", "No attachments yet"),
+    (
+        "settings.attachment_list.error",
+        "Failed to load attachments: {reason}",
+    ),
+    (
+        "settings.attachment_list.summary",
+        "{total} attachments · {bytes} · referenced {referenced} · unreferenced {unreferenced} · placeholders {missing}",
+    ),
+    ("settings.attachment_list.referenced", "Referenced"),
+    ("settings.attachment_list.unreferenced", "Unreferenced"),
+    ("settings.attachment_list.missing", "Placeholder (not downloaded)"),
+    (
+        "settings.attachment_list.orphan",
+        "Unreferenced · marked for cleanup",
+    ),
+    ("settings.attachment_list.refs", "{count} references"),
+    ("settings.attachment_list.notes", "Referenced by: {titles}"),
+    ("settings.attachment_list.more", " and {count} more"),
+    ("settings.attachment_list.name", "attachment-{hash}"),
+    ("settings.attachment_list.unknown", "Unknown"),
     (
         "settings.relay.auto_mode",
         "Relay mode: inferred from the address (https:// -> remote_tls; http:// loopback -> local_dev, dev-sync builds only); no manual mode selection.",
@@ -2005,6 +2064,8 @@ pub const EN: &[(&str, &str)] = &[
     ("drawing.save", "Save & close"),
     ("drawing.save_failed", "Saving the canvas failed: {reason}"),
     ("drawing.saved", "Canvas saved"),
+    ("drawing.handwriting_on", "Handwriting: on"),
+    ("drawing.handwriting_off", "Handwriting: off"),
     ("drawing.placeholder", "Canvas note"),
     ("drawing.placeholder_hint", "The canvas is hidden; choose Open canvas to continue."),
     ("drawing.open", "Open canvas"),
@@ -2819,7 +2880,7 @@ mod tests {
     /// 占位符必须成对、只允许已知名字（防止模板拼写错误静默留在 UI 上）。
     #[test]
     fn placeholders_are_balanced_and_known() {
-        const ALLOWED: [&str; 83] = [
+        const ALLOWED: [&str; 87] = [
             "count",
             "mode",
             "theme",
@@ -2922,6 +2983,11 @@ mod tests {
             "epoch",
             "log_id",
             "hint",
+            // 全部附件窗口（2026-11-28）：引用/未引用/占位数量与引用笔记标题都是动态值。
+            "referenced",
+            "unreferenced",
+            "missing",
+            "titles",
         ];
         for locale in Locale::ALL {
             for (key, text) in entries(locale) {

@@ -942,6 +942,74 @@ async fn product_forms_have_no_dev_consent_and_create_submits_without_it(cx: &mu
 }
 
 // ---------------------------------------------------------------------------
+// 全部附件窗口（设置页「同步」→ 未引用资产区 →「查看所有附件…」）
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+async fn local_vault_attachment_list_shows_all_assets(cx: &mut TestAppContext) {
+    let (_dir, layout) = temp_layout("attachment-list");
+    let options = product_options(layout.clone());
+    let (root, cx) = cx.add_window_view(move |_window, cx| AppRoot::new(options, cx));
+    cx.run_until_parked();
+
+    let new_local = expect_bounds(cx, "welcome-new-local");
+    cx.simulate_click(new_local.center(), Modifiers::default());
+    cx.run_until_parked();
+    let confirm = expect_bounds(cx, "welcome-new-local-confirm");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        root.update(cx, |root, _| root.state_label()),
+        RootStateLabel::Main
+    );
+
+    let shell = root.update(cx, |root, _| {
+        root.main_shell().cloned().expect("Main 必须有 AppShell")
+    });
+    let vault = cx.update(|_window, app| shell.read(app).vault_handle());
+    for (data, media_type) in [
+        (b"attachment-list-one".as_slice(), "image/png"),
+        (b"attachment-list-two".as_slice(), "application/pdf"),
+    ] {
+        let hash = asset_content_hash(data);
+        insert_asset(&vault, &hash, data.len() as u64, Some(media_type), data)
+            .expect("插入测试附件");
+    }
+
+    root.update(cx, |root, cx| root.open_settings(cx));
+    cx.run_until_parked();
+    let nav = expect_bounds(cx, "settings-nav-sync");
+    cx.simulate_click(nav.center(), Modifiers::default());
+    cx.run_until_parked();
+    scroll_settings_to(cx, "settings-attachment-list-open");
+    let open = expect_bounds(cx, "settings-attachment-list-open");
+    cx.simulate_click(open.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let state = root.update(cx, |root, _| {
+        root.attachment_list_state()
+            .map(|state| (state.entries.len(), state.summary_line()))
+    });
+    let (count, summary) = state.expect("附件窗口必须打开");
+    assert_eq!(count, 2, "全部附件必须包含未引用资产：{summary}");
+    assert!(summary.contains('2'), "摘要必须显示总数：{summary}");
+    expect_bounds(cx, "attachment-list-panel");
+    expect_bounds(cx, "attachment-list-summary");
+    expect_bounds(cx, "attachment-list-list");
+    expect_bounds(cx, "attachment-row-0");
+    expect_bounds(cx, "attachment-row-1");
+
+    let close = expect_bounds(cx, "attachment-list-close");
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        root.update(cx, |root, _| root.attachment_list_state().is_none()),
+        "关闭后窗口必须卸载"
+    );
+    assert!(cx.debug_bounds("attachment-list-panel").is_none());
+}
+
+// ---------------------------------------------------------------------------
 // 本地未引用资产清理（设置页「同步」分类；只删本机字节，不改 relay/schema）
 // ---------------------------------------------------------------------------
 

@@ -16,6 +16,8 @@ pub mod fonts;
 pub mod i18n;
 #[path = "icons.rs"]
 pub mod icons;
+#[path = "input.rs"]
+pub mod input;
 #[path = "layers.rs"]
 pub mod layers;
 #[path = "library.rs"]

@@ -29,6 +29,8 @@
 //! - [`DpiAwareness`] / [`DpiReport`]：纯数据 + 纯函数（映射、判定、日志文案），可单测；
 //! - `imp`：Win32 调用，只有 `cfg(windows)` 才编译，业务层看不到平台分支（AGENTS.md §4）。
 
+pub mod touch;
+
 /// Windows `DPI_AWARENESS`（`GetAwarenessFromDpiAwarenessContext` 的返回值）的语义化封装。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DpiAwareness {

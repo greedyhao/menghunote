@@ -356,6 +356,13 @@ impl DrawingOverlay {
     }
 }
 
+impl Drop for DrawingOverlay {
+    fn drop(&mut self) {
+        // 画布关闭后不要回放上一轮触摸拖动；Windows 平台队列由 app 每帧消费。
+        crate::platform::touch::clear();
+    }
+}
+
 impl Render for DrawingOverlay {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.session.editor().clone();

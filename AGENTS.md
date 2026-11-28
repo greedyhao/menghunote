@@ -673,6 +673,14 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > **资产 GC dry-run（2026-11-17）**：storage 只读扫描候选，保护根=正文引用/历史版本/
 > 同步 outbox/无本地字节/baseline journal；保护根解析不确定时整次 fail-closed；
 > 只报告，不物理删除、不改 orphan_since/schema。
+> **全部附件窗口（2026-11-28）**：设置 →「同步」→「查看所有附件…」打开只读覆盖层；
+> storage `list_asset_usage` 列出全部 `assets`（已引用/未引用/仅占位）+ 引用次数与
+> 笔记标题，app 侧 `onboarding::attachment_list` 做状态/摘要，AppRoot 后台读取并渲染；
+> 原文件名未入库，展示名优先取已物化正文的 Markdown 链接文字，缺失才回退
+> `附件-<hash8>.<ext>`；删除仍走扫描/清理二次确认。
+> 回归：storage `list_asset_usage_includes_all_assets_and_reference_titles`、app
+> `attachment_list` 3、`sync_ui_product::local_vault_attachment_list_shows_all_assets`。
+> 详见 [`docs/notes/attachment-list.md`](docs/notes/attachment-list.md)。
 > **表格 cell 行内 Markdown（2026-11-17，S3b7）**：cell 非编辑时渲染粗体/斜体/
 > 删除线/行内代码/普通链接，编辑浮层仍显示源码；`\|` 在行内代码里仍是字面 `|`；
 > 不支持块级/图片/合并单元格/富文本；cell 链接单击打开（不做 Ctrl/右键）。
@@ -1016,6 +1024,29 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   写回活动编辑器（一条 `EditRequest`/一个撤销组），序列化或写入失败则**中止离开**
   （覆盖层保留）；「关闭（不保存）」仍显式丢弃。空串/纯空白按**空场景**导出空白
   PNG（嵌入显示空白画布，不再误报不存在）。重命名/删除**其它**节点不再误丢当前画布。
+  **普通笔记转写 `![[note]]`（2026-11-28）**：markdown 解析所有整行
+  `![[...]]`（`EmbedKind::Drawing/Base/Note`）；`EditorController` 仍用
+  `ObjectKind::Drawing` 承载“整行嵌入”，app 按 kind 分支。普通笔记由宿主创建
+  **只读 `EditorView` 子视图**（`EditorView::new_read_only`）：完整 Markdown 渲染、
+  默认 360px 内滚动、右上角常驻放大按钮切换 720px、点击打开目标/`#标题`、禁止
+  递归转写；目标缺失/自嵌入只写占位文案；已知媒体后缀继续按普通文本（wiki 图片/
+  附件嵌入尚未做）。改名联动复用 `drawing_embed_sources_for_title`（普通笔记目标也扫）。
+  回归：`headless_note_embed` 5、`headless_excalidraw` 33、storage `rename_links` 11、markdown/editor
+  `drawing_tests` 全绿。**Windows 真机复验待用户。**
+  **画布手写笔/触摸输入仲裁（ADR 0034，2026-11-28）**：Windows 平台子类化
+  `WM_POINTER`，只接管画布矩形内开始的 pointer；笔 → 合成鼠标（合成期间
+  `with_pen_event` 标记，物理鼠标在笔落下期间屏蔽），触摸 → 单指平移 / 双指
+  `pinch_zoom`，不落笔；`GetMessageExtraInfo` + 最近 pointer 过滤兼容鼠标，
+  **不调用 `EnableMouseInPointer`**（它会改物理鼠标且不可回滚）。画布新增
+  `canvas_origin`/`canvas_bounds`/`pinch_zoom`/`.on_pinch`，`AppShell::render` 每帧
+  同步画布矩形并消费触摸队列。
+  **手写模式（同日增补）**：状态栏「手写模式：开/关」可手动切换；笔进入画布范围
+  （`PEN_NEAR`）时自动开启，平台层先进入保护再等 `AppShell` 同步编辑器状态。
+  模式开启后画布只放行笔（以及不产生线条的 Selection/Hand）；鼠标在画布内不能
+  落笔，笔在画布范围内时触摸不 pan/zoom（手掌抑制），画布外鼠标/触摸仍正常。
+  手动关闭后笔未离开画布前不会反复自动开启。压感/倾斜/橡皮擦/笔按钮仍后置；
+  触摸只驱动画布。见 `docs/adr/0034-stylus-input-reservation.md` 与
+  `docs/notes/canvas-touch-input.md`。
   **画布改名联动内嵌 + 缺失块编辑（2026-11-27 真机反馈）**：重命名画布笔记后，
   全库正文里的 `![[旧名.excalidraw]]` / `.base` 自动改写成新标题（storage
   `drawing_embed_sources_for_title` 扫全库正文，活动笔记走
@@ -1037,7 +1068,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   否则键入全进画布、文件名改不了）；`drawing_yields_to_modal()` 加入
   `editing.is_some() || title_edit.is_some()`。回归：
   `headless_excalidraw::renaming_a_canvas_note_keeps_keys_in_the_rename_input`；
-  画布 28 / 侧栏交互 13 / ui 9 / wiki 重命名 2 全绿。
+  画布 31 / 侧栏交互 13 / ui 9 / wiki 重命名 2 全绿。
   **注意**：行内重命名默认全选整段标题，直接输入会替换掉 `.excalidraw` 后缀；
   若希望自动保留后缀，需要再改 rename 提交逻辑（本轮未做）。
   **Object 命中改为 rect-strict（2026-11-27 真机反馈）**：点击内嵌画布块末尾的空白

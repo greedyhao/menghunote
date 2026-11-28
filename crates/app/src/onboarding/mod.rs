@@ -62,6 +62,7 @@
 //!   本地 TLS harness 通过显式注入自签根（只加信任根，不关闭证书校验）。
 
 pub mod app_root;
+pub mod attachment_list;
 pub mod create;
 pub mod fingerprint;
 pub mod input;

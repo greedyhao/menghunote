@@ -5611,6 +5611,7 @@ dependencies = [
  "menghunote-storage",
  "menghunote-sync",
  "merman",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "syntect",

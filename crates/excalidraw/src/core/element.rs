@@ -238,6 +238,9 @@ pub struct FreeDrawElement {
     #[serde(default)]
     pub pressures: Vec<f64>,
     #[serde(default)]
+    /// 手写笔接入预留：未来平台层能把真实 `pressure` 传进 `free_draw_outline`
+    /// 后，这里改为优先使用真实压力；当前自由笔只有按速度模拟。
+    /// 详见 `docs/adr/0034-stylus-input-reservation.md`。
     pub simulate_pressure: bool,
     #[serde(default)]
     pub stroke_options: StrokeOptions,

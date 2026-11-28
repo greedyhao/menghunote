@@ -121,9 +121,9 @@ pub use projector::{project, trashed_notes, visible_notes, NoteView, ProjectionR
 pub use purge::purge_note_rows;
 pub use read_api::{
     asset_bytes, asset_meta, body_doc_meta, doc_exists, doc_snapshot, doc_updates_since, doc_vv,
-    list_all_docs, list_assets, loro_update_base_vv, loro_update_payload, read_doc_bootstrap,
-    read_doc_for_export, AssetMeta, BodyDocMeta, DocBootstrap, DocExport, DocKind, DocMeta,
-    DocSnapshot, StoredLoroUpdate,
+    list_all_docs, list_asset_usage, list_assets, loro_update_base_vv, loro_update_payload,
+    read_doc_bootstrap, read_doc_for_export, AssetMeta, AssetUsage, BodyDocMeta, DocBootstrap,
+    DocExport, DocKind, DocMeta, DocSnapshot, StoredLoroUpdate,
 };
 pub use read_snapshot::{existing_vault_has_content, ReadSnapshot};
 pub use rusqlite::types::Value;

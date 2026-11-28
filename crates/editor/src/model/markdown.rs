@@ -695,6 +695,7 @@ pub struct MarkdownDrawing {
     target_span: SourceRange,
     alias: Option<String>,
     line: usize,
+    kind: semantic::EmbedKind,
     block: bool,
 }
 
@@ -715,6 +716,18 @@ impl MarkdownDrawing {
     #[must_use]
     pub const fn target_span(&self) -> SourceRange {
         self.target_span
+    }
+
+    /// 目标种类（画布 / 数据库 / 普通笔记）。
+    #[must_use]
+    pub const fn kind(&self) -> semantic::EmbedKind {
+        self.kind
+    }
+
+    /// 是否是普通笔记转写（`![[note]]`），而不是画布/数据库预览。
+    #[must_use]
+    pub const fn is_note_embed(&self) -> bool {
+        matches!(self.kind, semantic::EmbedKind::Note)
     }
 
     /// 别名（`|` 之后的显示文本，已去首尾空白）；没有别名时 `None`。
@@ -1907,6 +1920,7 @@ fn collect_drawings(source: &str, semantic: &ParsedMarkdown) -> Vec<MarkdownDraw
             target_span,
             alias,
             line: drawing.line,
+            kind: drawing.kind,
             block: true,
         });
     }
@@ -2778,19 +2792,24 @@ mod drawing_tests {
     fn non_drawing_embeds_stay_plain_text() {
         for source in [
             "前 ![[a.excalidraw]] 后\n",
-            "![[a.png]]\n",
             "> ![[a.excalidraw]]\n",
             "- ![[a.excalidraw]]\n",
             "```\n![[a.excalidraw]]\n```\n",
         ] {
             let doc = parse(source);
-            assert!(doc.drawings().is_empty(), "不应成为画布对象：{source:?}");
+            assert!(doc.drawings().is_empty(), "不应成为整行嵌入：{source:?}");
             assert!(doc.objects().is_empty(), "不应产生 Object：{source:?}");
             let map = project(&doc, source.chars().count(), &[]);
             assert!(
                 map.display_text().contains("![[a."),
-                "非整行/非画布嵌入的源码必须保持可见：{source:?}"
+                "非整行嵌入的源码必须保持可见：{source:?}"
             );
         }
+        // 普通笔记目标也投影成 Object（kind=Note），由 app 做只读转写。
+        let source = "![[a.md]]\n";
+        let doc = parse(source);
+        assert_eq!(doc.drawings().len(), 1);
+        assert!(doc.drawings()[0].is_note_embed());
+        assert_eq!(doc.objects().len(), 1);
     }
 }

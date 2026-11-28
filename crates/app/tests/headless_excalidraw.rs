@@ -375,6 +375,39 @@ async fn closing_window_autosaves_unsaved_canvas(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn handwriting_mode_status_bar_toggles_canvas_flag(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("handwriting");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    let editor = cx.update(|_window, app| overlay.read(app).editor_entity());
+    assert!(
+        !cx.update(|_window, app| editor.read(app).handwriting_mode()),
+        "默认不开启手写模式"
+    );
+
+    click_selector(cx, "drawing-handwriting");
+    assert!(
+        cx.update(|_window, app| editor.read(app).handwriting_mode()),
+        "点状态栏开关后必须进入手写模式"
+    );
+
+    click_selector(cx, "drawing-handwriting");
+    assert!(
+        !cx.update(|_window, app| editor.read(app).handwriting_mode()),
+        "再次点击必须退出手写模式"
+    );
+
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_all(cx));
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 async fn closed_canvas_shows_placeholder_not_json_and_reopens(cx: &mut TestAppContext) {
     let (_dir, vault) = temp_vault("placeholder");
     seed_note(&vault, "普通笔记", "普通正文");

@@ -901,6 +901,16 @@ pub fn drawing_close() -> String {
     t(msg::drawing::CLOSE)
 }
 
+/// 画布手写模式开关文案。
+#[must_use]
+pub fn drawing_handwriting(enabled: bool) -> String {
+    t(if enabled {
+        msg::drawing::HANDWRITING_ON
+    } else {
+        msg::drawing::HANDWRITING_OFF
+    })
+}
+
 /// 保存成功提示。
 #[must_use]
 pub fn drawing_saved() -> String {
@@ -1302,6 +1312,135 @@ pub fn settings_asset_gc_fail_closed() -> String {
 #[must_use]
 pub fn settings_asset_gc_error(reason: &str) -> String {
     t_with(msg::settings::ASSET_GC_ERROR, &[("reason", reason)])
+}
+
+/// 「查看所有附件…」按钮。
+#[must_use]
+pub fn settings_attachment_list_open() -> String {
+    t(msg::settings::ATTACHMENT_LIST_OPEN)
+}
+
+/// 全部附件窗口标题。
+#[must_use]
+pub fn settings_attachment_list_title() -> String {
+    t(msg::settings::ATTACHMENT_LIST_TITLE)
+}
+
+/// 全部附件窗口说明。
+#[must_use]
+pub fn settings_attachment_list_hint() -> String {
+    t(msg::settings::ATTACHMENT_LIST_HINT)
+}
+
+/// 「刷新」。
+#[must_use]
+pub fn settings_attachment_list_refresh() -> String {
+    t(msg::settings::ATTACHMENT_LIST_REFRESH)
+}
+
+/// 「关闭」。
+#[must_use]
+pub fn settings_attachment_list_close() -> String {
+    t(msg::settings::ATTACHMENT_LIST_CLOSE)
+}
+
+/// 读取附件列表。
+#[must_use]
+pub fn settings_attachment_list_loading() -> String {
+    t(msg::settings::ATTACHMENT_LIST_LOADING)
+}
+
+/// 没有附件。
+#[must_use]
+pub fn settings_attachment_list_empty() -> String {
+    t(msg::settings::ATTACHMENT_LIST_EMPTY)
+}
+
+/// 读取附件列表失败（错误原文不翻译）。
+#[must_use]
+pub fn settings_attachment_list_error(reason: &str) -> String {
+    t_with(msg::settings::ATTACHMENT_LIST_ERROR, &[("reason", reason)])
+}
+
+/// 附件列表摘要。
+#[must_use]
+pub fn settings_attachment_list_summary(
+    total: usize,
+    bytes: &str,
+    referenced: usize,
+    unreferenced: usize,
+    missing: usize,
+) -> String {
+    let total = total.to_string();
+    let referenced = referenced.to_string();
+    let unreferenced = unreferenced.to_string();
+    let missing = missing.to_string();
+    t_with(
+        msg::settings::ATTACHMENT_LIST_SUMMARY,
+        &[
+            ("total", &total),
+            ("bytes", bytes),
+            ("referenced", &referenced),
+            ("unreferenced", &unreferenced),
+            ("missing", &missing),
+        ],
+    )
+}
+
+/// 已引用。
+#[must_use]
+pub fn settings_attachment_list_referenced() -> String {
+    t(msg::settings::ATTACHMENT_LIST_REFERENCED)
+}
+
+/// 未引用。
+#[must_use]
+pub fn settings_attachment_list_unreferenced() -> String {
+    t(msg::settings::ATTACHMENT_LIST_UNREFERENCED)
+}
+
+/// 仅占位（未下载）。
+#[must_use]
+pub fn settings_attachment_list_missing() -> String {
+    t(msg::settings::ATTACHMENT_LIST_MISSING)
+}
+
+/// 未引用且已标记待清理。
+#[must_use]
+pub fn settings_attachment_list_orphan() -> String {
+    t(msg::settings::ATTACHMENT_LIST_ORPHAN)
+}
+
+/// 引用次数。
+#[must_use]
+pub fn settings_attachment_list_refs(count: u64) -> String {
+    let count = count.to_string();
+    t_with(msg::settings::ATTACHMENT_LIST_REFS, &[("count", &count)])
+}
+
+/// 引用它的笔记标题。
+#[must_use]
+pub fn settings_attachment_list_notes(titles: &str) -> String {
+    t_with(msg::settings::ATTACHMENT_LIST_NOTES, &[("titles", titles)])
+}
+
+/// 还有更多引用笔记。
+#[must_use]
+pub fn settings_attachment_list_more(count: usize) -> String {
+    let count = count.to_string();
+    t_with(msg::settings::ATTACHMENT_LIST_MORE, &[("count", &count)])
+}
+
+/// 附件没有原文件名时的显示名。
+#[must_use]
+pub fn settings_attachment_list_name(hash: &str) -> String {
+    t_with(msg::settings::ATTACHMENT_LIST_NAME, &[("hash", hash)])
+}
+
+/// 媒体类型未知。
+#[must_use]
+pub fn settings_attachment_list_unknown() -> String {
+    t(msg::settings::ATTACHMENT_LIST_UNKNOWN)
 }
 
 /// 实例未打开时的指纹占位。

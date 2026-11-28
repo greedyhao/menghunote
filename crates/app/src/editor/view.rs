@@ -36,7 +36,7 @@
 //! 所以放实体字段 + `notify()`；而折行结果与上一帧几何只影响绘制，放在
 //! [`EditorShared`] 里（见 `shared` 模块的说明）。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -237,6 +237,11 @@ const CONTEXT_MENU_GAP: f32 = 2.0;
 /// 正文里 `.base` 嵌入的固定内容高度（表头 + 约 7 行 + 底部提示）。
 const BASE_EMBED_HEIGHT: f32 = 360.0;
 
+/// 普通笔记转写的默认高度（第一版；超出部分在嵌入视图里滚动）。
+const NOTE_EMBED_HEIGHT: f32 = 360.0;
+/// 转写块右上角「放大」后的高度（再点一次恢复）。
+const NOTE_EMBED_HEIGHT_EXPANDED: f32 = 720.0;
+
 /// 链接右键菜单的三个动作（与菜单项一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkMenuAction {
@@ -303,6 +308,13 @@ pub enum EditorEvent {
     BaseEmbedRequested { target: String, line: usize },
     /// 正文里出现 fenced ```base，编辑器需要宿主按内联 YAML 创建嵌入视图。
     InlineBaseRequested { source: String, line: usize },
+    /// 正文里出现 `![[普通笔记]]`，编辑器需要宿主创建只读转写视图。
+    NoteEmbedRequested {
+        /// 目标原文（可能带 `#标题`）。
+        target: String,
+        /// 嵌入所在源码行。
+        line: usize,
+    },
 }
 
 /// 图片对象的状态（只读快照，测试/诊断用；不参与绘制决策）。
@@ -917,7 +929,23 @@ pub struct EditorView {
     /// Mermaid 预览：后台渲染/光栅化 + LRU 缓存（ADR 0019 M2）。
     mermaid: MermaidService,
     /// 正文里 `.base` / fenced ```base 的完整视图实体（宿主创建并注入）。
-    embedded_bases: std::collections::HashMap<String, Entity<BaseView>>,
+    embedded_bases: HashMap<String, Entity<BaseView>>,
+    /// 普通笔记转写：宿主注入的只读 `EditorView`（key = target:line）。
+    embedded_notes: HashMap<String, Entity<EditorView>>,
+    /// 已点右上角「放大」的转写 key（只影响高度，不改变子视图内容）。
+    expanded_note_embeds: HashSet<String>,
+    /// 转写块矩形（元素局部坐标，object_paints 写入）。
+    embedded_note_rects: std::cell::RefCell<HashMap<String, Bounds<Pixels>>>,
+    /// 转写失败/不可用文案（key = target:line；有值时不重复请求）。
+    embedded_note_errors: HashMap<String, String>,
+    /// 已向宿主发出请求、还没收到结果的 key。
+    note_embed_loading: HashSet<String>,
+    /// 本视图是否只读（普通笔记转写子视图为 true）。
+    read_only: bool,
+    /// 只读子视图被点击时要打开的目标（target, heading）。
+    embed_click_target: Option<(String, Option<String>)>,
+    /// 子视图是否还允许继续嵌套转写（首版关闭，避免循环/重会话）。
+    note_embeds_enabled: bool,
     /// 嵌入 key → 对象源码行（`</>` 编辑源码用）。
     embedded_base_lines: std::collections::HashMap<String, usize>,
     /// 上一帧对象绘制时记录的嵌入矩形（元素局部坐标；本帧 render 摆子实体用）。
@@ -996,9 +1024,49 @@ impl EditorView {
     pub fn new(
         controller: EditorController,
         driver: SessionDriver,
+        vault_label: String,
+        asset_provider: SharedAssetProvider,
+        import_writer: SharedImportWriter,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_mode(
+            controller,
+            driver,
+            vault_label,
+            asset_provider,
+            import_writer,
+            false,
+            cx,
+        )
+    }
+
+    /// 只读子视图（普通笔记转写）：不接收编辑、不做引用对账写回。
+    pub fn new_read_only(
+        controller: EditorController,
+        driver: SessionDriver,
+        vault_label: String,
+        asset_provider: SharedAssetProvider,
+        import_writer: SharedImportWriter,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_mode(
+            controller,
+            driver,
+            vault_label,
+            asset_provider,
+            import_writer,
+            true,
+            cx,
+        )
+    }
+
+    fn new_with_mode(
+        controller: EditorController,
+        driver: SessionDriver,
         _vault_label: String,
         asset_provider: SharedAssetProvider,
         import_writer: SharedImportWriter,
+        read_only: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
@@ -1034,7 +1102,15 @@ impl EditorView {
             images: ImageService::new(asset_provider),
             // SvgRenderer 只在 worker 线程内构造；这里只传 GPUI 的资产源（bundled fonts）。
             mermaid: MermaidService::new(cx.asset_source().clone()),
-            embedded_bases: std::collections::HashMap::new(),
+            embedded_bases: HashMap::new(),
+            embedded_notes: HashMap::new(),
+            expanded_note_embeds: HashSet::new(),
+            embedded_note_rects: std::cell::RefCell::new(HashMap::new()),
+            embedded_note_errors: HashMap::new(),
+            note_embed_loading: HashSet::new(),
+            read_only,
+            embed_click_target: None,
+            note_embeds_enabled: true,
             embedded_base_lines: std::collections::HashMap::new(),
             embedded_rects: std::cell::RefCell::new(std::collections::HashMap::new()),
             base_embed_loading: std::collections::HashSet::new(),
@@ -1067,8 +1143,10 @@ impl EditorView {
         };
         view.spawn_pump(cx);
         // 打开笔记即做一次引用对账（ADR 0019 §3）：断线/崩溃/远端改动之后，
-        // 引用账本按当前正文重建一次；集合没变时不会写库。
-        view.reconcile_asset_refs_now();
+        // 引用账本按当前正文重建一次；集合没变时不会写库。只读转写不写回。
+        if !read_only {
+            view.reconcile_asset_refs_now();
+        }
         view
     }
 
@@ -1357,6 +1435,105 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 普通笔记转写：宿主注入只读子视图（key = target:line）。
+    pub fn set_embedded_note(
+        &mut self,
+        key: &str,
+        view: Entity<EditorView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_embed_loading.remove(key);
+        self.embedded_note_errors.remove(key);
+        self.embedded_notes.insert(key.to_owned(), view);
+        cx.notify();
+    }
+
+    /// 普通笔记转写不可用（目标缺失/自嵌入/打开失败）：显示占位文案。
+    pub fn set_note_embed_error(&mut self, key: &str, message: String, cx: &mut Context<Self>) {
+        self.note_embed_loading.remove(key);
+        self.embedded_note_errors.insert(key.to_owned(), message);
+        cx.notify();
+    }
+
+    /// 当前已注入的普通笔记转写（测试/诊断用）。
+    #[must_use]
+    pub fn embedded_note(&self, key: &str) -> Option<&Entity<EditorView>> {
+        self.embedded_notes.get(key)
+    }
+
+    /// 当前已注入的转写 key（测试/诊断用）。
+    #[must_use]
+    pub fn embedded_note_keys(&self) -> Vec<String> {
+        self.embedded_notes.keys().cloned().collect()
+    }
+
+    /// 测试/诊断用：转写块是否处于展开态。
+    #[must_use]
+    pub fn note_embed_expanded(&self, key: &str) -> bool {
+        self.expanded_note_embeds.contains(key)
+    }
+
+    /// 转写块当前高度（展开/折叠）。
+    fn note_embed_height(&self, key: &str) -> f32 {
+        if self.expanded_note_embeds.contains(key) {
+            NOTE_EMBED_HEIGHT_EXPANDED
+        } else {
+            NOTE_EMBED_HEIGHT
+        }
+    }
+
+    /// 切换转写块展开/折叠。
+    fn toggle_note_embed_expanded(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.expanded_note_embeds.contains(key) {
+            self.expanded_note_embeds.remove(key);
+        } else {
+            self.expanded_note_embeds.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 转写不可用文案（测试/诊断用）。
+    #[must_use]
+    pub fn note_embed_error(&self, key: &str) -> Option<&str> {
+        self.embedded_note_errors.get(key).map(String::as_str)
+    }
+
+    /// 本视图是否只读（普通笔记转写子视图）。
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// 标记为只读子视图：不接收编辑/焦点，只保留滚动与「点击打开目标」。
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        self.read_only = read_only;
+        cx.notify();
+    }
+
+    /// 只读子视图是否允许继续嵌套转写（首版关闭，避免循环/多会话）。
+    pub fn set_note_embeds_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.note_embeds_enabled = enabled;
+        cx.notify();
+    }
+
+    /// 只读子视图被点击时要打开的目标（`target, heading`）。
+    pub fn set_embed_click_target(
+        &mut self,
+        target: String,
+        heading: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.embed_click_target = Some((target, heading));
+        cx.notify();
+    }
+
+    /// 只读子视图点击：交给宿主打开目标笔记。
+    pub(crate) fn activate_embedded_note(&mut self, cx: &mut Context<Self>) {
+        if let Some((target, heading)) = self.embed_click_target.clone() {
+            cx.emit(EditorEvent::WikiLinkRequested { target, heading });
+        }
+    }
+
     /// fenced ```base 的内容区间（按当前 YAML 源码查找；写回定位用）。
     #[must_use]
     pub fn inline_base_content_range(&self, source: &str) -> Option<(usize, usize)> {
@@ -1404,6 +1581,9 @@ impl EditorView {
 
     /// 为正文里尚未注入的嵌入登记请求；宿主创建实体前画占位。
     fn request_base_embeds(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let text = self.controller.source_text();
         for object in self.controller.objects() {
             let (key, line) = match object.kind() {
@@ -2124,65 +2304,27 @@ impl EditorView {
                     let Some(drawing) = self.controller.drawing_of(object) else {
                         continue;
                     };
-                    // `.base` 嵌入：画只读表格快照（宿主按 BaseEmbedRequested 回填）。
-                    if is_base_embed_target(drawing.target()) {
+                    // 普通笔记转写：整行块 + 可展开高度；只读子视图由宿主注入后盖在上面。
+                    if drawing.is_note_embed() {
+                        let key = note_embed_key(drawing.target(), object.line());
+                        let height = self.note_embed_height(&key);
                         let rect = Bounds::new(
                             point(px(left), px(row_top + theme::OBJECT_PADDING)),
-                            size(px(content_width), px(BASE_EMBED_HEIGHT)),
+                            size(px(content_width), px(height)),
                         );
-                        let key = drawing.target().to_owned();
-                        self.embedded_rects.borrow_mut().insert(key.clone(), rect);
-                        let label = if self.embedded_bases.contains_key(&key) {
-                            ""
+                        self.embedded_note_rects
+                            .borrow_mut()
+                            .insert(key.clone(), rect);
+                        let text = if !self.note_embeds_enabled {
+                            Some("嵌套转写暂不支持".to_owned())
+                        } else if self.embedded_notes.contains_key(&key) {
+                            None
+                        } else if let Some(error) = self.embedded_note_errors.get(&key) {
+                            Some(error.clone())
                         } else {
-                            "数据库加载中…"
+                            Some("笔记转写加载中…".to_owned())
                         };
-                        let paint = self.base_placeholder_paint(rect, label, window);
-                        (rect, ObjectPaintContent::Base(Box::new(paint)))
-                    } else {
-                        // 预览不在主线程解析/渲染：这里只读 `ImageService` 的状态，
-                        // 请求由 `request_object_images`（render 每帧，幂等）登记。
-                        let state = self.drawing_state(drawing);
-                        let (display_width, content_height) =
-                            self.drawing_size_for_state(&state, content_width);
-                        let preview = Bounds::new(
-                            point(px(left), px(row_top + theme::OBJECT_PADDING)),
-                            size(px(display_width), px(content_height)),
-                        );
-                        preview_rect = Some(preview);
-                        // 整行块：选中描边/命中铺满内容区，预览图仍按原比例画在左侧。
-                        let rect = Bounds::new(
-                            point(px(left), px(row_top + theme::OBJECT_PADDING)),
-                            size(px(content_width), px(content_height)),
-                        );
-                        let (paint_image, paint_state, label) = match state {
-                            ImageState::Ready(decoded) => (
-                                Some(Arc::clone(&decoded.image)),
-                                ObjectPaintState::Ready,
-                                None,
-                            ),
-                            ImageState::Loading => (
-                                None,
-                                ObjectPaintState::Loading,
-                                Some(self.drawing_placeholder_label(drawing, ImageState::Loading)),
-                            ),
-                            ImageState::Missing => (
-                                None,
-                                ObjectPaintState::Missing,
-                                Some(self.drawing_placeholder_label(drawing, ImageState::Missing)),
-                            ),
-                            ImageState::Failed(error) => {
-                                (
-                                    None,
-                                    ObjectPaintState::Failed,
-                                    Some(self.drawing_placeholder_label(
-                                        drawing,
-                                        ImageState::Failed(error),
-                                    )),
-                                )
-                            }
-                        };
-                        let label = label.filter(|text| !text.is_empty()).map(|text| {
+                        let label = text.map(|text| {
                             let spans = [(text.len(), StyleKind::Plain)];
                             super::glyph::shape_row_styled_at_with_color(
                                 window,
@@ -2193,15 +2335,100 @@ impl EditorView {
                                 theme::object_label_color(),
                             )
                         });
-                        // 与图片共用绘制载荷：都是“一张位图 + 可选占位文案”。
+                        preview_rect = Some(rect);
                         (
                             rect,
                             ObjectPaintContent::Image(Box::new(super::geometry::ImagePaint {
-                                image: paint_image,
+                                image: None,
                                 label,
-                                state: paint_state,
+                                state: ObjectPaintState::Loading,
                             })),
                         )
+                    } else {
+                        // `.base` 嵌入：画只读表格快照（宿主按 BaseEmbedRequested 回填）。
+                        if is_base_embed_target(drawing.target()) {
+                            let rect = Bounds::new(
+                                point(px(left), px(row_top + theme::OBJECT_PADDING)),
+                                size(px(content_width), px(BASE_EMBED_HEIGHT)),
+                            );
+                            let key = drawing.target().to_owned();
+                            self.embedded_rects.borrow_mut().insert(key.clone(), rect);
+                            let label = if self.embedded_bases.contains_key(&key) {
+                                ""
+                            } else {
+                                "数据库加载中…"
+                            };
+                            let paint = self.base_placeholder_paint(rect, label, window);
+                            (rect, ObjectPaintContent::Base(Box::new(paint)))
+                        } else {
+                            // 预览不在主线程解析/渲染：这里只读 `ImageService` 的状态，
+                            // 请求由 `request_object_images`（render 每帧，幂等）登记。
+                            let state = self.drawing_state(drawing);
+                            let (display_width, content_height) =
+                                self.drawing_size_for_state(&state, content_width);
+                            let preview = Bounds::new(
+                                point(px(left), px(row_top + theme::OBJECT_PADDING)),
+                                size(px(display_width), px(content_height)),
+                            );
+                            preview_rect = Some(preview);
+                            // 整行块：选中描边/命中铺满内容区，预览图仍按原比例画在左侧。
+                            let rect = Bounds::new(
+                                point(px(left), px(row_top + theme::OBJECT_PADDING)),
+                                size(px(content_width), px(content_height)),
+                            );
+                            let (paint_image, paint_state, label) =
+                                match state {
+                                    ImageState::Ready(decoded) => (
+                                        Some(Arc::clone(&decoded.image)),
+                                        ObjectPaintState::Ready,
+                                        None,
+                                    ),
+                                    ImageState::Loading => (
+                                        None,
+                                        ObjectPaintState::Loading,
+                                        Some(self.drawing_placeholder_label(
+                                            drawing,
+                                            ImageState::Loading,
+                                        )),
+                                    ),
+                                    ImageState::Missing => (
+                                        None,
+                                        ObjectPaintState::Missing,
+                                        Some(self.drawing_placeholder_label(
+                                            drawing,
+                                            ImageState::Missing,
+                                        )),
+                                    ),
+                                    ImageState::Failed(error) => (
+                                        None,
+                                        ObjectPaintState::Failed,
+                                        Some(self.drawing_placeholder_label(
+                                            drawing,
+                                            ImageState::Failed(error),
+                                        )),
+                                    ),
+                                };
+                            let label = label.filter(|text| !text.is_empty()).map(|text| {
+                                let spans = [(text.len(), StyleKind::Plain)];
+                                super::glyph::shape_row_styled_at_with_color(
+                                    window,
+                                    &text,
+                                    &spans,
+                                    theme::OBJECT_LABEL_FONT_SIZE,
+                                    false,
+                                    theme::object_label_color(),
+                                )
+                            });
+                            // 与图片共用绘制载荷：都是“一张位图 + 可选占位文案”。
+                            (
+                                rect,
+                                ObjectPaintContent::Image(Box::new(super::geometry::ImagePaint {
+                                    image: paint_image,
+                                    label,
+                                    state: paint_state,
+                                })),
+                            )
+                        }
                     }
                 }
                 menghunote_editor::ObjectKind::Base => {
@@ -2261,6 +2488,30 @@ impl EditorView {
         objects
     }
 
+    /// 为正文里尚未注入的普通笔记转写登记请求（render 每帧调用，幂等）。
+    fn request_note_embeds(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || !self.note_embeds_enabled {
+            return;
+        }
+        for drawing in self.controller.drawings() {
+            if !drawing.is_note_embed() {
+                continue;
+            }
+            let key = note_embed_key(drawing.target(), drawing.line());
+            if self.embedded_notes.contains_key(&key)
+                || self.note_embed_loading.contains(&key)
+                || self.embedded_note_errors.contains_key(&key)
+            {
+                continue;
+            }
+            self.note_embed_loading.insert(key);
+            cx.emit(EditorEvent::NoteEmbedRequested {
+                target: drawing.target().to_owned(),
+                line: drawing.line(),
+            });
+        }
+    }
+
     /// 请求加载当前文档里所有整行独占图片 + 内嵌画布的预览（render 每帧调用，幂等）。
     ///
     /// 画布用**合成资产 key**（[`drawing_asset_key`]）向同一个 `ImageService` 登记；
@@ -2278,8 +2529,8 @@ impl EditorView {
             let Some(drawing) = self.controller.drawing_of(object) else {
                 continue;
             };
-            // `.base` 嵌入由宿主回填只读快照，不走图片预览 provider。
-            if is_base_embed_target(drawing.target()) {
+            // `.base` 嵌入由宿主回填只读快照；普通笔记转写由宿主注入子视图。
+            if drawing.is_note_embed() || is_base_embed_target(drawing.target()) {
                 continue;
             }
             self.images.request(&self.drawing_preview_key(drawing));
@@ -4362,7 +4613,7 @@ impl EditorView {
     }
 
     /// 把 caret 移到标题并滚动到标题行顶部；找不到只给非阻塞提示。
-    fn scroll_to_heading(&mut self, heading: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn scroll_to_heading(&mut self, heading: &str, cx: &mut Context<Self>) -> bool {
         let wanted = link::normalize_heading(heading);
         if wanted.is_empty() {
             self.link_notice = Some(ui_text::editor_link_heading_empty());
@@ -5204,7 +5455,12 @@ impl EditorView {
                                 self.controller.drawing_of(object).map_or(
                                     theme::OBJECT_PLACEHOLDER_HEIGHT + theme::OBJECT_PADDING * 2.0,
                                     |drawing| {
-                                        if is_base_embed_target(drawing.target()) {
+                                        if drawing.is_note_embed() {
+                                            let key =
+                                                note_embed_key(drawing.target(), object.line());
+                                            self.note_embed_height(&key)
+                                                + theme::OBJECT_PADDING * 2.0
+                                        } else if is_base_embed_target(drawing.target()) {
                                             Self::base_embed_row_height()
                                         } else {
                                             self.drawing_row_height(drawing, content_width)
@@ -9272,6 +9528,71 @@ impl EditorView {
         buttons
     }
 
+    /// 普通笔记转写右上角常驻「放大」按钮（每个已注入的转写块一枚）。
+    ///
+    /// 点击只切换转写块高度（360 ↔ 720），不打开目标笔记；再点恢复。
+    fn render_note_embed_zoom_buttons(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let rects = self.embedded_note_rects.borrow().clone();
+        let mut buttons = Vec::new();
+        for (key, rect) in rects {
+            if self.read_only || !self.embedded_notes.contains_key(&key) {
+                continue;
+            }
+            let expanded = self.expanded_note_embeds.contains(&key);
+            let gap = theme::OBJECT_TOOLBAR_GAP;
+            let width = theme::OBJECT_TOOLBAR_BUTTON_WIDTH;
+            let height = theme::OBJECT_TOOLBAR_HEIGHT;
+            let left = (rect.origin.x.as_f32() + rect.size.width.as_f32() - width - gap)
+                .max(rect.origin.x.as_f32() + gap);
+            let top = (rect.origin.y.as_f32() + gap).max(0.0);
+            let selector = format!("note-embed-zoom-{key}");
+            let click_key = key.clone();
+            buttons.push(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(width))
+                    .h(px(height))
+                    .rounded(px(6.0))
+                    .bg(if expanded {
+                        theme::sidebar_selected_bg()
+                    } else {
+                        theme::object_toolbar_bg()
+                    })
+                    .border(px(1.0))
+                    .border_color(theme::object_toolbar_border())
+                    .text_color(theme::object_toolbar_text())
+                    .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                    .child(
+                        svg()
+                            .data(icons::EXPAND)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(theme::object_toolbar_text()),
+                    )
+                    // 只读转写子视图在 window 级 mouse-down 里“点哪都打开目标”；
+                    // 按钮必须先截断这条冒泡，否则点放大直接跳走、on_click 也不触发。
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.toggle_note_embed_expanded(&click_key, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        buttons
+    }
+
     /// 内嵌画布右上角**常驻**放大按钮（每个可见画布对象一枚）。
     ///
     /// 与悬浮工具条不同：画布块是整行原子对象，放大入口必须一直可见（真机反馈：
@@ -10253,6 +10574,7 @@ impl Render for EditorView {
         // 每帧请求加载当前文档的图片（幂等；解码完成由 pump 触发重绘）。
         self.request_object_images();
         self.request_base_embeds(cx);
+        self.request_note_embeds(cx);
         // `[[` 补全依赖当前 caret/源码：每帧重建（只在未闭合的 `[[query` 里存在）。
         self.refresh_wiki_suggestions();
         // 工具条/表格边缘浮层/右键菜单/代码块复制按钮每帧重建：目标对象/几何变化时
@@ -10264,13 +10586,42 @@ impl Render for EditorView {
         self.table_handle_rects.clear();
         self.code_copy_rects.clear();
         // 单元格原地编辑输入框：浮在 cell 矩形上，绘制在正文之上、其它浮层之下。
-        let cell_editor = self.render_table_cell_editor(cx);
+        let cell_editor = if self.read_only {
+            None
+        } else {
+            self.render_table_cell_editor(cx)
+        };
         // 代码块右上角「复制」按钮：压住正文，但在单元格输入框/工具条/菜单之下。
-        let code_copy_buttons = self.render_code_copy_buttons(cx);
-        let drawing_zoom_buttons = self.render_drawing_zoom_buttons(cx);
-        let toolbar = self.render_object_toolbar(cx);
-        let table_actions = self.render_table_actions(cx);
-        let context_menu = self.render_context_menu(cx);
+        let code_copy_buttons = if self.read_only {
+            Vec::new()
+        } else {
+            self.render_code_copy_buttons(cx)
+        };
+        let drawing_zoom_buttons = if self.read_only {
+            Vec::new()
+        } else {
+            self.render_drawing_zoom_buttons(cx)
+        };
+        let note_embed_zoom_buttons = if self.read_only {
+            Vec::new()
+        } else {
+            self.render_note_embed_zoom_buttons(cx)
+        };
+        let toolbar = if self.read_only {
+            None
+        } else {
+            self.render_object_toolbar(cx)
+        };
+        let table_actions = if self.read_only {
+            None
+        } else {
+            self.render_table_actions(cx)
+        };
+        let context_menu = if self.read_only {
+            None
+        } else {
+            self.render_context_menu(cx)
+        };
         // 外部链接确认框（模态浮层）与非阻塞提示：确认框在最上层，提示在状态栏上方。
         let link_confirm = self.render_link_confirm(cx);
         let link_notice = self.render_link_notice();
@@ -10324,6 +10675,29 @@ impl Render for EditorView {
                 )
             })
             .collect();
+        // 普通笔记转写：只读子视图铺在 object_paints 记录的整行块上。
+        let embedded_notes: Vec<_> = self
+            .embedded_notes
+            .iter()
+            .filter_map(|(key, view)| {
+                let rect = *self.embedded_note_rects.borrow().get(key)?;
+                Some(
+                    div()
+                        .id(SharedString::from(format!("note-embed-{key}")))
+                        .debug_selector(move || format!("note-embed-{key}"))
+                        .absolute()
+                        .left(rect.origin.x)
+                        .top(rect.origin.y)
+                        .w(rect.size.width)
+                        .h(rect.size.height)
+                        .overflow_hidden()
+                        .rounded(px(6.0))
+                        .border(px(1.0))
+                        .border_color(theme::sidebar_border())
+                        .child(view.clone()),
+                )
+            })
+            .collect();
         div()
             .size_full()
             .relative()
@@ -10344,11 +10718,17 @@ impl Render for EditorView {
                     .min_h(px(0.0))
                     .overflow_hidden()
                     .track_focus(&self.focus_handle)
-                    .on_key_down(cx.listener(Self::on_key_down))
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        if !view.read_only {
+                            Self::on_key_down(view, event, window, cx);
+                        }
+                    }))
                     // 文件拖放（ADR 0019 §2）：GPUI 把平台 CF_HDROP/IDropTarget 转成
                     // `ExternalPaths`；用**当前 caret** 作为插入点，不弹对话框。
                     .on_drop(cx.listener(|view, paths: &ExternalPaths, _window, cx| {
-                        view.import_dropped_paths(paths, cx);
+                        if !view.read_only {
+                            view.import_dropped_paths(paths, cx);
+                        }
                     }))
                     // 正文被按下：通知宿主（它用这个取消侧栏的行内编辑）。
                     .on_mouse_down(
@@ -10359,6 +10739,8 @@ impl Render for EditorView {
                     )
                     .child(element)
                     .children(embedded_bases)
+                    .children(embedded_notes)
+                    .children(note_embed_zoom_buttons)
                     .when_some(properties, |this, panel| this.child(panel))
                     .children(code_copy_buttons)
                     .children(drawing_zoom_buttons)
@@ -10406,6 +10788,11 @@ const fn table_axis_unit(axis: TableDragAxis) -> &'static str {
         TableDragAxis::Column => "列",
         TableDragAxis::Row => "行",
     }
+}
+
+/// 普通笔记转写的稳定 key（target 可能含 `:`，用单元分隔符）。
+pub(crate) fn note_embed_key(target: &str, line: usize) -> String {
+    format!("{target}\u{1f}{line}")
 }
 
 /// 源码字节 → scalar；非 scalar 边界返回 `None`。

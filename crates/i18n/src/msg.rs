@@ -175,6 +175,25 @@ define_messages! {
         ASSET_GC_MARKED = "settings.asset_gc.marked";
         ASSET_GC_FAIL_CLOSED = "settings.asset_gc.fail_closed";
         ASSET_GC_ERROR = "settings.asset_gc.error";
+        // 全部附件窗口（只读列表；数字/媒体类型/哈希不翻译）。
+        ATTACHMENT_LIST_OPEN = "settings.attachment_list.open";
+        ATTACHMENT_LIST_TITLE = "settings.attachment_list.title";
+        ATTACHMENT_LIST_HINT = "settings.attachment_list.hint";
+        ATTACHMENT_LIST_REFRESH = "settings.attachment_list.refresh";
+        ATTACHMENT_LIST_CLOSE = "settings.attachment_list.close";
+        ATTACHMENT_LIST_LOADING = "settings.attachment_list.loading";
+        ATTACHMENT_LIST_EMPTY = "settings.attachment_list.empty";
+        ATTACHMENT_LIST_ERROR = "settings.attachment_list.error";
+        ATTACHMENT_LIST_SUMMARY = "settings.attachment_list.summary";
+        ATTACHMENT_LIST_REFERENCED = "settings.attachment_list.referenced";
+        ATTACHMENT_LIST_UNREFERENCED = "settings.attachment_list.unreferenced";
+        ATTACHMENT_LIST_MISSING = "settings.attachment_list.missing";
+        ATTACHMENT_LIST_ORPHAN = "settings.attachment_list.orphan";
+        ATTACHMENT_LIST_REFS = "settings.attachment_list.refs";
+        ATTACHMENT_LIST_NOTES = "settings.attachment_list.notes";
+        ATTACHMENT_LIST_MORE = "settings.attachment_list.more";
+        ATTACHMENT_LIST_NAME = "settings.attachment_list.name";
+        ATTACHMENT_LIST_UNKNOWN = "settings.attachment_list.unknown";
 
         // ---- 设置页剩余（2026-11-27）：管理仓库（实例列表/重命名/切换/设为默认）----
         // 动态值（实例 id/显示名/错误原文/API/mode）由调用方嵌入，不翻译。
@@ -394,6 +413,8 @@ define_messages! {
         CLOSE = "drawing.close";
         SAVED = "drawing.saved";
         SAVE_FAILED = "drawing.save_failed";
+        HANDWRITING_ON = "drawing.handwriting_on";
+        HANDWRITING_OFF = "drawing.handwriting_off";
         PLACEHOLDER = "drawing.placeholder";
         PLACEHOLDER_HINT = "drawing.placeholder_hint";
         OPEN = "drawing.open";
