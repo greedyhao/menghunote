@@ -1,0 +1,12 @@
+# M2 解冻后期望值（不是 M0 证据）—— U-01 解冻项正向断言
+id: case-05
+source: 'values.mean().round(3)'
+m0_verdict: EVAL_UNVERIFIED   # M0 冻结期为 UNVERIFIED；解冻后不再是错误态
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '1.667'
+unfrozen_items: [U-01]
+context:
+  values: [1, 2, 2]
+point: >-
+  U-01 采纳 syntax 示例：mean(): number 算术平均（5/3=1.666…），round(3) → 1.667。
+  空列表 / 非数值元素按本应用错误态（ADR §3.5）。

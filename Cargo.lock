@@ -5535,6 +5535,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "menghunote-bases-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "proptest",
+ "regex",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "menghunote-bases-query"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "menghunote-bases-core",
+ "menghunote-storage",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "menghunote-dev-relay"
 version = "0.1.0"
 dependencies = [

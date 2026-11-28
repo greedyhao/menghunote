@@ -1,0 +1,13 @@
+# M2 解冻后期望值（不是 M0 证据）
+id: case-03
+source: 'list(project)[0].asFile().properties.status'
+m0_verdict: EVAL_MOCK
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '"Done"'
+unfrozen_items: []
+context:
+  project: [Link(n1)]   # n1 为有效本地笔记
+  notes:
+    n1:
+      properties: {status: 'Done'}
+point: 调用结果上的 Index / 任意长链；asFile 命中有效本地笔记才返回 File（SPEC_LOCK §2.7）

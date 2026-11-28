@@ -1168,3 +1168,27 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   `windres`；Linux/macOS 跳过）；找不到资源编译器会明确失败，不静默无图标。
   **Windows 真机构建仍需验**；macOS `.icns` 未做。
   测试：`app_icon` 2 个；app 默认 **566**。
+
+- **Bases 适配 M1 数据层 + M2 表达式引擎（ADR 0027，2026-11-23）**：
+  **M1** 落 `crates/storage` Bases 物化（schema v5）：`frontmatter` 原文 + 字节 span、
+  `tags`（note_tags 仍为 CRDT 权威）、`links`/`embeds`、依赖边、`bases_seq` 水位守卫；
+  `.base` 文档按 `doc_kind` 门控**不进行源、不参与链接/标签物化**（主动差异），但正文
+  仍进全文索引；文档时间未物化 → `file.ctime/mtime` 为 `Null`（已知差异）。
+  **M2** 新增两个 crate：`crates/bases-core`（零 IO 语义层：lexer/parser/postfix AST +
+  `Arg::Thunk`、17 变体 `Value` + 类型规则、10 函数分组 + Global、thunk 作用域、
+  `Clock`/`Rng`/`ThisRef`/`NoteLookup` 注入 trait、依赖图纯算法、资源上限）与
+  `crates/bases-query`（只读层：raw→typed、`NotesView`、上下文装配、`row_bindings` 注入
+  `note/file/this/formula`、rollup、公式列拓扑序 `formula_order` 与引用环、
+  `DependencyInvalidator` 实现、错误态映射）。U-01/U-05/U-06/U-09/U-11 按 ADR §6.2 解冻
+  正向生效；U-02/U-03/U-04/U-07/U-08/U-10 保持错误态。
+  本次收口：`slice` 越界/`end<start` 不再 panic（按官方 follow JavaScript behavior 截断）、
+  `repeat` 超限报 `StringLen`、`split`/`list`/`round`/`toFixed`/`number`/`date` 非法参数
+  错误态、`link(path)` 按签名构造不要求目标存在、`title` 不折叠空白；补 parser proptest
+  与 `m2_acceptance` 端到端（M1 raw → NotesView → 注入 → 求值）。
+  测试：`cargo test -p menghunote-bases-core -p menghunote-bases-query` = **137 passed**
+  （core lib 47 / eval 31 / lexer proptest 5 / parser proptest 5 / query lib 44 /
+  m2_acceptance 5）；fmt/clippy 干净。已知限制（`date.format` Moment 子集、正则无
+  backref/lookaround、`$1..$9`、`icon()` 不校验、混合类型比较错误态）见
+  [`docs/notes/bases-m2.md`](docs/notes/bases-m2.md)，M6 发布前并入 ADR §3.10 差异清单。
+  **M3 起未做**：`.base` YAML/filters 解析、table/cards/list/kanban 渲染、
+  summaries/groupBy/order/sort/limit、单元格编辑与写回、导入导出互操作。

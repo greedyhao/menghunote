@@ -11,9 +11,8 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use menghunote_bases_core::error::EvalError;
 use menghunote_bases_core::value::Value;
-use menghunote_storage::{RawProperty, UnverifiedTag};
+use menghunote_storage::RawProperty;
 
 /// 把一条 raw 属性的文本保守推断为 typed Value。
 ///
@@ -112,27 +111,6 @@ pub fn properties_to_object(properties: &[RawProperty]) -> BTreeMap<String, Valu
         .iter()
         .map(|prop| (prop.key.clone(), infer_raw_value(&prop.raw_value)))
         .collect()
-}
-
-/// 错误态映射示例：core UnverifiedTag → storage UnverifiedTag（U-xx 同值）。
-#[must_use]
-pub fn map_unverified(tag: &menghunote_bases_core::UnverifiedTag) -> UnverifiedTag {
-    UnverifiedTag {
-        code: tag.code,
-        detail: tag.detail.clone(),
-    }
-}
-
-/// 把 core 求值错误转成存储侧未核实标签（仅 Unverified 变体；其余返回 None）。
-#[must_use]
-pub fn unverified_from_error(error: &EvalError) -> Option<UnverifiedTag> {
-    match error {
-        EvalError::Unverified { code, detail } => Some(UnverifiedTag {
-            code,
-            detail: detail.clone(),
-        }),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

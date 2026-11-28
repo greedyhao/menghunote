@@ -85,6 +85,8 @@ pub enum ResourceLimitKind {
     AstDepth,
     /// List 长度超过 10_000。
     ListLen,
+    /// 字符串长度（`repeat()` 结果）超过 1 MiB。
+    StringLen,
     /// 正则 pattern 超过 512 字节。
     RegexPatternLen,
     /// 正则编译超出 size limit（含 backref / lookaround 不支持）。

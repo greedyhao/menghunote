@@ -1,0 +1,9 @@
+# M2 解冻后期望值（不是 M0 证据）
+id: case-07
+source: '(123).toString()'
+m0_verdict: EVAL_VERIFIED
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '"123"'
+unfrozen_items: []
+context: {}
+point: 接收者是 Lit，Any.toString() → "123"（SPEC_LOCK §2.2）

@@ -6,13 +6,13 @@
 
 use std::cmp::Ordering;
 
-use chrono::{Datelike, NaiveDate, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 
 use crate::ast::{Arg, BinOp, Expr, Lit, UnOp};
 use crate::context::{EvalContext, NoteView};
 use crate::error::{EvalError, ResourceLimitKind, UnverifiedTag};
 use crate::functions::ArgModeTable;
-use crate::limits::StepBudget;
+use crate::limits::{StepBudget, MAX_STRING_BYTES};
 use crate::parser::parse;
 use crate::scope::Environment;
 use crate::value::{
@@ -611,20 +611,21 @@ impl<'a, 'b> Evaluator<'a, 'b> {
             "reverse" => return Ok(Value::Str(text.chars().rev().collect())),
             "trim" => return Ok(Value::Str(text.trim().to_owned())),
             "title" => {
-                return Ok(Value::Str(
-                    text.split_whitespace()
-                        .map(|word| {
-                            let mut chars = word.chars();
-                            match chars.next() {
-                                Some(first) => {
-                                    first.to_uppercase().collect::<String>() + chars.as_str()
-                                }
-                                None => String::new(),
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ));
+                // 每个词首字母大写；其它字符（含连续空格/制表符）原样保留。
+                let mut out = String::with_capacity(text.len());
+                let mut at_word_start = true;
+                for ch in text.chars() {
+                    if ch.is_whitespace() {
+                        at_word_start = true;
+                        out.push(ch);
+                    } else if at_word_start {
+                        out.extend(ch.to_uppercase());
+                        at_word_start = false;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                return Ok(Value::Str(out));
             }
             _ => {}
         }
@@ -645,21 +646,26 @@ impl<'a, 'b> Evaluator<'a, 'b> {
             "startsWith" => Ok(Value::Bool(text.starts_with(as_str(args.first())?))),
             "endsWith" => Ok(Value::Bool(text.ends_with(as_str(args.first())?))),
             "repeat" => {
-                let count = as_number_arg(args.first())? as usize;
-                Ok(Value::Str(text.repeat(count.min(10_000))))
+                let raw = as_number_arg(args.first())?;
+                let count = non_negative_integer(raw, "repeat 次数")?;
+                if text.len().saturating_mul(count) > MAX_STRING_BYTES {
+                    return Err(EvalError::resource(ResourceLimitKind::StringLen));
+                }
+                Ok(Value::Str(text.repeat(count)))
             }
             "slice" => {
-                let start = as_number_arg(args.first())? as isize;
+                let start = slice_index_arg(args.first())?;
                 let chars: Vec<char> = text.chars().collect();
                 let len = chars.len() as isize;
-                let from = normalize_slice_index(start, len)?;
+                let from = normalize_slice_index(start, len);
                 let to = match args.get(1) {
-                    Some(value) => normalize_slice_index(as_number(value)? as isize, len)?,
-                    None => len as usize,
+                    Some(value) => normalize_slice_index(slice_index_arg(Some(value))?, len),
+                    None => chars.len(),
                 };
-                Ok(Value::Str(
-                    chars[from..to.min(chars.len())].iter().collect(),
-                ))
+                if to <= from {
+                    return Ok(Value::Str(String::new()));
+                }
+                Ok(Value::Str(chars[from..to].iter().collect()))
             }
             "split" => {
                 let limit = args
@@ -678,7 +684,11 @@ impl<'a, 'b> Evaluator<'a, 'b> {
                             type_name(other)
                         )));
                     }
-                    None => text.chars().map(|c| c.to_string()).collect(),
+                    None => {
+                        return Err(EvalError::TypeError(
+                            "split 缺分隔符（签名要求 string | Regexp）".to_owned(),
+                        ));
+                    }
                 };
                 let limited: Vec<Value> = parts
                     .into_iter()
@@ -736,15 +746,32 @@ impl<'a, 'b> Evaluator<'a, 'b> {
         let args = self.eager_args(args, env)?;
         match name {
             "round" => {
-                let digits = as_number_arg(args.first()).unwrap_or(0.0) as i32;
+                let digits = match args.first() {
+                    Some(value) => {
+                        let raw = as_number(value)?;
+                        if !raw.is_finite() || raw.fract() != 0.0 || raw.abs() > 100.0 {
+                            return Err(EvalError::Numeric(format!(
+                                "round 位数须为 -100..=100 的整数，实际 {raw}"
+                            )));
+                        }
+                        raw as i32
+                    }
+                    None => 0,
+                };
                 let factor = 10_f64.powi(digits);
                 Ok(Value::Number((number * factor).round() / factor))
             }
             "toFixed" => {
-                let precision = as_number_arg(args.first()).unwrap_or(0.0) as usize;
-                if precision > 100 {
-                    return Err(EvalError::Numeric("toFixed 精度超过 100".to_owned()));
+                let raw = as_number_arg(args.first())?;
+                if !raw.is_finite() || raw.fract() != 0.0 || !(0.0..=100.0).contains(&raw) {
+                    return Err(EvalError::Numeric(format!(
+                        "toFixed 精度须为 0..=100 的整数，实际 {raw}"
+                    )));
                 }
+                if !number.is_finite() {
+                    return Err(EvalError::Numeric("非有限数不可 toFixed".to_owned()));
+                }
+                let precision = raw as usize;
                 Ok(Value::Str(format!("{number:.precision$}")))
             }
             other => Err(EvalError::UnknownFunction(format!("number.{other}()"))),
@@ -990,16 +1017,17 @@ impl<'a, 'b> Evaluator<'a, 'b> {
                 Ok(Value::Str(parts.join(sep)))
             }
             "slice" => {
-                let start = as_number_arg(args.first())? as isize;
+                let start = slice_index_arg(args.first())?;
                 let len = items.len() as isize;
-                let from = normalize_slice_index(start, len)?;
+                let from = normalize_slice_index(start, len);
                 let to = match args.get(1) {
-                    Some(value) => normalize_slice_index(as_number(value)? as isize, len)?,
-                    None => len as usize,
+                    Some(value) => normalize_slice_index(slice_index_arg(Some(value))?, len),
+                    None => items.len(),
                 };
-                Ok(Value::checked_list(
-                    items[from..to.min(items.len())].to_vec(),
-                ))
+                if to <= from {
+                    return Ok(Value::checked_list(Vec::new()));
+                }
+                Ok(Value::checked_list(items[from..to].to_vec()))
             }
             other => Err(EvalError::UnknownFunction(format!("list.{other}()"))),
         }
@@ -1036,7 +1064,9 @@ impl<'a, 'b> Evaluator<'a, 'b> {
                 match args.first() {
                     Some(Value::List(items)) => Ok(Value::checked_list(items.clone())),
                     Some(value) => Ok(Value::checked_list(vec![value.clone()])),
-                    None => Ok(Value::checked_list(vec![])),
+                    None => Err(EvalError::TypeError(
+                        "list() 缺参数（签名要求 element: any）".to_owned(),
+                    )),
                 }
             }
             "file" => {
@@ -1051,21 +1081,21 @@ impl<'a, 'b> Evaluator<'a, 'b> {
                 let Some(value) = args.first() else {
                     return Err(EvalError::TypeError("link() 缺参数".to_owned()));
                 };
-                let display = args.get(1).and_then(|v| match v {
-                    Value::Str(text) => Some(text.clone()),
-                    _ => None,
-                });
+                let display = match args.get(1) {
+                    Some(value) => Some(display_value(value)?),
+                    None => None,
+                };
                 match value {
+                    // URL 原文返回 URL 值；其余字符串按链接引用构造，不要求目标已存在
+                    //（`link()` 的签名是构造 Link，不是解析文件；解析由 `file()`/`asFile()` 负责）。
                     Value::Str(path) if is_url(path) => Ok(Value::Url(UrlRef::new(path.clone()))),
                     Value::Url(_) => Ok(value.clone()),
-                    _ => {
-                        let file = self.resolve_file(value)?;
-                        if let Value::File(f) = &file {
-                            Ok(Value::Link(LinkRef::new(f.path.clone(), display)))
-                        } else {
-                            Err(EvalError::TypeError("link() 无法构造链接".to_owned()))
-                        }
-                    }
+                    Value::Str(path) => Ok(Value::Link(LinkRef::new(path.clone(), display))),
+                    Value::File(file) => Ok(Value::Link(LinkRef::new(file.path.clone(), display))),
+                    other => Err(EvalError::TypeError(format!(
+                        "link() 参数须为 string | file，实际 {}",
+                        type_name(other)
+                    ))),
                 }
             }
             "now" => Ok(Value::DateTime(self.ctx.clock.now())),
@@ -1115,10 +1145,18 @@ impl<'a, 'b> Evaluator<'a, 'b> {
                 match value {
                     Value::Number(_) => Ok(value.clone()),
                     Value::Bool(flag) => Ok(Value::Number(if *flag { 1.0 } else { 0.0 })),
-                    Value::Str(text) => text
-                        .parse::<f64>()
-                        .map(Value::Number)
-                        .map_err(|_| EvalError::Numeric(format!("number() 非法数值串：{text}"))),
+                    Value::Str(text) => {
+                        let parsed: f64 = text.trim().parse().map_err(|_| {
+                            EvalError::Numeric(format!("number() 非法数值串：{text}"))
+                        })?;
+                        if parsed.is_finite() {
+                            Ok(Value::Number(parsed))
+                        } else {
+                            Err(EvalError::Numeric(format!(
+                                "number() 非法数值串（非有限数）：{text}"
+                            )))
+                        }
+                    }
                     Value::Date(_) | Value::DateTime(_) => {
                         Ok(Value::Number(date_millis(value)? as f64))
                     }
@@ -1264,15 +1302,42 @@ fn is_url(text: &str) -> bool {
     text.starts_with("http://") || text.starts_with("https://")
 }
 
-/// 负索引按 len 归一（支持 -1 = 末尾），越界错误态。
-fn normalize_slice_index(index: isize, len: isize) -> Result<usize, EvalError> {
+/// JS `slice` 口径的下标归一：负索引从末尾算，越界按边界截断（不报错）。
+fn normalize_slice_index(index: isize, len: isize) -> usize {
     let resolved = if index < 0 { len + index } else { index };
-    if resolved < 0 || resolved > len {
-        return Err(EvalError::IndexOutOfBounds(format!(
-            "索引 {index} 超出长度 {len}"
+    resolved.clamp(0, len) as usize
+}
+
+/// `slice` 下标参数：必须是有限数（小数向零截断，与 JS ToInteger 一致）。
+fn slice_index_arg(value: Option<&Value>) -> Result<isize, EvalError> {
+    let number = as_number_arg(value)?;
+    if !number.is_finite() {
+        return Err(EvalError::TypeError(format!(
+            "slice 下标须为有限数，实际 {number}"
         )));
     }
-    Ok(resolved as usize)
+    let truncated = number.trunc();
+    if truncated < isize::MIN as f64 || truncated > isize::MAX as f64 {
+        return Err(EvalError::IndexOutOfBounds(format!(
+            "slice 下标超出范围：{number}"
+        )));
+    }
+    Ok(truncated as isize)
+}
+
+/// 非负整数参数（`repeat` 次数等）：负数 / 小数 / 非有限数一律错误态。
+fn non_negative_integer(number: f64, what: &str) -> Result<usize, EvalError> {
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+        return Err(EvalError::TypeError(format!(
+            "{what}须为非负整数，实际 {number}"
+        )));
+    }
+    if number > usize::MAX as f64 {
+        return Err(EvalError::IndexOutOfBounds(format!(
+            "{what}超出范围：{number}"
+        )));
+    }
+    Ok(number as usize)
 }
 
 /// 展开 `$1` 捕获组替换。
@@ -1302,8 +1367,11 @@ fn expand_replacement(replacement: &str, caps: &regex::Captures) -> String {
     out
 }
 
-/// 提取日期字段 `(year, month, day, hour, minute, second, millisecond)`。
-fn date_parts(value: &Value) -> Result<(i32, u32, u32, u32, u32, u32, u32), EvalError> {
+/// 日期字段元组 `(year, month, day, hour, minute, second, millisecond)`。
+type DateParts = (i32, u32, u32, u32, u32, u32, u32);
+
+/// 提取日期字段。
+fn date_parts(value: &Value) -> Result<DateParts, EvalError> {
     match value {
         Value::Date(date) => Ok((date.year(), date.month(), date.day(), 0, 0, 0, 0)),
         Value::DateTime(dt) => Ok((
@@ -1338,10 +1406,29 @@ fn date_millis(value: &Value) -> Result<i64, EvalError> {
 }
 
 /// 解析 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:mm:ss`。
+///
+/// 官方签名的输入格式是后者；日期部分是真实用法必需。时间部分只校验格式并丢弃
+/// （返回类型是 date），多余字段一律错误态，不静默吞掉。
 fn parse_date_text(text: &str) -> Result<NaiveDate, EvalError> {
-    let date_part = text.split_whitespace().next().unwrap_or(text);
-    NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
-        .map_err(|_| EvalError::Numeric(format!("date() 无法解析日期：{text}（期望 YYYY-MM-DD）")))
+    let trimmed = text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(date_part) = parts.next() else {
+        return Err(EvalError::Numeric("date() 空字符串".to_owned()));
+    };
+    let date = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").map_err(|_| {
+        EvalError::Numeric(format!(
+            "date() 无法解析日期：{text}（期望 YYYY-MM-DD [HH:mm:ss]）"
+        ))
+    })?;
+    if let Some(time_part) = parts.next() {
+        NaiveTime::parse_from_str(time_part, "%H:%M:%S").map_err(|_| {
+            EvalError::Numeric(format!("date() 无法解析时间：{time_part}（期望 HH:mm:ss）"))
+        })?;
+        if parts.next().is_some() {
+            return Err(EvalError::Numeric(format!("date() 参数多余：{text}")));
+        }
+    }
+    Ok(date)
 }
 
 /// Moment.js 子集格式化（YYYY / MM / DD / HH / mm / ss / SSS）。

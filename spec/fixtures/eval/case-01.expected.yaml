@@ -1,0 +1,14 @@
+# M2 解冻后期望值（不是 M0 证据；M0 证据见 ../expressions/ 与 spec/probe/OUTPUT.txt）
+# 依据 ADR 0027 §3.5/§6.2、SPEC_LOCK §2；值由 M2 引擎 eval_tests.rs 正向断言。
+id: case-01
+source: 'note.x == "y" && file.hasTag("a")'
+m0_verdict: EVAL_MOCK
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: 'true'
+unfrozen_items: []
+context:
+  note: {x: 'y'}
+  file:
+    note_id: f1
+    tags: [a, 'a/b']   # hasTag("a") 同时命中 #a 与 #a/b；"ab" 不命中
+point: Method on Ident + `&&` 短路；hasTag 含嵌套标签（SPEC_LOCK §2.9 SIGNED/嵌套边界）

@@ -324,3 +324,19 @@
 | UNVERIFIED 冻结清单 U-01..U-12 | 寇豆码（冻结）/ team-lead（解冻批准） | 2026-11-22 | FROZEN；责任人非空 |
 | 探针 8 例式门禁 | 寇豆码 | 2026-11-22 | 见 §8 与 `spec/probe/OUTPUT.txt` |
 | 已知差异引用 | 寇豆码 | 2026-11-22 | 指针 → ADR §3.10，未复制、未改承诺 |
+
+## 10. M2 可执行证据（2026-11-23，只登记指针，不复制结论）
+
+解冻项（U-01/U-05/U-06/U-09/U-11）与 8 条官方例式的**现行引擎语义证据**由 M2 测试提供，
+不在本文件复制断言内容：
+
+| 证据 | 位置 | 覆盖 |
+|---|---|---|
+| 8 例式 parse→求值→打印 + 解冻正向 + 冻结错误态 + 轨道⑤ | `crates/bases-core/tests/eval_tests.rs` | case-01..08、U-01/U-05/U-06/U-09/U-11、U-02/U-03/U-04、资源上限 |
+| `/` 消歧与 lexer 不崩 | `crates/bases-core/tests/lexer_proptest.rs` | U-09 fuzz 收敛 |
+| parser fuzz / AST 深度 / parse→eval 不崩 | `crates/bases-core/tests/parser_proptest.rs` | ADR §7 轨道① |
+| M1 raw → NotesView → 注入 → 求值 | `crates/bases-query/tests/m2_acceptance.rs` | rollup 与 frontmatter 一致、公式拓扑、引用环 |
+| 实现事实与已知限制 | `docs/notes/bases-m2.md` | 模块地图、收口取舍、限制表 |
+
+> 本文件 §8 的 EVAL verdict 仍是 M0 冻结期证据；现行语义一律以上表 M2 测试与
+> ADR §3.5 / §6.2 为准。

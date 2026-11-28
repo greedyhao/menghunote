@@ -1,0 +1,17 @@
+# M2 解冻后期望值（不是 M0 证据）—— U-05 解冻项正向断言
+id: case-04
+source: 'tasks.map(value.asFile().properties.hours).reduce(acc + value, 0)'
+m0_verdict: EVAL_MOCK
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '6'
+unfrozen_items: [U-05, U-11]
+context:
+  tasks: [Link(n1), Link(n2), Link(n3)]
+  notes:
+    n1: {properties: {hours: 1}}
+    n2: {properties: {hours: 2}}
+    n3: {properties: {hours: 3}}
+point: >-
+  reduce 依官方签名 acc 累加器/value 元素/初值第二参（U-05 解冻）：
+  map 得 [1,2,3]，reduce(acc+value,0) → 6；嵌套 thunk 内层遮蔽外层（U-11）。
+  空列表行为未载 → 本应用错误态（不猜）。

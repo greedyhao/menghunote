@@ -176,19 +176,20 @@ mod tests {
     use menghunote_storage::{NoteRecordRaw, RawProperty};
 
     fn sample_raw(id: &str, title: &str, path: &str) -> NoteRecordRaw {
-        let mut raw = NoteRecordRaw::default();
-        raw.note_id = id.to_owned();
-        raw.title = title.to_owned();
-        raw.path = path.to_owned();
-        raw.body_md = "中文😀正文".to_owned();
-        raw.properties = vec![RawProperty {
-            key: "status".to_owned(),
-            raw_value: "\"Done\"".to_owned(),
-            key_range: Default::default(),
-            value_range: Default::default(),
-            line_range: Default::default(),
-        }];
-        raw
+        NoteRecordRaw {
+            note_id: id.to_owned(),
+            title: title.to_owned(),
+            path: path.to_owned(),
+            body_md: "中文😀正文".to_owned(),
+            properties: vec![RawProperty {
+                key: "status".to_owned(),
+                raw_value: "\"Done\"".to_owned(),
+                key_range: Default::default(),
+                value_range: Default::default(),
+                line_range: Default::default(),
+            }],
+            ..NoteRecordRaw::default()
+        }
     }
 
     #[test]

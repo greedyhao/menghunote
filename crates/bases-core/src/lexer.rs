@@ -4,8 +4,10 @@
 //! `notes.body_md`。均为 UTF-8 半开字节区间，落在 char 边界，含中文/emoji 不 panic。
 //!
 //! `/` 消歧：`prev_can_end_expr` 初值 `false`（表达式起始位置），遇 `/` 时
+//!
 //! - `false` → 正则扫描（读至下一个未转义 `/`，吞 `[a-zA-Z]*` flags，`\/` 转义，`//` 空 pattern 合法）；
 //! - `true` → 除号。
+//!
 //! 正则体只做定界与转义，不解析表达式；实际编译交 `RegexValue::compile`。
 
 use crate::error::EvalError;

@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn value_helpers_cover_basics() {
         assert_eq!(format_number(3.0).unwrap(), "3");
-        assert_eq!(format_number(3.14159).unwrap(), "3.14159");
+        assert_eq!(format_number(2.75).unwrap(), "2.75");
         assert!(format_number(f64::NAN).is_err());
         assert_eq!(parse_duration("5h").unwrap().millis, 18_000_000);
         assert!(parse_duration("3光年").is_err());

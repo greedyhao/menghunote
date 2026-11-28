@@ -1,6 +1,6 @@
 # ADR 0027 — Bases 适配：数据真源与表达式引擎（v1 基线）
 
-- 状态：**已决，待实现**（2026-11-22；用户裁定「不等 M0，先转 ADR」）
+- 状态：**已决**；**M0 / M1 / M2 已实现**（2026-11-23），M3–M6 待实现（实施记录见 §10）
 - 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
 - 关联：[ADR 0001](0001-storage-format.md)（SQLite 单库真源 / Markdown 单向导出）、
   [ADR 0002](0002-editor-core.md)（正文与会话）、[ADR 0005](0005-search-index.md)（全文索引）、
@@ -412,3 +412,52 @@ U-10（types.json）、U-12（About 页）。U-05 解冻不等于 U-11 之外其
 **`.base` 是库内文档、行数据查物化、core 零 IO、配置只读、单元格只写目标笔记**——
 这五条裁决不变；变的是引擎必须按「方法链 + 延迟求值 + 跨笔记 rollup」的真实规范来设计，
 并且所有未核实的规范行为一律以 `UNVERIFIED` 错误态收口，不猜。
+
+## 10. 实施记录（2026-11-23）
+
+> 设计与签字仍以本 ADR 与 `spec/SPEC_LOCK.md` 为准；本节只记录**实现事实**、本次收口取舍与
+> 已知限制，不重新做决策。完整模块地图与限制表见
+> [`docs/notes/bases-m2.md`](../notes/bases-m2.md)。
+
+| 阶段 | 状态 | 落点 |
+|---|---|---|
+| M0 规范锁定 | **已完成** | `spec/SPEC_LOCK.md` + `spec/snapshot/` + `spec/probe/` + `spec/fixtures/{expressions,views,filters}` |
+| M1 数据层 | **已完成** | `crates/storage` Bases 物化（schema v5：frontmatter 原文+span、tags、links/embeds、依赖边、`bases_seq` 守卫、`.base` 门控） |
+| M2 表达式引擎 | **已完成** | `crates/bases-core`（零 IO 语义层）+ `crates/bases-query`（只读查询层） |
+| M3–M6 | 未开始 | 按 §8 |
+
+**M2 交付对照 §8**：词法（`/` 消歧）、postfix AST + `Arg::Thunk`、thunk 求值与作用域、17 变体
+类型系统与类型规则、生成/消费两侧注入（`Clock` / `Rng` / `ThisRef` / `NoteLookup`）、
+rollup（`asFile` / `file.properties` / `file.tags|links|embeds|backlinks`）、依赖图
+（失效传播 / 环检测 / 公式列拓扑序）、资源上限与预算全部落地；求解顺序与写回不在 M2。
+
+**本次收口新增/修正（均为实现层，不改 §3 承诺）**：
+
+1. **公式列拓扑序与引用环**（§3.6）：`formula_references` 提取 `formula.*`，`formula_order`
+   给出依赖在前顺序、有环返回闭合序列 `DependencyCycle`（不进入求值）；`consumers_to_edges`
+   把列级消费者压成笔记级边，复用 `detect_cycles` 检出 A→B→A 的 `properties`/`asFile()` 环。
+2. **注入装配**（§3.4-1 / §3.8）：`bases-query::bindings` 提供 `this_note`（主视图/嵌入/侧栏
+   三上下文）与 `row_bindings`（`note` / `file` / `this` / `formula`）；缺 `this` 时不伪造绑定，
+   求值落 `UnknownIdent` 错误态。
+3. **函数边界修正**：`string/list.slice` 原先 `end < start` 会 panic，现按官方
+   「follow JavaScript behavior」口径截断/返回空；`repeat` 不再静默截断（超 1 MiB 报
+   `ResourceLimit(StringLen)`）；`split` 缺分隔符、`list()` 缺元素、`toFixed`/`round` 非法位数、
+   `number()` 非有限数、`date()` 尾部垃圾一律错误态；`link(path)` 改为按签名构造链接（不要求
+   目标已存在）；`title()` 不再折叠原有空白。
+4. **测试轨道**：轨道①补 parser fuzz/proptest（任意源码不 panic、AST 深度、结构化生成、
+   parse→eval 不 panic）；新增 `m2_acceptance` 端到端（M1 raw → `NotesView` → 注入 → 求值，
+   rollup 值 = frontmatter、公式按拓扑序逐列求值、环先报错）。
+
+**验证**（本机 Linux，`cargo 1.99.1`）：
+
+```bash
+cargo fmt --all
+cargo clippy -p menghunote-bases-core -p menghunote-bases-query --all-targets -- -D warnings
+cargo test  -p menghunote-bases-core -p menghunote-bases-query   # 137 passed / 0 failed
+```
+
+**已知限制（发布前并入 §3.10 差异清单，本次不改承诺）**：`date.format` 仅 Moment 子集
+（`YYYY/MM/DD/HH/mm/ss/SSS`，未知 token 原样保留）；正则无 backref/lookaround（RE2）；
+`replace` 捕获组仅 `$1..$9`；`toFixed` 舍入模型与 JS 末位可能不同；`icon()` 不校验 Lucide
+名称；`file.ctime/mtime` 因 M1 未物化文档时间返回 `Null`；混合类型排序/比较保守错误态。
+`types.json`（§6-10）仍不读取。

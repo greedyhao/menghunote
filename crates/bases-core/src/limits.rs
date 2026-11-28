@@ -7,6 +7,8 @@
 pub const MAX_AST_DEPTH: usize = 128;
 /// 单个 List 最大元素数。
 pub const MAX_LIST_LEN: usize = 10_000;
+/// 单个字符串最大字节数（`repeat()` 结果上限，防巨量分配）。
+pub const MAX_STRING_BYTES: usize = 1024 * 1024;
 /// 正则 pattern 最大字节数。
 pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
 /// 正则编译 `size_limit`（1 MiB）。

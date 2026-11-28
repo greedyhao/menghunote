@@ -21,7 +21,8 @@ pub use context::{
     Clock, EvalContext, FixedClock, FixedRng, NoNotes, NoteLookup, NoteView, Rng, ThisRef,
 };
 pub use dependency::{
-    detect_cycles, invalidate, lookup_depth_guard, ColumnConsumers, DependencyEdge, InvalidatedCell,
+    detect_cycles, invalidate, lookup_depth_guard, topological_order, ColumnConsumers,
+    DependencyCycle, DependencyEdge, InvalidatedCell,
 };
 pub use error::{
     EvalError, ResourceLimitKind, UnverifiedTag, UNVERIFIED_U02_FILE_BASENAME,
@@ -32,7 +33,7 @@ pub use eval::{eval_cell, eval_cell_with_budget, Evaluator};
 pub use functions::{ArgMode, ArgModeTable};
 pub use limits::{
     StepBudget, MAX_AST_DEPTH, MAX_EVAL_STEPS, MAX_LIST_LEN, MAX_LOOKUP_DEPTH,
-    MAX_REGEX_MATCHES_PER_CALL, MAX_REGEX_PATTERN_BYTES, MAX_REGEX_SUBJECT_BYTES,
+    MAX_REGEX_MATCHES_PER_CALL, MAX_REGEX_PATTERN_BYTES, MAX_REGEX_SUBJECT_BYTES, MAX_STRING_BYTES,
     REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT,
 };
 pub use scope::{Environment, ScopeFrame};

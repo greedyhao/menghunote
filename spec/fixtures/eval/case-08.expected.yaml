@@ -1,0 +1,11 @@
+# M2 解冻后期望值（不是 M0 证据）—— U-09 消歧正向断言
+id: case-08
+source: '"a:b:c:d".replace(/:/g, "-")'
+m0_verdict: EVAL_MOCK
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '"a-b-c-d"'
+unfrozen_items: [U-09]
+context: {}
+point: >-
+  `/` 词法消歧：`.replace(` 后处于表达式起始位置 → `/:/g` 判正则（非除号）；
+  g flag 全局替换 → "a-b-c-d"（ADR §3.4-4 启发式，proptest 收敛）

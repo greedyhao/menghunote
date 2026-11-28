@@ -1,0 +1,11 @@
+# M2 解冻后期望值（不是 M0 证据）
+id: case-02
+source: '(price / age).toFixed(2)'
+m0_verdict: EVAL_VERIFIED
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '"10.00"'
+unfrozen_items: []   # U-09 消歧已解冻，本例 `/` 在 Ident 之后 → 除号
+context:
+  price: 100
+  age: 10
+point: 括号 + 除号（100/10=10）+ toFixed(2) → "10.00"（SPEC_LOCK §2.5）

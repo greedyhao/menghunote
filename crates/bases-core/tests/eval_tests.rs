@@ -238,6 +238,53 @@ fn case_06_filter_thunk_length() {
     assert_number(&result, 2.0);
 }
 
+#[test]
+fn case_06_exact_source_with_asfile_properties() {
+    // 8 条例式的**原样源码**：tasks.filter(value.asFile().properties.status != "Done").length
+    let clock = FixedClock::new(CLOCK, TODAY);
+    let mut rng = FixedRng;
+    let mut ctx = context(&clock, &mut rng);
+    let mut n1 = NoteView::new("n1", "n1", "n1");
+    n1.properties
+        .insert("status".to_owned(), Value::Str("Done".to_owned()));
+    let mut n2 = NoteView::new("n2", "n2", "n2");
+    n2.properties
+        .insert("status".to_owned(), Value::Str("Doing".to_owned()));
+    let mut n3 = NoteView::new("n3", "n3", "n3");
+    n3.properties
+        .insert("status".to_owned(), Value::Str("Todo".to_owned()));
+    struct Notes(Vec<NoteView>);
+    impl menghunote_bases_core::NoteLookup for Notes {
+        fn note_by_id(&self, id: &str) -> Option<NoteView> {
+            self.0.iter().find(|n| n.note_id == id).cloned()
+        }
+        fn note_by_path(&self, path: &str) -> Option<NoteView> {
+            self.0.iter().find(|n| n.path == path).cloned()
+        }
+        fn resolve_link(&self, target: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|n| n.path == target)
+                .map(|n| n.note_id.clone())
+        }
+    }
+    let lookup = Notes(vec![n1, n2, n3]);
+    ctx = ctx.with_notes(&lookup);
+    ctx.bind(
+        "tasks",
+        Value::checked_list(vec![
+            Value::Link(LinkRef::new("n1", None)),
+            Value::Link(LinkRef::new("n2", None)),
+            Value::Link(LinkRef::new("n3", None)),
+        ]),
+    );
+    let result = eval_cell(
+        "tasks.filter(value.asFile().properties.status != \"Done\").length",
+        &mut ctx,
+    );
+    assert_number_msg(&result, 2.0, "case-06 原例式：非 Done 的 2 个");
+}
+
 // ============ 解冻项：if 惰性 + reduce 累加器 ============
 
 #[test]
@@ -468,4 +515,165 @@ fn resource_regex_backref_is_error() {
     let result = eval_cell("\"ab\".replace(/(a)\\1/, \"x\")", &mut ctx);
     assert_error(&result);
     let _ = RegexValue::compile("a", "g").expect("正常正则可用");
+}
+
+// ============ 函数边界修正（slice/repeat/split/link/round/toFixed/number/date/title） ============
+
+/// 用固定 clock/rng 求值单条公式（边界测试用）。
+fn eval_text(source: &str) -> Value {
+    let clock = FixedClock::new(CLOCK, TODAY);
+    let mut rng = FixedRng;
+    let mut ctx = context(&clock, &mut rng);
+    eval_cell(source, &mut ctx)
+}
+
+#[test]
+fn slice_follows_js_clamping_and_never_panics() {
+    // JS 口径（官方 Functions 页明载 follow JavaScript behavior）：越界截断、end<start 为空。
+    assert_eq!(
+        eval_text("\"abcdef\".slice(2, 4)"),
+        Value::Str("cd".to_owned())
+    );
+    assert_eq!(
+        eval_text("\"abcdef\".slice(4, 2)"),
+        Value::Str(String::new()),
+        "end < start 必须返回空串而不是 panic"
+    );
+    assert_eq!(
+        eval_text("\"abcdef\".slice(-2)"),
+        Value::Str("ef".to_owned())
+    );
+    assert_eq!(
+        eval_text("\"abcdef\".slice(-100, 100)"),
+        Value::Str("abcdef".to_owned())
+    );
+    assert_eq!(
+        eval_text("\"abcdef\".slice(100)"),
+        Value::Str(String::new())
+    );
+    // List 同一口径。
+    assert_eq!(eval_text("[1, 2, 3].slice(2, 1)"), Value::List(vec![]));
+    assert_eq!(
+        eval_text("[1, 2, 3].slice(-2)"),
+        Value::List(vec![Value::Number(2.0), Value::Number(3.0)])
+    );
+    assert_eq!(eval_text("[1, 2, 3].slice(10)"), Value::List(vec![]));
+    // 非有限下标错误态，不静默饱和。
+    assert!(matches!(eval_text("\"abc\".slice(1 / 0)"), Value::Error(_)));
+}
+
+#[test]
+fn repeat_rejects_bad_counts_and_oversize() {
+    assert_eq!(
+        eval_text("\"ab\".repeat(3)"),
+        Value::Str("ababab".to_owned())
+    );
+    assert_eq!(eval_text("\"ab\".repeat(0)"), Value::Str(String::new()));
+    assert_error(&eval_text("\"ab\".repeat(-1)"));
+    assert_error(&eval_text("\"ab\".repeat(1.5)"));
+    let oversize = eval_text("\"a\".repeat(2000000)");
+    let err = assert_error(&oversize);
+    assert!(
+        matches!(err, menghunote_bases_core::EvalError::ResourceLimit { .. }),
+        "重复结果超 1 MiB 必须是资源错误态，实际 {err:?}"
+    );
+}
+
+#[test]
+fn split_requires_separator_and_supports_regex() {
+    assert_eq!(
+        eval_text("\"a,b,c\".split(\",\")"),
+        Value::List(vec![
+            Value::Str("a".to_owned()),
+            Value::Str("b".to_owned()),
+            Value::Str("c".to_owned())
+        ])
+    );
+    assert_eq!(
+        eval_text("\"a1b2c\".split(/[0-9]/)"),
+        Value::List(vec![
+            Value::Str("a".to_owned()),
+            Value::Str("b".to_owned()),
+            Value::Str("c".to_owned())
+        ])
+    );
+    // 签名要求 separator；缺参不得静默按字符切分。
+    assert_error(&eval_text("\"abc\".split()"));
+}
+
+#[test]
+fn list_call_requires_element() {
+    assert_eq!(eval_text("list(1)"), Value::List(vec![Value::Number(1.0)]));
+    assert_eq!(
+        eval_text("list([1, 2])"),
+        Value::List(vec![Value::Number(1.0), Value::Number(2.0)]),
+        "列表原样返回"
+    );
+    assert_error(&eval_text("list()"));
+}
+
+#[test]
+fn link_constructs_reference_without_resolving() {
+    // 构造 Link 不要求目标已存在；解析文件是 file()/asFile() 的职责。
+    assert_eq!(
+        eval_text("link(\"missing/note\")"),
+        Value::Link(LinkRef::new("missing/note", None))
+    );
+    assert_eq!(
+        eval_text("link(\"missing/note\", \"显示\")"),
+        Value::Link(LinkRef::new("missing/note", Some("显示".to_owned())))
+    );
+    assert_eq!(
+        eval_text("link(\"https://example.com\")"),
+        Value::Url(menghunote_bases_core::UrlRef::new("https://example.com"))
+    );
+}
+
+#[test]
+fn round_and_to_fixed_validate_digits() {
+    assert_number_msg(&eval_text("(1.2345).round(2)"), 1.23, "round(2) 保留两位");
+    assert_number(&eval_text("(1.5).round(0)"), 2.0);
+    assert_error(&eval_text("(1.2345).round(999)"));
+    assert_error(&eval_text("(1.2345).round(1.5)"));
+    assert_eq!(
+        eval_text("(3.14159).toFixed(2)"),
+        Value::Str("3.14".to_owned())
+    );
+    assert_error(&eval_text("(3.14159).toFixed(-1)"));
+    assert_error(&eval_text("(3.14159).toFixed(101)"));
+}
+
+#[test]
+fn number_rejects_non_finite_text() {
+    assert_number(&eval_text("number(\" 3 \")"), 3.0);
+    assert_error(&eval_text("number(\"NaN\")"));
+    assert_error(&eval_text("number(\"inf\")"));
+    assert_error(&eval_text("number(\"abc\")"));
+}
+
+#[test]
+fn date_parses_signed_format_and_rejects_garbage() {
+    assert_eq!(
+        eval_text("date(\"2026-11-23\").format(\"YYYY/MM/DD\")"),
+        Value::Str("2026/11/23".to_owned())
+    );
+    assert_eq!(
+        eval_text("date(\"2026-11-23 08:30:00\")"),
+        Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap())
+    );
+    assert_error(&eval_text("date(\"2026-11-23 xyz\")"));
+    assert_error(&eval_text("date(\"2026-11-23 08:30:00 extra\")"));
+}
+
+#[test]
+fn title_preserves_original_whitespace() {
+    assert_eq!(
+        eval_text("\"hello  world\".title()"),
+        Value::Str("Hello  World".to_owned()),
+        "每个词首字母大写，但不折叠原有空白"
+    );
+    assert_eq!(
+        eval_text("\"中文 word\".title()"),
+        Value::Str("中文 Word".to_owned())
+    );
 }

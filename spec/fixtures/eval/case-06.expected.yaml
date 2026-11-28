@@ -1,0 +1,14 @@
+# M2 解冻后期望值（不是 M0 证据）
+id: case-06
+source: 'tasks.filter(value.asFile().properties.status != "Done").length'
+m0_verdict: EVAL_MOCK
+m2_expected_eval: EVAL_SIGNED
+m2_expected_value: '2'
+unfrozen_items: [U-11]
+context:
+  tasks: [Link(n1), Link(n2), Link(n3)]
+  notes:
+    n1: {properties: {status: 'Done'}}
+    n2: {properties: {status: 'Doing'}}
+    n3: {properties: {status: 'Todo'}}
+point: filter 第 1 参走 Thunk（value/index 隐式绑定）；未 Done 的 2 个 → length=2（SPEC_LOCK §2.6）
