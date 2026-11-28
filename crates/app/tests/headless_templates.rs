@@ -615,7 +615,7 @@ async fn daily_note_missing_template_creates_empty_note_with_notice(cx: &mut Tes
     let dir = temp_vault_dir("daily-missing");
     let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
     seed_note(&vault, "笔记", "正文\n");
-    // 默认日期格式（没有 `/`）：日记落在「日记/YYYY-MM-DD」。
+    // 显式用平铺格式（不建子目录）：日记落在「日记/YYYY-MM-DD」。
     set_daily_preferences(&_daily, &prefs_dir, "YYYY-MM-DD", "日记", "模板/不存在");
 
     let (host, cx) = open_shell(cx, vault.clone());

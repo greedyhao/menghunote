@@ -371,6 +371,11 @@ async fn app_shell_adopts_external_commit_without_reopening(cx: &mut TestAppCont
         "dev-sync 必须真的启用（面板已挂载）"
     );
 
+    // gpui-pre 0.3.14 起模态遮罩会拦下点击（0.3.12 下 mouse-up 还会落到遮罩下方）：
+    // 先关闭设置页，再点正文聚焦。
+    with_shell(cx, &host, |shell, cx| shell.close_settings(cx));
+    cx.run_until_parked();
+
     // 活动文档 = 打开的第一篇（AppShell::new 的既有行为），点正文聚焦。
     let pane = cx.debug_bounds("editor-pane").expect("编辑器面板 selector");
     let first_line = gpui::point(
@@ -500,6 +505,9 @@ async fn adopt_failures_keep_text_and_held_then_cancel_releases(cx: &mut TestApp
         shell.update(cx, |shell, cx| shell.open_settings_headless(cx));
         ShellHost { shell }
     });
+    cx.run_until_parked();
+    // 同上：模态遮罩会拦下点击，先关闭设置页再点正文。
+    with_shell(cx, &host, |shell, cx| shell.close_settings(cx));
     cx.run_until_parked();
     let pane = cx.debug_bounds("editor-pane").expect("编辑器面板 selector");
     let first_line = gpui::point(

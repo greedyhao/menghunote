@@ -98,9 +98,13 @@ fn options_for(layout: &ProfileLayout, relay: &DevRelay) -> AppRootOptions {
 fn expect_bounds(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
     if cx.debug_bounds(selector).is_none() {
         // 同步面板现在收在统一设置页里：Main 场景下先点「设置」，再断言面板内 selector。
-        if let Some(gear) = cx.debug_bounds("app-root-settings") {
-            cx.simulate_click(gear.center(), Modifiers::default());
-            cx.run_until_parked();
+        // 设置页已经打开时**不能**再点 gear：gpui-pre 0.3.14 起模态遮罩会拦下点击，
+        // 那一下会走「点背景关闭设置页」，反而把已打开的覆盖层关掉。
+        if cx.debug_bounds("dev-sync-settings").is_none() {
+            if let Some(gear) = cx.debug_bounds("app-root-settings") {
+                cx.simulate_click(gear.center(), Modifiers::default());
+                cx.run_until_parked();
+            }
         }
         // 设置页是「左侧分类导航 + 右侧只渲染当前分类」：按 selector 前缀切到对应分类。
         let section = match selector {
@@ -1147,7 +1151,9 @@ async fn settings_show_api_version_and_public_pin(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let _ = create_via_link(&root, cx, &link, &dir);
 
-    root.update(cx, |root, cx| root.open_settings(cx));
+    // 用真实点击打开设置（`expect_bounds` 会在 selector 缺失时点「设置」入口）。
+    // 本次升级后实测：直接 `root.update(open_settings)` 再立刻读 bounds，覆盖层可能
+    // 还没进入 `rendered_frame`；真实点击走窗口事件路径，与用户操作一致，也更稳定。
     cx.run_until_parked();
     expect_bounds(cx, "dev-sync-settings");
     expect_bounds(cx, "settings-api-version");

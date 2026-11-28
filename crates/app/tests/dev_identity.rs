@@ -289,6 +289,20 @@ async fn app_shell_uses_identity_peer_for_structure_and_session(cx: &mut TestApp
     // 启动时打开的是排序后的第一篇（目录内那篇，正文较短）；显式点开根级演示笔记，
     // 让"正文仍完整（> 100 字符）"这类断言有判别力。
     // 侧栏（目录优先 + A-Z）：0 = 目录 / 1 = 目录内笔记 / 2 = 根级演示笔记。
+    // gpui-pre 0.3.14 起覆盖层 `occlude()` 会真正拦下点击：设置页还开着时，
+    // 点侧栏只会走「点背景关闭设置页」这条路径，不会打开笔记（0.3.12 下该点击
+    // 会漏到侧栏）。本测试要验证的是会话/结构 peer，先显式关闭设置页
+    // （等价用户按 Esc / 点背景），再点开根级演示笔记。
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_settings(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| host.read(app).shell.read(app).settings_open()),
+        "测试前置：设置页必须先关闭，否则后续侧栏点击会被覆盖层拦下"
+    );
+
     let root_row = cx
         .debug_bounds("tree-row-2")
         .expect("tree-row-2 必须是根级演示笔记");

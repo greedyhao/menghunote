@@ -13,6 +13,22 @@
 //! `enabled` / `date_format` / `folder` / `template`；只写本机配置目录，不同步、不写正文。
 //! `template` 是**任意普通笔记路径**（精确匹配），不要求和模板插件文件夹一致；空 = 无模板。
 //!
+//! ## 日期格式预设
+//!
+//! [`DailyDatePreset`] 把三种常见 `date_format` 收敛成设置页可点的按钮；**不新增持久字段、
+//! 不升 JSON 版本**，预设由 `date_format` 反推（自定义格式仍然手打）。
+//!
+//! | 预设 | `date_format` | 今天路径（2026-11-18） | 标题 |
+//! | --- | --- | --- | --- |
+//! | `Flat` 平铺 | `YYYY-MM-DD` | `日记/2026-11-18` | `2026-11-18` |
+//! | `YearMonth` 按年月（推荐、新装默认） | `YYYY/MM/YYYY-MM-DD` | `日记/2026/11/2026-11-18` | `2026-11-18` |
+//! | `YearMonthDay` 按年月日 | `YYYY/MM/DD` | `日记/2026/11/18` | `18` |
+//!
+//! 新装（无配置文件 / 文件缺 `date_format`）回退 [`DEFAULT_DAILY_DATE_FORMAT`] =「按年月」；
+//! **已保存的 `date_format` 原样保留，不迁移、不重写文件、不升版本**。点预设只写本机 JSON
+//! （内存 + 原子写），不产生 `EditRequest`、不动结构树；路径仍由 [`note_path`] 计算
+//! （`/` 产生子目录），预设本身不拼接任何路径。
+//!
 //! ## 占位符
 //!
 //! 复用模板插件的同一套引擎（`{{date}}` / `{{time}}` / `{{title}}` /
@@ -34,6 +50,8 @@
 //! | `settings-daily-notes` | 设置页「日记」区根 |
 //! | `settings-plugin-daily_notes` / `-toggle` / `-state` | 「插件」分类里的唯一启停开关（本区不再重复开关） |
 //! | `settings-daily-notes-folder` / `-date-format` / `-template` | 三个输入框 |
+//! | `settings-daily-notes-presets` | 日期格式预设行根（小标题 + 三个按钮） |
+//! | `settings-daily-notes-preset-flat` / `-year-month` / `-year-month-day` | 三个预设按钮（`-year-month` 带「推荐」小标签） |
 //! | `settings-daily-notes-pick-template` | 「选择模板笔记…」按钮（宿主打开选择器） |
 //! | `settings-daily-notes-example` / `-notice` | 今天路径示例 / 保存提示 |
 //! | `daily-template-picker` / `-panel` | 笔记选择器覆盖层 / 面板 |
@@ -76,8 +94,12 @@ pub const DAILY_NOTES_PATH_ENV: &str = "MENGHUNOTE_DAILY_NOTES_PATH";
 /// 默认日记文件夹（新笔记位置）。
 pub const DEFAULT_DAILY_FOLDER: &str = "日记";
 
-/// 默认日期格式（`/` 产生子目录）。
-pub const DEFAULT_DAILY_DATE_FORMAT: &str = "YYYY-MM-DD";
+/// 新装 / 缺字段时的默认日期格式（= 预设「按年月」，`/` 产生子目录）。
+///
+/// 只影响**没有配置文件、文件损坏、文件缺 `date_format`** 时的回退值；已有
+/// `daily-notes.json` 里写着 `date_format` 的一律**原样保留**——不迁移、不重写文件、
+/// 不升 JSON 版本（预设由 `date_format` 反推，不是新的持久字段）。
+pub const DEFAULT_DAILY_DATE_FORMAT: &str = "YYYY/MM/YYYY-MM-DD";
 
 /// 单篇日记路径的最大目录层数（防御病态格式，不是产品限制）。
 pub const MAX_DAILY_SEGMENTS: usize = 64;
@@ -299,6 +321,55 @@ impl DailyPathError {
             Self::EmptyDate | Self::TooDeep => ui_text::daily_notes_invalid_path(),
             Self::OutOfRange => ui_text::daily_notes_out_of_range(),
         }
+    }
+}
+
+/// 日期格式预设：设置页一键填入常见的 `date_format`。
+///
+/// **不新增持久字段**——预设完全由已保存的 `date_format` 反推（[`Self::from_format`]），
+/// 所以旧配置文件不需要迁移、JSON 版本不变。预设只改 `date_format`，不动
+/// `folder` / `template` / `enabled`；路径仍由 [`note_path`] 计算（`/` 产生子目录），
+/// 预设本身不拼接任何路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DailyDatePreset {
+    /// 平铺：`日记/2026-11-18`（标题 = 完整日期）。
+    Flat,
+    /// 按年月：`日记/2026/11/2026-11-18`（推荐，也是新装默认）。
+    YearMonth,
+    /// 按年月日：`日记/2026/11/18`（标题 = 日）。
+    YearMonthDay,
+}
+
+impl DailyDatePreset {
+    /// 全部预设（设置页渲染顺序）。
+    pub const ALL: [Self; 3] = [Self::Flat, Self::YearMonth, Self::YearMonthDay];
+
+    /// 预设写进 `date_format` 的格式串。
+    #[must_use]
+    pub const fn format(self) -> &'static str {
+        match self {
+            Self::Flat => "YYYY-MM-DD",
+            Self::YearMonth => "YYYY/MM/YYYY-MM-DD",
+            Self::YearMonthDay => "YYYY/MM/DD",
+        }
+    }
+
+    /// 是否推荐（只有「按年月」，也是新装默认）。
+    #[must_use]
+    pub const fn is_recommended(self) -> bool {
+        matches!(self, Self::YearMonth)
+    }
+
+    /// 由已保存的 `date_format` 反推预设：`trim` 后**精确匹配**。
+    ///
+    /// 不匹配（自定义格式、大小写或分隔符不同的写法）= `None`：三个按钮都不高亮，
+    /// 但该格式照常生效。
+    #[must_use]
+    pub fn from_format(format: &str) -> Option<Self> {
+        let format = format.trim();
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.format() == format)
     }
 }
 
@@ -906,6 +977,24 @@ impl DailyNotesField {
     }
 }
 
+/// 预设按钮的固定 selector（headless 测试点击/断言用）。
+fn preset_selector(preset: DailyDatePreset) -> &'static str {
+    match preset {
+        DailyDatePreset::Flat => "settings-daily-notes-preset-flat",
+        DailyDatePreset::YearMonth => "settings-daily-notes-preset-year-month",
+        DailyDatePreset::YearMonthDay => "settings-daily-notes-preset-year-month-day",
+    }
+}
+
+/// 预设按钮文案（当前语言）。
+fn preset_label(preset: DailyDatePreset) -> String {
+    match preset {
+        DailyDatePreset::Flat => ui_text::daily_notes_preset_flat(),
+        DailyDatePreset::YearMonth => ui_text::daily_notes_preset_year_month(),
+        DailyDatePreset::YearMonthDay => ui_text::daily_notes_preset_year_month_day(),
+    }
+}
+
 /// 设置页「日记」区：自包含实体（三个 IME 输入框 + 模板选择按钮）。启停由「插件」页统一管理。
 pub struct DailyNotesSettingsPanel {
     fields: Vec<(DailyNotesField, Entity<RenameInput>)>,
@@ -983,6 +1072,21 @@ impl DailyNotesSettingsPanel {
         preferences.template = normalized.clone();
         set_preferences(preferences);
         self.set_field_text(DailyNotesField::Template, &normalized, cx);
+        self.notice = Some(ui_text::daily_notes_saved());
+        cx.notify();
+    }
+
+    /// 应用日期格式预设：只改 `date_format` → 内存 + **原子写** `daily-notes.json`
+    /// → 同步上方日期格式输入框 → 保存提示。
+    ///
+    /// 一次点击只写本机 JSON：不产生 `EditRequest`、不动结构树、不触发同步。
+    /// `folder` / `template` / `enabled` 保持不变；重复点同一预设不会重复写盘
+    /// （[`set_preferences`] 只在值真的变了时落盘）。
+    pub fn apply_date_preset(&mut self, preset: DailyDatePreset, cx: &mut Context<Self>) {
+        let mut preferences = preferences();
+        preferences.date_format = preset.format().to_owned();
+        set_preferences(preferences);
+        self.set_field_text(DailyNotesField::DateFormat, preset.format(), cx);
         self.notice = Some(ui_text::daily_notes_saved());
         cx.notify();
     }
@@ -1149,6 +1253,89 @@ impl DailyNotesSettingsPanel {
                 }),
             )
     }
+
+    /// 日期格式预设行：小标题 + 三个按钮（横向排布、可换行），点击即保存。
+    ///
+    /// 激活态由已保存的 `date_format` 反推（[`DailyDatePreset::from_format`]）：自定义格式
+    /// 三个按钮都不高亮，但该格式照常生效。
+    fn preset_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = DailyDatePreset::from_format(&preferences().date_format);
+        div()
+            .id("settings-daily-notes-presets")
+            .debug_selector(|| "settings-daily-notes-presets".to_string())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme::status_bar_text())
+                    .child(SharedString::from(ui_text::daily_notes_presets_label())),
+            )
+            .child(
+                div().flex().flex_row().flex_wrap().gap_2().children(
+                    DailyDatePreset::ALL
+                        .into_iter()
+                        .map(|preset| Self::preset_button(preset, active == Some(preset), cx)),
+                ),
+            )
+    }
+
+    /// 单个预设按钮：激活态用强调色，未激活用表面色 + 边框（全部取语义 token）。
+    fn preset_button(
+        preset: DailyDatePreset,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selector = preset_selector(preset);
+        let active_bg = theme::search_toggle_active();
+        let (background, text, border) = if active {
+            (active_bg, theme::search_toggle_active_text(), active_bg)
+        } else {
+            (theme::menu_bg(), theme::text_color(), theme::input_border())
+        };
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .flex_shrink_0()
+            .h(px(26.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .bg(background)
+            .text_size(px(11.0))
+            .text_color(text)
+            .cursor_pointer()
+            .hover(move |style| {
+                // 激活态保持强调色（白字压在浅灰 hover 上会看不清）。
+                if active {
+                    style.bg(background)
+                } else {
+                    style.bg(theme::sidebar_selected_bg())
+                }
+            })
+            .child(SharedString::from(preset_label(preset)))
+            .when(preset.is_recommended(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(text)
+                        .child(SharedString::from(ui_text::daily_notes_preset_recommended())),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |panel, _event, _window, cx| {
+                    panel.apply_date_preset(preset, cx);
+                    cx.stop_propagation();
+                }),
+            )
+    }
 }
 
 impl Render for DailyNotesSettingsPanel {
@@ -1175,11 +1362,12 @@ impl Render for DailyNotesSettingsPanel {
                     .text_color(theme::status_bar_text())
                     .child(SharedString::from(ui_text::daily_notes_hint())),
             )
-            .children(
-                DailyNotesField::ALL
-                    .into_iter()
-                    .map(|field| self.field_row(field, cx)),
-            )
+            // 显式顺序：文件夹 → 日期格式 → 预设行 → 模板 → 模板提示 → 示例 → 提示
+            // （预设紧跟在它的输入框下方，点击后输入框与示例同一帧更新）。
+            .child(self.field_row(DailyNotesField::Folder, cx))
+            .child(self.field_row(DailyNotesField::DateFormat, cx))
+            .child(self.preset_row(cx))
+            .child(self.field_row(DailyNotesField::Template, cx))
             .child(
                 div()
                     .debug_selector(|| "settings-daily-notes-template-hint".to_string())
@@ -1302,10 +1490,11 @@ mod tests {
 
     #[test]
     fn builds_nested_path_and_title_from_date_format() {
+        // 新装默认 = 预设「按年月」：`YYYY/MM/YYYY-MM-DD` 自带年/月两级子目录。
         let preferences = DailyNotesPreferences::default();
         let path = note_path(&preferences, &parts()).expect("路径必须可算");
-        assert_eq!(path.full, "日记/2026-11-18");
-        assert_eq!(path.folder, "日记");
+        assert_eq!(path.full, "日记/2026/11/2026-11-18");
+        assert_eq!(path.folder, "日记/2026/11");
         assert_eq!(path.title, "2026-11-18");
 
         let nested = DailyNotesPreferences {
@@ -1327,6 +1516,88 @@ mod tests {
 
         // 同日多次计算必须完全一致（幂等；"已存在就打开"依赖它）。
         assert_eq!(note_path(&nested, &parts()), note_path(&nested, &parts()));
+    }
+
+    #[test]
+    fn preset_from_format_matches_exactly_after_trim() {
+        for preset in DailyDatePreset::ALL {
+            assert_eq!(
+                DailyDatePreset::from_format(preset.format()),
+                Some(preset),
+                "预设格式必须能反推自身：{}",
+                preset.format()
+            );
+            let padded = format!(" \t{}\n ", preset.format());
+            assert_eq!(
+                DailyDatePreset::from_format(&padded),
+                Some(preset),
+                "首尾空白必须忽略：{padded:?}"
+            );
+        }
+
+        // 自定义格式 / 近似但不相等的写法 → None（按钮不高亮，但格式照常生效）。
+        for custom in ["DD.MM.YYYY", "", "   ", "YYYY-MM-DD/", "yyyy-mm-dd"] {
+            assert_eq!(
+                DailyDatePreset::from_format(custom),
+                None,
+                "反推必须 trim 后精确匹配：{custom:?}"
+            );
+        }
+
+        // 三个预设的格式串互不相同（否则反推有歧义）。
+        for (index, left) in DailyDatePreset::ALL.iter().enumerate() {
+            for right in &DailyDatePreset::ALL[index + 1..] {
+                assert_ne!(left.format(), right.format(), "预设格式不得重复");
+            }
+        }
+    }
+
+    #[test]
+    fn only_year_month_is_recommended_and_is_the_default() {
+        for preset in DailyDatePreset::ALL {
+            assert_eq!(
+                preset.is_recommended(),
+                preset == DailyDatePreset::YearMonth,
+                "推荐标记只给「按年月」：{preset:?}"
+            );
+        }
+        // 新装默认必须正好是「按年月」的格式串。
+        assert_eq!(
+            DEFAULT_DAILY_DATE_FORMAT,
+            DailyDatePreset::YearMonth.format()
+        );
+        assert_eq!(
+            DailyDatePreset::from_format(DEFAULT_DAILY_DATE_FORMAT),
+            Some(DailyDatePreset::YearMonth)
+        );
+        assert_eq!(
+            DailyNotesPreferences::default().date_format,
+            DailyDatePreset::YearMonth.format()
+        );
+    }
+
+    #[test]
+    fn preset_paths_nest_by_year_and_month() {
+        let base = parts();
+        // (预设, 完整路径, 标题)：标题永远是最后一段。
+        let expected = [
+            (DailyDatePreset::Flat, "日记/2026-11-18", "2026-11-18"),
+            (
+                DailyDatePreset::YearMonth,
+                "日记/2026/11/2026-11-18",
+                "2026-11-18",
+            ),
+            (DailyDatePreset::YearMonthDay, "日记/2026/11/18", "18"),
+        ];
+        for (preset, full, title) in expected {
+            let preferences = DailyNotesPreferences {
+                date_format: preset.format().to_owned(),
+                ..DailyNotesPreferences::default()
+            };
+            let path = note_path(&preferences, &base).expect("预设路径必须可算");
+            assert_eq!(path.full, full, "预设 {preset:?} 的完整路径");
+            assert_eq!(path.title, title, "预设 {preset:?} 的标题");
+        }
     }
 
     #[test]
@@ -1360,11 +1631,11 @@ mod tests {
                 .expect("路径必须可算")
                 .full
         };
-        // 昨天/今天/明天/一周后。
-        assert_eq!(path(-1), "日记/2026-11-17");
-        assert_eq!(path(0), "日记/2026-11-18");
-        assert_eq!(path(1), "日记/2026-11-19");
-        assert_eq!(path(7), "日记/2026-11-25");
+        // 昨天/今天/明天/一周后（默认「按年月」：`YYYY/MM/YYYY-MM-DD`）。
+        assert_eq!(path(-1), "日记/2026/11/2026-11-17");
+        assert_eq!(path(0), "日记/2026/11/2026-11-18");
+        assert_eq!(path(1), "日记/2026/11/2026-11-19");
+        assert_eq!(path(7), "日记/2026/11/2026-11-25");
         // 偏移 0 = 与「今日日记」完全一致（现有入口行为不变）。
         assert_eq!(
             note_path_for_offset(&preferences, &base, 0),
@@ -1392,7 +1663,7 @@ mod tests {
             note_path_for_offset(&preferences, &end_of_year, 1)
                 .expect("路径必须可算")
                 .full,
-            "日记/2027-01-01"
+            "日记/2027/01/2027-01-01"
         );
         let leap_day = DateTimeParts {
             year: 2024,
@@ -1404,13 +1675,13 @@ mod tests {
             note_path_for_offset(&preferences, &leap_day, 1)
                 .expect("路径必须可算")
                 .full,
-            "日记/2024-03-01"
+            "日记/2024/03/2024-03-01"
         );
         assert_eq!(
             note_path_for_offset(&preferences, &leap_day, -1)
                 .expect("路径必须可算")
                 .full,
-            "日记/2024-02-28"
+            "日记/2024/02/2024-02-28"
         );
         // 越界 → 明确错误（不 panic、不产出坏路径）；文案走 ui_text。
         let extreme = DateTimeParts {
@@ -1441,7 +1712,7 @@ mod tests {
         assert_eq!(preferences.normalized_folder(), "日记");
         assert_eq!(
             note_path(&preferences, &parts()).map(|path| path.full),
-            Ok("日记/2026-11-18".to_owned())
+            Ok("日记/2026/11/2026-11-18".to_owned())
         );
     }
 

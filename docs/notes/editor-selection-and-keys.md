@@ -92,7 +92,7 @@
 - 标题非编辑态与编辑态统一 **28px BOLD**；编辑输入框占满 **48px 行高**（`is_large_title()`
   时 `style.size.height = relative(1.0)`），所以点击后文字基线不跳、不再「上移 7px」。
 - 标题与编辑输入框都挂 **`cursor_text()`** 文本光标（不再用手形指针）。
-- 设置 →「关于」版本文案为 **`menghunote {version}（GPUI Kit 0.10.0；SQLite 单库为持久化真源）`**，
+- 设置 →「关于」版本文案为 **`menghunote {version}（GPUI Kit 0.11.0；SQLite 单库为持久化真源）`**，
   中英 catalog（zh-CN / en）同步更新。
 
 ## 测试

@@ -14,7 +14,7 @@
 
 | 项 | 决策 |
 | --- | --- |
-| UI 框架 | **`gpui-kit` 0.10.0**（门面：`gpui-pre` 0.3.12 + `gpui-base` + `gpui-component`；2026-11-10 起，见 ADR 0004） |
+| UI 框架 | **`gpui-kit` 0.11.0**（门面：`gpui-pre` 0.3.14 + `gpui-base` + `gpui-component`；2026-11-10 起用 GPUI Kit，2026-11-25 升到 0.11.0，见 ADR 0004） |
 | 语言 | Rust（edition 2021+） |
 | **编辑模型** | **Typora 式原位所见即所得**：编辑器内文本即 Markdown 源码（`**` 等标记真实存在，默认不绘制、光标进入时显现）；持久化真源是 SQLite 单库（见 ADR 0001）。详见 [`docs/briefs/0002-editor-core.md`](docs/briefs/0002-editor-core.md) |
 | 首要平台 | **Windows 桌面**（开发机即 Windows） |
@@ -26,21 +26,25 @@
 > 因此：**每完成一个可见特性就立刻在 Windows 上跑一遍**，不要攒到最后；
 > 平台相关代码必须收敛在 `cfg(target_os = ...)` 或独立模块内，禁止散落在业务逻辑里。
 
-> **依赖基线（ADR 0004，2026-11-10 切换到 GPUI Kit）**：
+> **依赖基线（ADR 0004，2026-11-10 切换到 GPUI Kit，2026-11-25 升到 0.11.0）**：
 > ```toml
 > [dependencies]
 > # 别名把 lib 名固定成 `gpui`：代码里 `use gpui::*` 与 `gpui::platform::application()` 都靠它
-> gpui = { package = "gpui-kit", version = "=0.10.0" }   # 精确 pin
+> gpui = { package = "gpui-kit", version = "=0.11.0" }   # 精确 pin
 > ```
-> - `gpui-kit` 是 **longbridge 的 meta crate**（不是 Zed 官方再发布）：它依赖 `gpui-base 0.10.0` +
->   `gpui-pre 0.3.12` + `gpui-component 0.10.0`，其中 **`gpui-pre` 才是 Zed 主干的再发布**
+> - `gpui-kit` 是 **longbridge 的 meta crate**（不是 Zed 官方再发布）：它依赖 `gpui-base 0.11.0` +
+>   `gpui-pre 0.3.14` + `gpui-component 0.11.0`，其中 **`gpui-pre` 才是 Zed 主干的再发布**
 >   （`repository = zed-industries/zed`）；
 > - 选它的理由是**未来能直接用 `gpui-component` 的组件与测试基座**，不是"比 zed 新鲜"；
-> - **升级机制（重要）**：`gpui-kit` 自己**精确 pin** 了 `gpui-pre =0.3.12`，但 `gpui-base` / `gpui-component` /
->   `gpui-kit-assets` 在 kit 的清单里是 **caret（`^0.10.0`）**——也就是说 `cargo update -p gpui-base` 能在 kit 不动的情况下
->   把 base 挪到 kit 未验证过的组合。真正焊死整套的是**本项目 Cargo.toml 的 `"=0.10.0"` + 提交进仓库的 `Cargo.lock`**。
+> - **升级机制（重要）**：`gpui-kit` 自己**精确 pin** 了 `gpui-pre =0.3.14`，但 `gpui-base` / `gpui-component` /
+>   `gpui-kit-assets` 在 kit 的清单里是 **caret（`^0.11.0`）**——也就是说 `cargo update -p gpui-base` 能在 kit 不动的情况下
+>   把 base 挪到 kit 未验证过的组合。真正焊死整套的是**本项目 Cargo.toml 的 `"=0.11.0"` + 提交进仓库的 `Cargo.lock`**。
 >   升级做法：**只改 `gpui-kit` 版本** → 让 cargo 重新解算整套 → 跑三绿 + UI smoke + 真机验 → 提交（含 lockfile）；
 >   **禁止**单独 `cargo update -p gpui-base` 或手工指定 base/component 版本。
+>   **`crates/excalidraw` 是 vendored 源码，自带一处 `gpui-kit = "=0.11.0"` 精确 pin（普通 + dev 依赖），
+>   升级时必须与 `crates/app` 同步改，否则会出现两套 GPUI 类型**（ADR 0025 后果节）。
+> - `gpui-kit 0.11.0` 起 kit 额外提供可选的 **`gpui-fast`** 后端（`gpui-fast* 0.1.19`）；本项目**不启用**，
+>   继续用默认的 `gpui-pre` 语义（默认 feature 仍是 `component` + `assets` + `x11`）。
 > - 平台入口从 `gpui_platform::application()` 变成 **`gpui::platform::application()`**
 >   （迁移分支 `feat/gpui-kit`；探针结论：0 签名变化、0 trait 不匹配、仅 1 处平台入口）；
 > - **crates.io 上的官方 `gpui` 停在 0.2.2（2025-10），已过时，不要用。**
@@ -49,7 +53,7 @@
 >
 > | 血脉 | crate | 备注 |
 > | --- | --- | --- |
-> | **Zed 主干再发布** | `gpui-pre`（+ `gpui-pre-platform` 等） | `repository = zed-industries/zed`，0.3.12 |
+> | **Zed 主干再发布** | `gpui-pre`（+ `gpui-pre-platform` 等） | `repository = zed-industries/zed`，0.3.14 |
 > | **longbridge 组件系（本项目现状）** | `gpui-kit` → `gpui-base` / `gpui-pre` / `gpui-component` | 组件最丰富；`gpui-kit` 只是门面，**内核仍是 `gpui-pre`** |
 > | 旧基线（已弃用） | `gpui-unofficial` + `gpui-platform-gpui-unofficial` | 1.27，迁移前用；已切走，勿再引回 |
 > | Zed 官方发布 | `gpui` 0.2.2 | 停在 2025-10，过时 |
@@ -313,7 +317,11 @@ cargo test  --all
 > `schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e)`。
 > 已定位**不是网络问题**（Python/OpenSSL 与 `git` 均可正常访问 crates.io，实测返回 200），
 > 而是受限进程无法访问 Windows 用户凭证库。
-> **处理方式**：对该条构建命令单独申请 `danger-full-access` 审批即可，无需改动任何配置或代理。
+> **处理方式（2026-11-25 修正）**：`cargo build` / `cargo fmt` / `cargo test` **本身不需要**
+> `danger-full-access`。日常构建先走普通 workspace 沙箱；若卡在 registry 缓存写权限（Linux 上表现为
+> `~/.cargo/registry/... Permission denied (os error 13)`），依赖已缓存时加 `--offline` 即可。
+> 只有确实需要下载新依赖/写 `~/.cargo` 时，才对**那一条**命令按工具审批流程单独申请；
+> **不要把 `danger-full-access` 当成日常构建前提**。
 > 若不明原因又出现网络类报错，先跑 `python -c "import urllib.request; print(urllib.request.urlopen('https://index.crates.io/config.json', timeout=15).status)"`
 > 区分"网络不通"与"沙箱阻挡 TLS"。
 
@@ -739,6 +747,22 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   已知限制：路径精确/大小写敏感；无相对日期/日历/
   周期笔记；设置字段不做失焦自动保存；设置不参与多设备同步。详见
   [`docs/notes/templates-daily-notes.md`](docs/notes/templates-daily-notes.md)。
+
+- **日记日期格式预设（2026-11-25）**：
+  设置 → 日记新增「日期格式预设」行：平铺 `YYYY-MM-DD` / 按年月 `YYYY/MM/YYYY-MM-DD`
+  （推荐、新装默认）/ 按年月日 `YYYY/MM/DD`；点击即原子写 `daily-notes.json`，同步
+  日期格式输入框与「今天的日记」示例行。自定义格式仍可手打（Enter 提交）；不匹配
+  预设时三个按钮都不高亮。预设由 `date_format` 反推，**不新增持久字段、不升 JSON
+  版本**；路径仍由 `note_path` 计算（`/` 生成子目录），引擎未改。
+  `DEFAULT_DAILY_DATE_FORMAT` 改为 `YYYY/MM/YYYY-MM-DD`，只影响无配置文件/缺字段的
+  回退；已有 `daily-notes.json` 的 `date_format` 原样保留，不迁移、不重写。
+  不做平铺日记自动迁移（后续切片）。新增 i18n `daily_notes.presets_label` /
+  `preset_flat` / `preset_year_month` / `preset_year_month_day` / `preset_recommended`。
+  测试：app 默认全量 **1043 passed / 0 failed（71 suites）**、`daily_notes` 单测 **13**、
+  `headless_notes_plugins_ui` **6**（含预设写盘/幂等/自定义用例）、`headless_templates`
+  **8**、`headless_daily_template_picker` **2**、i18n **16**；`--features dev-sync`
+  定向 **6**；fmt/clippy 干净。**Windows 真机（按钮观感/点击/输入框同步）未验，wip 提交。**
+  详见 [`docs/notes/templates-daily-notes.md`](docs/notes/templates-daily-notes.md) §7.1。
 
 - **笔记属性 / YAML frontmatter（2026-11-19）**：
   笔记第 0 行输入完 `---` 就**立即**补成 `---\n\n---\n`（不用 Enter）；「笔记属性」
@@ -1251,7 +1275,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   列表可滚动，不手写条件）；cards/list 真实只读布局；表头吸顶、分组折叠、列宽拖拽、
   列头 `ⓘ` 菜单、表头拖拽换列；kanban 分组列 + 拖拽改分组；**视图管理（新建/复制/删除/
   类型切换/＋看板/重命名）+ groupBy/summaries/limit 配置 UI**；视图下拉搜索/布局图标/
-  ＋添加 4 种布局 + 配置视图（名称/布局/行高/默认/复制/删除）+ 右键列头菜单（隐藏列/汇总…/
+  ＋添加 4 种布局 + 配置视图（名称/布局/行高/默认/复制/删除）+ 右键列头**鼠标位置浮动菜单**（隐藏列/汇总…/
   排序 A→Z/Z→A/清除排序/编辑属性…，汇总按列；ⓘ 仅视觉提示）；`.base` 导出为 `<标题>.base` 原始 YAML；
   app `bases` lib **189 passed** + `headless_bases` **29 passed**，fmt/clippy 干净；
   列宽/行高/默认视图只保存在本会话（不写 `.base`）；M4 已完成，`.base` 导入/差分待做。
@@ -1318,3 +1342,23 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
     `headless_clipboard`（6）、`headless_pairs`（3）、`headless_wiki_suggest`（3）、
     图片上下文/任务/粘贴隔离用例；
     fmt/clippy 干净。**Windows 真机观感（字体/复选框/图片/剪贴板）仍需用户验收。**
+
+- **GPUI Kit 升级 0.10.0 → 0.11.0（2026-11-25）**：
+  按 ADR 0004 的升级规则只改 `gpui-kit` 版本并让 cargo 重解整套：`gpui-kit` / `gpui-base` /
+  `gpui-component` / `gpui-component-macros` / `gpui-kit-assets` 全部 **0.11.0**；
+  `gpui-pre` 由 kit 精确 pin 到 **0.3.14**（Zed 快照 `f126950`）；`gpui-fast*` 0.1.17 → 0.1.19
+  （kit 新增的可选 `gpui-fast` 后端**未启用**，仍走 `gpui-pre` 语义）。
+  `crates/app` 两处 `=0.11.0`；**`crates/excalidraw`（vendor `gpui-excalidraw 0.1.9`）普通 + dev
+  两处 `gpui-kit` pin 同步到 `=0.11.0`**，与 app 共享同一份 lock；上游 crates.io/GitHub 没有
+  0.11 适配版本，vendor 源码零改动即可编译（只改 pin）。
+  代码适配：`gpui-pre 0.3.14` 新增 `impl<T: Element> IntoElement for T`，app 里 4 处手写
+  `impl IntoElement for …Element`（`EditorElement` / `FormInputElement` / `SearchElement` /
+  `RenameElement`）与之冲突，已删除（原实现就是 `self`）。
+  **命中语义变化**：0.3.14 起 `occlude()` 真正拦下点击（0.3.12 下 mouse-up 还会落到遮罩下层），
+  `dev_identity` / `dev_sync_intents` / `dev_sync_adoption` / `dev_sync_sync_once` /
+  `dev_sync_publish` 中依赖"关闭设置页 + 同时点到下层"的用例已改为先 `close_settings` 再操作；
+  产品行为不变（设置页就是模态，点背景只关闭设置）。
+  About 文案中英 `GPUI Kit 0.11.0` 同步。
+  测试：app 默认 **1043** / `--features dev-sync` **1194** / `--no-default-features` **875**；
+  excalidraw **301**；workspace（除 app/excalidraw）**2217**；fmt/clippy 干净。
+  **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪）仍需用户验收**。

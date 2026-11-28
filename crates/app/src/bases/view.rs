@@ -80,8 +80,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, Entity, EventEmitter, IntoElement, MouseButton, MouseDownEvent,
-    Render, SharedString, Subscription, Window,
+    anchored, div, point, px, AnyElement, Context, Entity, EventEmitter, IntoElement, MouseButton,
+    MouseDownEvent, Point, Render, SharedString, Subscription, Window,
 };
 use menghunote_bases_core::eval::display_value;
 use menghunote_bases_core::Value;
@@ -873,6 +873,8 @@ pub struct BaseView {
     group_collapse: GroupCollapse,
     /// 列头菜单状态（表达式 + 汇总子菜单）。
     column_menu: ColumnMenuState,
+    /// 列菜单弹出位置（窗口坐标；右键列头时记录）。
+    column_menu_position: Option<Point<gpui::Pixels>>,
 }
 
 impl BaseView {
@@ -880,15 +882,33 @@ impl BaseView {
     pub fn toggle_column_menu(&mut self, expr: &str, cx: &mut Context<Self>) {
         if self.column_menu.expr() == Some(expr) {
             self.column_menu.close();
+            self.column_menu_position = None;
         } else {
             self.column_menu.open(expr);
+            if self.column_menu_position.is_none() {
+                // 程序化打开（测试/键盘入口）没有鼠标点：给一个可见的兜底落点。
+                self.column_menu_position = Some(point(px(24.0), px(24.0)));
+            }
         }
+        cx.notify();
+    }
+
+    /// 在指定窗口坐标打开列菜单（右键列头）。
+    pub fn open_column_menu_at(
+        &mut self,
+        expr: &str,
+        position: Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.column_menu.open(expr);
+        self.column_menu_position = Some(position);
         cx.notify();
     }
 
     /// 关闭列头菜单。
     pub fn close_column_menu(&mut self, cx: &mut Context<Self>) {
         self.column_menu.close();
+        self.column_menu_position = None;
         cx.notify();
     }
 
@@ -946,6 +966,7 @@ impl BaseView {
             }
         }
         self.column_menu.close();
+        self.column_menu_position = None;
         cx.notify();
     }
 
@@ -976,6 +997,7 @@ impl BaseView {
             cx,
         );
         self.column_menu.close();
+        self.column_menu_position = None;
         cx.notify();
     }
 
@@ -1032,6 +1054,7 @@ impl BaseView {
             column_resize: None,
             group_collapse: GroupCollapse::new(),
             column_menu: ColumnMenuState::default(),
+            column_menu_position: None,
         }
     }
 
@@ -4573,9 +4596,6 @@ impl BaseView {
             );
         // 表头固定在滚动区外（吸顶）；数据行/分组/汇总在下面的滚动区里。
         root = root.child(self.render_header_row(table, cx));
-        if let Some(expr) = self.column_menu.expr() {
-            root = root.child(self.render_header_menu(expr, cx));
-        }
         let mut body = div()
             .id("base-table-body")
             .debug_selector(|| "base-table-body".to_string())
@@ -4725,8 +4745,8 @@ impl BaseView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                    view.toggle_column_menu(&menu_expr, cx);
+                cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
+                    view.open_column_menu_at(&menu_expr, event.position, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -4766,10 +4786,13 @@ impl BaseView {
             .flex()
             .flex_col()
             .gap_px()
-            .py_1()
-            .bg(theme.surface_muted)
-            .border_b(px(1.0))
-            .border_color(theme.border);
+            .w(px(200.0))
+            .p_1()
+            .rounded_md()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .occlude();
         for item in items {
             let label = match item {
                 ColumnMenuItem::HideColumn => t(msg::bases::COLUMN_HIDE).to_owned(),
@@ -4820,7 +4843,8 @@ impl BaseView {
                 .flex()
                 .flex_col()
                 .gap_px()
-                .py_1()
+                .pt_1()
+                .mt_1()
                 .border_t(px(1.0))
                 .border_color(theme.border)
                 .bg(theme.surface);
@@ -5014,6 +5038,7 @@ impl Render for BaseView {
         let mut root = div()
             .id("base-view")
             .debug_selector(|| "base-view".to_string())
+            .relative()
             .flex()
             .flex_col()
             .w_full()
@@ -5032,7 +5057,32 @@ impl Render for BaseView {
         if toolbar_only {
             return root;
         }
-        root.child(self.render_body(cx))
+        root = root.child(self.render_body(cx));
+        if let Some(expr) = self.column_menu.expr().map(str::to_owned) {
+            let position = self
+                .column_menu_position
+                .unwrap_or_else(|| point(px(24.0), px(24.0)));
+            let menu = self.render_header_menu(&expr, cx);
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
+                            view.close_column_menu(cx);
+                        }),
+                    )
+                    .child(
+                        anchored()
+                            .position(position)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(menu),
+                    ),
+            );
+        }
+        root
     }
 }
 
@@ -6776,9 +6826,26 @@ views:
         let header = cx.debug_bounds("base-header-note.price").expect("列头存在");
         cx.simulate_mouse_down(header.center(), MouseButton::Right, Modifiers::default());
         cx.run_until_parked();
+        let menu = cx
+            .debug_bounds("base-column-menu")
+            .expect("右键列头打开列菜单");
         assert!(
-            cx.debug_bounds("base-column-menu").is_some(),
-            "右键列头打开列菜单"
+            (menu.origin.x - header.center().x).as_f32().abs() < 1.0,
+            "菜单贴右键位置弹出：menu={:?} click={:?}",
+            menu.origin,
+            header.center()
+        );
+
+        // 点菜单外：浮层关闭。
+        cx.simulate_mouse_down(
+            gpui::point(px(320.0), px(240.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-column-menu").is_none(),
+            "点菜单外关闭浮层"
         );
     }
 

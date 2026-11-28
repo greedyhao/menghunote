@@ -364,7 +364,10 @@ fn click_publish(cx: &mut VisualTestContext, host: &Entity<ShellHost>) {
 }
 
 /// 点侧栏「＋ 笔记」（真实命中路径）。
-fn click_new_note(cx: &mut VisualTestContext) {
+fn click_new_note(cx: &mut VisualTestContext, host: &Entity<ShellHost>) {
+    // 设置页是模态的：gpui-pre 0.3.14 起遮罩会拦下点击，先关闭再点侧栏。
+    with_shell(cx, host, |shell, cx| shell.close_settings(cx));
+    cx.run_until_parked();
     let button = cx
         .debug_bounds("sidebar-new-note")
         .expect("侧栏必须画出「＋ 笔记」");
@@ -510,7 +513,7 @@ async fn publish_from_panel_then_b_join_sees_the_note(cx: &mut TestAppContext) {
     );
 
     // 1) A 窗口真实建笔记（点侧栏按钮）+ 键入正文。
-    click_new_note(&mut cx);
+    click_new_note(&mut cx, &host);
     assert_eq!(
         list_tree(&a.vault).expect("读结构树失败").len(),
         1,
@@ -814,7 +817,7 @@ async fn publish_requires_a_held_gate_and_rejects_duplicate_commands(cx: &mut Te
 
     // 3) 有笔记后：先让"同步"在网络阶段在途（黑洞不应答），再点发布 → Busy 拒绝。
     //    ADR 0012 S2a：网络阶段不持闸，所以这里等的是"同步在途"，不是 Held。
-    click_new_note(&mut cx);
+    click_new_note(&mut cx, &host);
     assert_eq!(list_tree(&a.vault).expect("读结构树失败").len(), 1);
     focus_editor(&mut cx);
     cx.simulate_input("gate-path");
@@ -916,7 +919,7 @@ async fn publish_twice_is_idempotent_and_sync_still_works(cx: &mut TestAppContex
     cx.run_until_parked();
 
     // 笔记 + 正文 → 第一次发布。
-    click_new_note(&mut cx);
+    click_new_note(&mut cx, &host);
     focus_editor(&mut cx);
     cx.simulate_input("第一版正文");
     cx.run_until_parked();

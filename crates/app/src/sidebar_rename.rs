@@ -1357,13 +1357,8 @@ struct RenameElement {
     input: Entity<RenameInput>,
 }
 
-impl IntoElement for RenameElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+// gpui-pre 0.3.14 起 `Element` 有 blanket `IntoElement`（`impl<T: Element> IntoElement for T`），
+// 不再需要（且不允许）手写 `impl IntoElement for RenameElement`。
 
 impl Element for RenameElement {
     type RequestLayoutState = ();

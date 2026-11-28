@@ -24,7 +24,7 @@
 
 | 层 | 选型 |
 | --- | --- |
-| UI | **`gpui-kit =0.10.0`**（门面：`gpui-pre 0.3.12` + `gpui-base` + `gpui-component`），平台入口 `gpui::platform::application()`；精确 pin，升级必须整套对齐（见 ADR 0004） |
+| UI | **`gpui-kit =0.11.0`**（门面：`gpui-pre 0.3.14` + `gpui-base` + `gpui-component`），平台入口 `gpui::platform::application()`；精确 pin，升级必须整套对齐（见 ADR 0004） |
 | 语言 / 构建 | Rust edition 2021，Cargo workspace（13 个 crate） |
 | 存储 | SQLite 单库 WAL（`rusqlite` bundled）+ Loro 分区 CRDT；本地明文，Markdown 单向导出 |
 | 检索 | Tantivy 0.27 + cang-jie `ForSearch`（索引可丢弃、可从 SQL 重建） |

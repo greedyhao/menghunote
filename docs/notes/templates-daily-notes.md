@@ -24,7 +24,9 @@
 | `daily-notes.json` | `MENGHUNOTE_DAILY_NOTES_PATH` | `version` / `enabled` / `date_format` / `folder` / `template` |
 
 - 默认值：`enabled = true`、`folder = 模板`（模板）/ `日记`（日记）、
-  `date_format = YYYY-MM-DD`、`time_format = HH:mm`、`template = ""`（无模板）。
+  `time_format = HH:mm`、`template = ""`（无模板）；
+  模板插件 `date_format = YYYY-MM-DD`，日记插件 `date_format = YYYY/MM/YYYY-MM-DD`
+  （按年月，**仅新装/缺文件默认**；已有 `daily-notes.json` 的 `date_format` 原样保留，不迁移、不重写）。
 - 原子写（同目录临时文件 → rename，失败退化为覆盖写）；**损坏/未知版本/未知值回退默认**
   （逐字段容错，不阻塞启动）。
 - 手写 JSON 解析（不把 `serde_json` 拉进默认构建）；只接受本模块写出的扁平对象。
@@ -130,6 +132,25 @@
 跨月/跨年/闰日正确，越界 `DailyPathError::OutOfRange`），供后续日历/周期笔记 UI
 复用；**本轮不接 UI**，侧栏入口仍只打开今天。
 
+### 7.1 日期格式预设（2026-11-25）
+
+设置 → 日记 → 日期格式下方新增「日期格式预设」一行，点击即写入并立即保存
+（本机 `daily-notes.json`，原子写；不产生 `EditRequest`、不动结构树、不触发同步）：
+
+| 预设 | 写入的 `date_format` | 今天路径示例 |
+| --- | --- | --- |
+| 平铺 | `YYYY-MM-DD` | `日记/2026-11-25` |
+| 按年月（推荐，新装默认） | `YYYY/MM/YYYY-MM-DD` | `日记/2026/11/2026-11-25` |
+| 按年月日 | `YYYY/MM/DD` | `日记/2026/11/25`（标题 = 最后一段「25」） |
+
+- 预设由 `date_format` **推导**（`DailyDatePreset::from_format`，trim 后精确匹配），
+  不新增持久字段、不升 JSON 版本；手打自定义格式时三个按钮都不高亮，但当前值照常生效。
+- 点击预设会同步上方输入框文本与「今天的日记」示例行；输入框 Enter 提交仍走原路径。
+- 路径计算完全复用 `note_path`，本轮**不改路径语义**。
+- 默认值变为「按年月」只影响**无配置文件/缺字段**的回退；已保存的 `date_format`
+  不会被改写。从未保存过设置、库里已有平铺日记的用户可点「平铺」预设切回；
+  **不做自动迁移**（批量移动旧日记是后续切片）。
+
 ## 8. 设置页
 
 - AppRoot 设置页在卡片**末尾**追加「模板」「日记」两区（不挪动既有同步/实例/relay 控件的
@@ -139,6 +160,8 @@
   （不做失焦自动保存）；空/无效值拒绝并提示，不写盘。
 - 日记模板路径**同时**保留手填输入框（仍可精确输入任意普通笔记路径）；旁边新增
   「选择模板笔记…」按钮，打开笔记选择器（见 §8.1）。
+- 日记日期格式下方新增**预设行**（平铺 / 按年月 / 按年月日；「按年月」带「推荐」标签），
+  点击即写入 `date_format`、原子写盘，并同步输入框与示例行（见 §7.1）。
 - 显示当前日期/时间示例（真实格式化结果）。
 
 固定 selector：
@@ -149,6 +172,7 @@
 | `settings-templates-folder` / `-date-format` / `-time-format` | 三个输入框 |
 | `settings-templates-example` / `-notice` | 示例（`日期 时间`） / 保存提示 |
 | `settings-daily-notes-folder` / `-date-format` / `-template` | 三个输入框 |
+| `settings-daily-notes-presets` / `-preset-flat` / `-preset-year-month` / `-preset-year-month-day` | 日期格式预设行 / 三个预设按钮 |
 | `settings-daily-notes-pick-template` | 「选择模板笔记…」按钮（打开笔记选择器） |
 | `settings-daily-notes-template-hint` / `-example` / `-notice` | 模板提示 / 今天路径示例 / 保存提示 |
 | `sidebar-new-from-template` / `sidebar-daily-note` | 侧栏两个入口 |
@@ -194,6 +218,8 @@
 - 日记偏移路径 API（`note_path_for_offset`：昨天/明天/跨年/闰日/越界）；
 - 模板递归发现 + 相对路径/排序/空文件夹/未配置；`node_paths` 与按路径查笔记/目录；
 - 日记路径（`/` 子目录、title = 最后一段、幂等）、无效格式、空仓库回退默认、模板解析；
+- 日期格式预设：`from_format` 精确/trim/自定义返回 `None`、`is_recommended`、默认值等于
+  「按年月」格式、三个预设的 `note_path` 结果（含默认路径断言更新为年月拆分）；
 - 日记模板选择器候选：全库普通笔记（目录不算、模板文件夹内外都在）、路径稳定排序、
   空库空列表；搜索过滤（标题/路径、大小写不敏感、空串 = 全部）；
 - 两个设置 JSON 的往返/损坏回退/原子写（无残留 `.tmp`）/`init_from_path` 重启恢复。
@@ -206,6 +232,8 @@ headless 集成（真实 `AppShell` + 临时 vault，`CARGO_TARGET_TMPDIR`、不
   模板里的相对日期（`{{date:-1d:...}}` / `{{date:+1d:...}}`）按本地今天渲染；
 - `tests/headless_notes_plugins_ui.rs`（`sync-ui` 构建）：AppRoot 设置页两区 selector
   齐全、开关立即写盘、字段 Enter 提交写盘（原子写）、空字段拒绝、示例随格式变化；
+  日期格式预设行与三个按钮可点：无配置文件默认「按年月」，点「平铺」/「按年月」后
+  偏好 + 磁盘 JSON + 示例同步切换、无 `.tmp` 残留；手打自定义格式仍可保存；
   两区追加在卡片末尾，测试用真实滚轮事件滚到可见再点击（与用户路径一致）。
 - `tests/headless_daily_template_picker.rs`（`sync-ui` 构建）：
   - 产品构建（`not(dev-sync)`）：预置本地库 4 篇笔记（模板文件夹内 + 文件夹外 + 根级），
@@ -226,5 +254,7 @@ headless 集成（真实 `AppShell` + 临时 vault，`CARGO_TARGET_TMPDIR`、不
 - **相对日期只做到占位符 + 纯路径 API**：日历覆盖层、周期笔记（每周/每月）、
   「打开昨天/明天」的侧栏入口与命令面板**均未做**（本轮不接 UI）。
 - 设置字段 Enter 保存、Esc 放弃；不做失焦自动保存与撤销。
+- 日期格式预设只做「平铺 / 按年月 / 按年月日」三种；**不自动迁移**已有平铺日记，
+  默认按年月只影响无配置文件的新装（已有 `date_format` 不改写）；批量移动旧日记后置。
 - 命令面板、模板变量脚本、正则均**未做**（可后续）。
 - 模板/日记设置**不参与同步**：多设备要各自配置（产品决定，避免把本机偏好写进 CRDT）。

@@ -664,6 +664,36 @@ pub fn daily_notes_date_format_label() -> String {
     t(msg::daily_notes::DATE_FORMAT_LABEL)
 }
 
+/// 「日期格式预设」小标题（点击即保存）。
+#[must_use]
+pub fn daily_notes_presets_label() -> String {
+    t(msg::daily_notes::PRESETS_LABEL)
+}
+
+/// 预设「平铺」（`YYYY-MM-DD`，不建子目录）。
+#[must_use]
+pub fn daily_notes_preset_flat() -> String {
+    t(msg::daily_notes::PRESET_FLAT)
+}
+
+/// 预设「按年月」（`YYYY/MM/YYYY-MM-DD`，推荐/新装默认）。
+#[must_use]
+pub fn daily_notes_preset_year_month() -> String {
+    t(msg::daily_notes::PRESET_YEAR_MONTH)
+}
+
+/// 预设「按年月日」（`YYYY/MM/DD`）。
+#[must_use]
+pub fn daily_notes_preset_year_month_day() -> String {
+    t(msg::daily_notes::PRESET_YEAR_MONTH_DAY)
+}
+
+/// 「推荐」小标签（只贴在推荐预设上）。
+#[must_use]
+pub fn daily_notes_preset_recommended() -> String {
+    t(msg::daily_notes::PRESET_RECOMMENDED)
+}
+
 /// 「日记模板路径」字段名。
 #[must_use]
 pub fn daily_notes_template_label() -> String {
@@ -1280,6 +1310,16 @@ mod tests {
                 && daily_notes_hint().contains("{{date:+1d}}"),
             "日记设置 hint 必须说明相对日期语法"
         );
+        assert!(
+            daily_notes_hint().contains("预设")
+                && daily_notes_hint().contains("YYYY/MM/YYYY-MM-DD"),
+            "日记设置 hint 必须说明日期格式预设与按年月示例"
+        );
+        assert_eq!(daily_notes_presets_label(), "日期格式预设（点击即保存）");
+        assert_eq!(daily_notes_preset_flat(), "平铺");
+        assert_eq!(daily_notes_preset_year_month(), "按年月");
+        assert_eq!(daily_notes_preset_year_month_day(), "按年月日");
+        assert_eq!(daily_notes_preset_recommended(), "推荐");
         assert_eq!(
             daily_notes_out_of_range(),
             "相对日期偏移超出范围（检查日历/日期设置）"
@@ -1339,6 +1379,19 @@ mod tests {
                 && daily_notes_hint().contains("{{date:+1d}}"),
             "English daily-notes hint must document relative dates"
         );
+        assert!(
+            daily_notes_hint().contains("presets")
+                && daily_notes_hint().contains("YYYY/MM/YYYY-MM-DD"),
+            "English daily-notes hint must document the date-format presets"
+        );
+        assert_eq!(
+            daily_notes_presets_label(),
+            "Date format presets (click to save)"
+        );
+        assert_eq!(daily_notes_preset_flat(), "Flat");
+        assert_eq!(daily_notes_preset_year_month(), "Year / month");
+        assert_eq!(daily_notes_preset_year_month_day(), "Year / month / day");
+        assert_eq!(daily_notes_preset_recommended(), "Recommended");
         assert_eq!(
             daily_notes_out_of_range(),
             "The relative date offset is out of range (check the calendar/date settings)"

@@ -122,6 +122,13 @@ async fn app_shell_typing_flushes_intents_with_identity_peer_and_epoch(cx: &mut 
         "dev-sync 必须真的启用（面板已挂载）"
     );
 
+    // gpui-pre 0.3.14 起模态遮罩会拦下点击：先关闭设置页，再点正文聚焦。
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_settings(cx));
+    });
+    cx.run_until_parked();
+
     // 点正文 → 键入（真实输入通道 → 会话 journal → flush）。
     let pane = cx
         .debug_bounds("editor-pane")
@@ -248,6 +255,14 @@ async fn structure_writes_produce_structure_intents(cx: &mut TestAppContext) {
         3,
         "播种后应有 3 个节点"
     );
+
+    // gpui-pre 0.3.14 起模态遮罩会拦下点击：设置页开着时右键只会落在遮罩上，
+    // 先关闭设置页（本测试只关心结构 intent，不依赖面板可见）。
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_settings(cx));
+    });
+    cx.run_until_parked();
 
     // 右键目录行 →「新建笔记」（create_note + move_node 在同一个 commit 里）。
     // 侧栏是「目录优先 + 文件名 A-Z」：demo 树里的目录在**第一行**。

@@ -1559,6 +1559,9 @@ async fn structure_writes_are_frozen_during_a_sync(cx: &mut TestAppContext) {
     let app_cx = cx.clone();
     let mut cx = VisualTestContext::from_window(handle, &app_cx);
     cx.run_until_parked();
+    // gpui-pre 0.3.14 起模态遮罩会拦下点击：先关闭设置页，侧栏按钮才可点。
+    with_shell(&mut cx, &host, |shell, cx| shell.close_settings(cx));
+    cx.run_until_parked();
     assert!(
         cx.debug_bounds("sidebar-new-note").is_some(),
         "侧栏「＋ 笔记」必须有测试 selector"
@@ -2616,6 +2619,9 @@ async fn two_phase_sync_converges_structure_and_body_without_a_second_round(
     let app_cx = cx.clone();
     let mut cx = VisualTestContext::from_window(handle, &app_cx);
     cx.run_until_parked();
+    // gpui-pre 0.3.14 起模态遮罩会拦下点击：先关闭设置页，后面才能点开新笔记。
+    with_shell(&mut cx, &host, |shell, cx| shell.close_settings(cx));
+    cx.run_until_parked();
 
     // 同步前：B 的树里没有这篇，侧栏没有第 4 行。
     let tree_before = list_tree(&pair.b_vault).expect("读 B 树失败");
@@ -2737,6 +2743,9 @@ async fn inactive_documents_replay_from_the_durable_journal_after_sync(cx: &mut 
     );
     let app_cx = cx.clone();
     let mut cx = VisualTestContext::from_window(handle, &app_cx);
+    cx.run_until_parked();
+    // gpui-pre 0.3.14 起模态遮罩会拦下点击：先关闭设置页，后面才能点侧栏切文档。
+    with_shell(&mut cx, &host, |shell, cx| shell.close_settings(cx));
     cx.run_until_parked();
 
     // 活动文档 = 第一篇；同步前第二篇在库里还是旧正文。

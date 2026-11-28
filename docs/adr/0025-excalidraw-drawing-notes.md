@@ -13,7 +13,7 @@
 ```
 
 外部实现 `gpui-excalidraw 0.1.9` 已 vendor 到 `crates/excalidraw`，并适配
-`gpui-kit = "=0.10.0"`。当前插件 API 只有 manifest/host 契约，没有 UI/运行时；
+`gpui-kit = "=0.11.0"`。当前插件 API 只有 manifest/host 契约，没有 UI/运行时；
 因此本轮是**第一方编入模块**，不是第三方运行时插件。
 
 ## 选项

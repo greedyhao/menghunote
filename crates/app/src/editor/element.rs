@@ -19,9 +19,9 @@ use std::rc::Rc;
 use gpui::{
     fill, point, px, quad, relative, size, transparent_black, App, BorderStyle, Bounds,
     ContentMask, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
-    ElementInputHandler, Entity, Focusable as _, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    ScrollEvent, ShapedLine, Style, TextAlign, Window,
+    ElementInputHandler, Entity, Focusable as _, GlobalElementId, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, ScrollEvent,
+    ShapedLine, Style, TextAlign, Window,
 };
 use menghunote_editor::{units, Bias, Selection};
 
@@ -1001,13 +1001,8 @@ fn task_box_paint(
     })
 }
 
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+// gpui-pre 0.3.14 起 `Element` 有 blanket `IntoElement`（`impl<T: Element> IntoElement for T`），
+// 不再需要（且不允许）手写 `impl IntoElement for EditorElement`。
 
 /// 把原 display 的语义样式段映射到 `composition_display()` 的临时文本。
 ///

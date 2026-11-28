@@ -25,7 +25,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.about.title", "关于"),
     (
         "settings.about.version",
-        "menghunote {version}（GPUI Kit 0.10.0；SQLite 单库为持久化真源）",
+        "menghunote {version}（GPUI Kit 0.11.0；SQLite 单库为持久化真源）",
     ),
     ("settings.nav.trash", "回收站"),
     ("settings.nav.about", "关于"),
@@ -424,11 +424,16 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("daily_notes.title", "日记"),
     (
         "daily_notes.hint",
-        "本机设置；不同步、不写正文；日期格式里的 “/” 会生成子目录。相对日期：{{date:-1d}}（昨天）、{{date:+1d}}（明天），单位 d/w/m/y",
+        "本机设置；不同步、不写正文；日期格式里的 “/” 会生成子目录。相对日期：{{date:-1d}}（昨天）、{{date:+1d}}（明天），单位 d/w/m/y。可用下方预设一键填写（如 YYYY/MM/YYYY-MM-DD）。",
     ),
     ("daily_notes.disabled_hint", "日记插件未启用（在设置页「插件」里开启）"),
     ("daily_notes.folder_label", "日记文件夹（新笔记位置）"),
     ("daily_notes.date_format_label", "日期格式（“/” 生成子目录）"),
+    ("daily_notes.presets_label", "日期格式预设（点击即保存）"),
+    ("daily_notes.preset_flat", "平铺"),
+    ("daily_notes.preset_year_month", "按年月"),
+    ("daily_notes.preset_year_month_day", "按年月日"),
+    ("daily_notes.preset_recommended", "推荐"),
     ("daily_notes.template_label", "日记模板路径（可选）"),
     (
         "daily_notes.template_hint",
@@ -522,7 +527,7 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.about.title", "About"),
     (
         "settings.about.version",
-        "menghunote {version} (GPUI Kit 0.10.0; single SQLite database is the source of truth)",
+        "menghunote {version} (GPUI Kit 0.11.0; single SQLite database is the source of truth)",
     ),
     ("settings.nav.trash", "Trash"),
     ("settings.nav.about", "About"),
@@ -957,7 +962,7 @@ pub const EN: &[(&str, &str)] = &[
     ("daily_notes.title", "Daily notes"),
     (
         "daily_notes.hint",
-        "Local settings; not synced and never written into note bodies; \"/\" in the date format creates subfolders. Relative dates: {{date:-1d}} (yesterday), {{date:+1d}} (tomorrow); units d/w/m/y",
+        "Local settings; not synced and never written into note bodies; \"/\" in the date format creates subfolders. Relative dates: {{date:-1d}} (yesterday), {{date:+1d}} (tomorrow); units d/w/m/y. Use the presets below to fill it in with one click (e.g. YYYY/MM/YYYY-MM-DD).",
     ),
     (
         "daily_notes.disabled_hint",
@@ -971,6 +976,14 @@ pub const EN: &[(&str, &str)] = &[
         "daily_notes.date_format_label",
         "Date format (\"/\" creates subfolders)",
     ),
+    (
+        "daily_notes.presets_label",
+        "Date format presets (click to save)",
+    ),
+    ("daily_notes.preset_flat", "Flat"),
+    ("daily_notes.preset_year_month", "Year / month"),
+    ("daily_notes.preset_year_month_day", "Year / month / day"),
+    ("daily_notes.preset_recommended", "Recommended"),
     ("daily_notes.template_label", "Daily template path (optional)"),
     (
         "daily_notes.template_hint",

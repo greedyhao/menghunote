@@ -23,6 +23,7 @@ use gpui::{
     TouchPhase, VisualTestContext,
 };
 use menghunote_app::daily_notes;
+use menghunote_app::daily_notes::DailyDatePreset;
 use menghunote_app::onboarding::app_root::SettingsSection;
 use menghunote_app::onboarding::{AppRoot, AppRootOptions, ProfileLayout};
 use menghunote_app::templates;
@@ -226,6 +227,10 @@ async fn settings_page_shows_templates_and_daily_notes_sections(cx: &mut TestApp
         "settings-daily-notes",
         "settings-daily-notes-folder",
         "settings-daily-notes-date-format",
+        "settings-daily-notes-presets",
+        "settings-daily-notes-preset-flat",
+        "settings-daily-notes-preset-year-month",
+        "settings-daily-notes-preset-year-month-day",
         "settings-daily-notes-template",
         "settings-daily-notes-example",
     ] {
@@ -396,6 +401,171 @@ async fn settings_fields_commit_on_enter_and_persist_atomically(cx: &mut TestApp
         today.full.contains('/'),
         "日期格式里的 / 必须产生子目录：{}",
         today.full
+    );
+}
+
+/// 日期格式预设：新装默认「按年月」；点预设立即写本机 `daily-notes.json`（原子写、无 `.tmp`
+/// 残留），示例行随 `date_format` 变化；手打自定义格式仍可保存且不匹配任何预设。
+#[gpui::test]
+async fn daily_notes_presets_apply_persist_and_follow_custom_formats(cx: &mut TestAppContext) {
+    let _templates_guard = templates::lock_for_test();
+    let daily_guard = daily_notes::lock_for_test();
+    let prefs_dir = temp_preferences_dir("daily-presets");
+    let daily_path = prefs_dir.path().join(daily_notes::DAILY_NOTES_FILE_NAME);
+    daily_guard.reset(Some(daily_path.clone()));
+    assert!(
+        !daily_path.exists(),
+        "新装场景要求配置文件不存在：{}",
+        daily_path.display()
+    );
+
+    // 1. 新装（缺文件）默认 = 预设「按年月」。
+    let fresh = daily_notes::preferences();
+    assert_eq!(
+        fresh.date_format, "YYYY/MM/YYYY-MM-DD",
+        "新装默认日期格式必须是按年月"
+    );
+    assert_eq!(
+        daily_notes::DEFAULT_DAILY_DATE_FORMAT,
+        DailyDatePreset::YearMonth.format(),
+        "默认常量必须等于「按年月」预设"
+    );
+    assert_eq!(
+        DailyDatePreset::from_format(&fresh.date_format),
+        Some(DailyDatePreset::YearMonth),
+        "默认值必须能反推回「按年月」（按钮高亮来源）"
+    );
+
+    let (_dir, layout) = temp_layout("daily-presets");
+    let (root, cx) = open_root(cx, layout);
+    open_settings(&root, cx);
+    open_settings_nav(cx, "daily_notes");
+
+    // 2. 设置页真实画出预设行 + 三个按钮（固定 selector，非零尺寸）。
+    for selector in [
+        "settings-daily-notes-presets",
+        "settings-daily-notes-preset-flat",
+        "settings-daily-notes-preset-year-month",
+        "settings-daily-notes-preset-year-month-day",
+    ] {
+        bounds_of(cx, selector);
+    }
+
+    // 3. 示例路径 = 纯函数按当前偏好算出的今天路径（不依赖 UI 文本读取）。
+    let parts = templates::DateTimeParts::now();
+    let expected_year_month = format!(
+        "日记/{}",
+        templates::format_datetime(&parts, "YYYY/MM/YYYY-MM-DD")
+    );
+    assert_eq!(
+        daily_notes::DailyNotesSettingsPanel::example(&daily_notes::preferences(), &parts),
+        expected_year_month,
+        "按年月示例必须是 日记/YYYY/MM/YYYY-MM-DD"
+    );
+    assert!(
+        expected_year_month.matches('/').count() >= 3,
+        "按年月示例必须包含年/月两段子目录：{expected_year_month}"
+    );
+
+    // 4. 点「平铺」：偏好 + 磁盘 JSON 立即变平铺，示例随之变平铺，且无 .tmp 残留。
+    click_selector(cx, "settings-daily-notes-preset-flat");
+    let flat = daily_notes::preferences();
+    assert_eq!(flat.date_format, "YYYY-MM-DD");
+    assert_eq!(
+        DailyDatePreset::from_format(&flat.date_format),
+        Some(DailyDatePreset::Flat)
+    );
+    assert_eq!(flat.folder, "日记", "预设只能改 date_format，不能改 folder");
+    assert_eq!(flat.template, "", "预设只能改 date_format，不能改 template");
+    assert!(flat.enabled, "预设不能改变启用状态");
+    assert_eq!(
+        daily_notes::load_preferences(&daily_path).date_format,
+        "YYYY-MM-DD",
+        "点预设必须真实写盘：{}",
+        daily_path.display()
+    );
+    assert!(
+        !daily_path.with_extension("json.tmp").exists(),
+        "原子写完成后不能留下临时文件"
+    );
+    let expected_flat = format!("日记/{}", templates::format_datetime(&parts, "YYYY-MM-DD"));
+    assert_eq!(
+        daily_notes::DailyNotesSettingsPanel::example(&flat, &parts),
+        expected_flat,
+        "平铺示例必须是 日记/YYYY-MM-DD"
+    );
+
+    // 5. 「按年月日」：`YYYY/MM/DD`，示例是 日记/YYYY/MM/DD（标题 = 日）。
+    click_selector(cx, "settings-daily-notes-preset-year-month-day");
+    assert_eq!(
+        daily_notes::preferences().date_format,
+        DailyDatePreset::YearMonthDay.format()
+    );
+    assert_eq!(
+        daily_notes::load_preferences(&daily_path).date_format,
+        "YYYY/MM/DD"
+    );
+    let expected_year_month_day = format!("日记/{}/{}/{:02}", parts.year, parts.month, parts.day);
+    assert_eq!(
+        daily_notes::DailyNotesSettingsPanel::example(&daily_notes::preferences(), &parts),
+        expected_year_month_day,
+        "按年月日示例必须是 日记/YYYY/MM/DD"
+    );
+
+    // 6. 点「按年月」回到年月拆分；重复点同一预设不报错、不写坏文件、不残留 .tmp。
+    click_selector(cx, "settings-daily-notes-preset-year-month");
+    let year_month = daily_notes::preferences();
+    assert_eq!(year_month.date_format, "YYYY/MM/YYYY-MM-DD");
+    assert_eq!(
+        daily_notes::load_preferences(&daily_path).date_format,
+        "YYYY/MM/YYYY-MM-DD"
+    );
+    let before_repeat = daily_notes::preferences();
+    click_selector(cx, "settings-daily-notes-preset-year-month");
+    assert_eq!(
+        daily_notes::preferences(),
+        before_repeat,
+        "重复点同一预设必须幂等（偏好不变）"
+    );
+    assert_eq!(
+        daily_notes::load_preferences(&daily_path),
+        before_repeat,
+        "重复点同一预设必须幂等（磁盘不变）"
+    );
+    assert!(
+        !daily_path.with_extension("json.tmp").exists(),
+        "重复点同一预设也不能留下临时文件"
+    );
+
+    // 7. 手打自定义格式仍可保存（Enter 提交）；不匹配任何预设，但值照常生效。
+    click_selector(cx, "settings-daily-notes-date-format");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("YYYY.MM.DD");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let custom = daily_notes::preferences();
+    assert_eq!(custom.date_format, "YYYY.MM.DD", "自定义格式必须提交成功");
+    assert_eq!(
+        DailyDatePreset::from_format(&custom.date_format),
+        None,
+        "自定义格式不匹配任何预设（三个按钮都不高亮）"
+    );
+    assert_eq!(
+        daily_notes::load_preferences(&daily_path).date_format,
+        "YYYY.MM.DD",
+        "自定义格式必须真实写盘：{}",
+        daily_path.display()
+    );
+    assert!(
+        !daily_path.with_extension("json.tmp").exists(),
+        "手打保存后不能留下临时文件"
+    );
+    let expected_custom = format!("日记/{}", templates::format_datetime(&parts, "YYYY.MM.DD"));
+    assert_eq!(
+        daily_notes::DailyNotesSettingsPanel::example(&custom, &parts),
+        expected_custom,
+        "自定义格式的示例必须按该格式渲染"
     );
 }
 

@@ -101,3 +101,30 @@ GPUI 的输入法链路要求焦点实体实现 `EntityInputHandler`（本项目
 - `gpui-pre` 仍由 kit 精确 pin 在 **0.3.12**；
 - `gpui-fast*` 0.1.14 → 0.1.17；
 - 业务代码零改动，`cargo check`/clippy/app 测试通过；Windows 真机 UI smoke 待验收。
+
+## 2026-11-25 升级记录：0.10.0 → 0.11.0
+
+按本 ADR 的升级规则，只改 kit 版本 + excalidraw vendored pin，让 cargo 重解整套：
+
+- `gpui-kit` / `gpui-base` / `gpui-component` / `gpui-component-macros` / `gpui-kit-assets` = **0.11.0**；
+- `gpui-pre` 由 kit 精确 pin 到 **0.3.14**（Zed 快照 `f126950`）；`gpui-fast*` 0.1.17 → 0.1.19；
+- `crates/app` 两处 `gpui = { package = "gpui-kit", version = "=0.11.0" }`（普通 + `test-support` dev 依赖）；
+- **`crates/excalidraw`（vendor `gpui-excalidraw 0.1.9`）两处 `gpui-kit` pin 同步改为 `=0.11.0`**
+  （普通 + dev 依赖），与 app 共享同一份 lock；否则会出现两套 GPUI 类型；
+- 业务代码：`gpui-pre 0.3.14` 新增 `impl<T: Element> IntoElement for T` blanket impl，
+  `crates/app` 中 4 处手写 `impl IntoElement for …Element`（`EditorElement` / `FormInputElement` /
+  `SearchElement` / `RenameElement`）与之冲突，已删除（原实现就是 `self`），并在原处留注释；
+- **命中行为修正**：0.3.14 起覆盖层 `occlude()` 会真正拦下点击（0.3.12 下 mouse-up
+  还会落到遮罩下方，等于「关闭设置页 + 同时点到下层」）。依赖该漏点行为的测试已改为
+  先 `close_settings` 再操作下层：`dev_identity`（侧栏切文档）、`dev_sync_intents`
+  （点正文 / 右键目录）、`dev_sync_adoption`（点正文聚焦）、`dev_sync_sync_once`
+  （侧栏新建 / 切文档）、`dev_sync_publish`（侧栏新建）。产品侧行为不变：设置页就是
+  模态，点背景只关闭设置；
+- `gpui-kit 0.11.0` 新增可选 `gpui-fast` 后端（默认不启用，本项目继续走 `gpui-pre`）；
+  `gpui-base` / `gpui-component 0.11.0` 的公开项相对 0.10 只有新增，未影响本仓调用点；
+- 未改 storage/schema/sync/relay/wire；`About` 文案的 `GPUI Kit 0.11.0` 中英同步；
+- 验证（Linux 本机）：`cargo check -p menghunote-app --all-targets --features dev-sync` 通过；
+  app 默认 **1043** / `--features dev-sync` **1194** / `--no-default-features` **875**（0 failed）；
+  `crates/excalidraw` **301**（16 suites，0 failed）；workspace（除 app/excalidraw）**2217**；
+  `cargo fmt` / `clippy --all-targets -D warnings` 干净（见提交说明）；
+- **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪/工具栏观感）仍需用户验收**。

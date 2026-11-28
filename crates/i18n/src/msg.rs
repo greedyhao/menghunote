@@ -388,6 +388,11 @@ define_messages! {
         DISABLED_HINT = "daily_notes.disabled_hint";
         FOLDER_LABEL = "daily_notes.folder_label";
         DATE_FORMAT_LABEL = "daily_notes.date_format_label";
+        PRESETS_LABEL = "daily_notes.presets_label";
+        PRESET_FLAT = "daily_notes.preset_flat";
+        PRESET_YEAR_MONTH = "daily_notes.preset_year_month";
+        PRESET_YEAR_MONTH_DAY = "daily_notes.preset_year_month_day";
+        PRESET_RECOMMENDED = "daily_notes.preset_recommended";
         TEMPLATE_LABEL = "daily_notes.template_label";
         TEMPLATE_HINT = "daily_notes.template_hint";
         EXAMPLE = "daily_notes.example";

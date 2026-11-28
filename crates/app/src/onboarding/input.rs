@@ -401,13 +401,8 @@ struct FormInputElement {
     secret: bool,
 }
 
-impl IntoElement for FormInputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+// gpui-pre 0.3.14 起 `Element` 有 blanket `IntoElement`（`impl<T: Element> IntoElement for T`），
+// 不再需要（且不允许）手写 `impl IntoElement for FormInputElement`。
 
 impl Element for FormInputElement {
     type RequestLayoutState = ();
