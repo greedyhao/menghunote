@@ -46,6 +46,7 @@ use menghunote_storage::{
 };
 
 use crate::bases::{BaseDocument, BaseEvent, BaseMode, BaseView};
+use menghunote_bases_query::ViewDocChange;
 #[cfg(feature = "sync-ui")]
 use menghunote_storage::{load_head, STRUCTURE_DOC_ID};
 
@@ -4372,6 +4373,7 @@ impl AppShell {
                 }
             }
             BaseEvent::WriteBack { change } => self.apply_base_writeback(change, cx),
+            BaseEvent::WriteBackDoc { change } => self.apply_base_doc_writeback(change, cx),
             BaseEvent::MoveCard {
                 note_id,
                 property,
@@ -4485,7 +4487,87 @@ impl AppShell {
         cx.notify();
     }
 
-    /// kanban 卡片移动到另一列：把目标笔记的 frontmatter 属性改成目标分组值。
+    /// 视图管理 / 配置写回：新增/删除/复制/重命名/类型/groupBy/summaries/limit。
+    ///
+    /// 与 [`Self::apply_base_writeback`] 同一套并发门禁（输入法组合中拒绝、正文快照逐字节
+    /// 校验、写回后重新解析），差别只在计划来自 [`ViewDocChange`] 且要重算目标视图下标。
+    fn apply_base_doc_writeback(&mut self, change: ViewDocChange, cx: &mut Context<Self>) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let editor = active.view.clone();
+        let Some(base) = active.base.clone() else {
+            return;
+        };
+        if editor.read(cx).is_composing() {
+            self.notice = Some("写回被拒绝（输入法组合中）".to_owned());
+            return;
+        }
+        let current_source = editor.read(cx).source_text();
+        let document_source = base.read(cx).document().source().to_owned();
+        if current_source != document_source {
+            self.notice = Some("文档已变化，已重新加载".to_owned());
+            self.reload_base_view(cx);
+            return;
+        }
+        let prepared = {
+            let document = base.read(cx).document();
+            let plan = match document.plan_view_doc(&change) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            let new_source = match document.preview_view_doc_writeback(&plan, &change) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            let old_len = document.views().len();
+            let target_index = match &change {
+                ViewDocChange::Add { .. } => old_len,
+                ViewDocChange::Duplicate { index } => index.saturating_add(1),
+                ViewDocChange::Remove { index } => {
+                    index.saturating_sub(1).min(old_len.saturating_sub(2))
+                }
+                ViewDocChange::Rename { index, .. }
+                | ViewDocChange::SetType { index, .. }
+                | ViewDocChange::SetGroupBy { index, .. }
+                | ViewDocChange::SetSummaries { index, .. }
+                | ViewDocChange::SetLimit { index, .. } => *index,
+            };
+            (
+                new_source,
+                target_index,
+                document.notes().clone(),
+                document.this_note().cloned(),
+            )
+        };
+        let (new_source, view_index, notes, this_note) = prepared;
+        let applied = editor.update(cx, |view, cx| view.replace_source_text(&new_source, cx));
+        if !applied {
+            self.notice = Some("写回被拒绝（同步持闸 / 输入法组合中）".to_owned());
+            return;
+        }
+        let new_seq = editor.read(cx).durable_head_seq();
+        let new_document = BaseDocument::load(
+            new_source,
+            notes,
+            this_note,
+            new_seq,
+            view_index,
+            &SystemClock,
+            &mut fresh_rng(BASE_TABLE_RNG_SEED),
+        );
+        base.update(cx, |view, cx| view.replace_document(new_document, cx));
+        self.notice = Some("视图已保存".to_owned());
+        cx.notify();
+    }
+
+    /// kanban 卡片移动到另一列：把目标笔记 frontmatter 属性改成目标分组值。
     ///
     /// 只改目标笔记的 body（frontmatter 值区间 / 关闭分隔符前插入 / 无 frontmatter 时补块），
     /// 一次 `BodyDoc` 编辑 + 一条 update + 同步物化，然后重载行源与看板。不能写回

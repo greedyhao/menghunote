@@ -12,6 +12,7 @@
 pub mod model;
 pub mod table_ui;
 pub mod view;
+pub mod view_manage;
 
 pub use model::{BaseDocument, BaseMode};
 pub use view::{BaseEvent, BaseSnapshot, BaseView};

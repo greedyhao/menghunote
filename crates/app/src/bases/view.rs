@@ -77,7 +77,8 @@ use gpui::{
 use menghunote_bases_core::eval::display_value;
 use menghunote_bases_core::Value;
 use menghunote_bases_query::{
-    ByteSpan, Column, FilterNode, SortDirection, SortSpec, TableResult, ViewChange, ViewType,
+    ByteSpan, Column, FilterNode, GroupBy, SortDirection, SortSpec, TableResult, ViewChange,
+    ViewDocChange, ViewType,
 };
 use menghunote_i18n::{msg, t, t_with};
 
@@ -85,6 +86,7 @@ use super::model::{BaseDocument, BaseMode};
 use super::table_ui::{
     header_menu_items, reorder_order, ColumnWidths, GroupCollapse, HeaderMenuItem,
 };
+use super::view_manage::ViewTypeOption;
 use crate::sidebar_rename::{RenameEvent, RenameInput};
 
 /// 工具条展开的内联面板（同一时间只开一个；再点同一动作收起）。
@@ -120,6 +122,11 @@ pub enum BaseEvent {
     WriteBack {
         /// 目标字段变更。
         change: ViewChange,
+    },
+    /// 视图管理 / 配置写回：新增/删除/复制/重命名/类型/groupBy/summaries/limit。
+    WriteBackDoc {
+        /// 结构化变更。
+        change: ViewDocChange,
     },
     /// kanban 卡片拖到另一列：把目标笔记的 `groupBy` 属性改成 `value`（宿主写 frontmatter）。
     MoveCard {
@@ -1125,6 +1132,212 @@ impl BaseView {
         }
         self.header_menu = None;
         cx.notify();
+    }
+
+    /// 发一次结构化写回事件（宿主负责计划 / 快照校验 / 重建）。
+    fn emit_doc_change(&mut self, change: ViewDocChange, cx: &mut Context<Self>) {
+        cx.emit(BaseEvent::WriteBackDoc { change });
+    }
+
+    /// 新建一个 table 视图（名称 `视图 N`，N 去重）。
+    pub fn add_view(&mut self, cx: &mut Context<Self>) {
+        let mut index = self.document.views().len() + 1;
+        let existing: Vec<String> = self
+            .document
+            .views()
+            .iter()
+            .filter_map(|view| view.name.clone())
+            .collect();
+        let name = loop {
+            let candidate = format!("视图 {index}");
+            if !existing
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            index += 1;
+        };
+        self.emit_doc_change(
+            ViewDocChange::Add {
+                name: Some(name),
+                view_type: ViewType::Table,
+                group_by: None,
+            },
+            cx,
+        );
+    }
+
+    /// 新建一个 kanban 视图（默认按 `note.status` 分组，直接可见列）。
+    pub fn add_kanban_view(&mut self, cx: &mut Context<Self>) {
+        let mut index = self.document.views().len() + 1;
+        let existing: Vec<String> = self
+            .document
+            .views()
+            .iter()
+            .filter_map(|view| view.name.clone())
+            .collect();
+        let name = loop {
+            let candidate = format!("看板 {index}");
+            if !existing
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            index += 1;
+        };
+        self.emit_doc_change(
+            ViewDocChange::Add {
+                name: Some(name),
+                view_type: ViewType::Kanban,
+                group_by: Some(GroupBy {
+                    property: "note.status".to_owned(),
+                    direction: SortDirection::Asc,
+                }),
+            },
+            cx,
+        );
+    }
+
+    /// 复制当前视图（原文追加，保留格式）。
+    pub fn duplicate_view(&mut self, cx: &mut Context<Self>) {
+        self.emit_doc_change(
+            ViewDocChange::Duplicate {
+                index: self.document.view_index(),
+            },
+            cx,
+        );
+    }
+
+    /// 删除当前视图（最后一个视图由查询层/宿主拒绝；这里只在多于 1 个时发事件）。
+    pub fn delete_view(&mut self, cx: &mut Context<Self>) {
+        if self.document.views().len() <= 1 {
+            return;
+        }
+        self.emit_doc_change(
+            ViewDocChange::Remove {
+                index: self.document.view_index(),
+            },
+            cx,
+        );
+    }
+
+    /// 循环切换当前视图类型（table → cards → list → kanban）。
+    ///
+    /// 切到 kanban 且还没有 `groupBy` 时，顺带把分组属性设为 `note.status`（存在时），
+    /// 让看板首次切换即可看到列；用户可在分组面板改。
+    pub fn cycle_view_type(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let current = view.view_type.clone();
+        let index = self.document.view_index();
+        let next = ViewTypeOption::ALL
+            .iter()
+            .position(|candidate| *candidate == current)
+            .map_or(ViewType::Table, |position| {
+                ViewTypeOption::ALL[(position + 1) % ViewTypeOption::ALL.len()].clone()
+            });
+        if next == ViewType::Kanban && self.group_by().is_none() {
+            self.emit_doc_change(
+                ViewDocChange::SetGroupBy {
+                    index,
+                    group_by: Some(GroupBy {
+                        property: "note.status".to_owned(),
+                        direction: SortDirection::Asc,
+                    }),
+                },
+                cx,
+            );
+        }
+        self.emit_doc_change(
+            ViewDocChange::SetType {
+                index,
+                view_type: next,
+            },
+            cx,
+        );
+    }
+
+    /// 分组属性循环：未设置 → 目录第一项 → 第二项 … → 未设置。
+    pub fn cycle_group_property(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let index = self.document.view_index();
+        let current = view.group_by.as_ref().map(|group| group.property.as_str());
+        let properties: Vec<String> = self
+            .filter_property_catalog
+            .iter()
+            .map(|(property, _)| property.clone())
+            .collect();
+        if properties.is_empty() {
+            return;
+        }
+        let next = match current {
+            None => Some(properties[0].clone()),
+            Some(current) => properties
+                .iter()
+                .position(|property| property == current)
+                .and_then(|position| properties.get(position + 1).cloned()),
+        };
+        self.emit_doc_change(
+            ViewDocChange::SetGroupBy {
+                index,
+                group_by: next.map(|property| GroupBy {
+                    property,
+                    direction: view
+                        .group_by
+                        .as_ref()
+                        .map_or(SortDirection::Asc, |group| group.direction),
+                }),
+            },
+            cx,
+        );
+    }
+
+    /// 分组方向 ASC / DESC 切换（未设置 groupBy 时 no-op）。
+    pub fn toggle_group_direction(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let Some(group) = view.group_by.as_ref() else {
+            return;
+        };
+        let direction = match group.direction {
+            SortDirection::Asc => SortDirection::Desc,
+            SortDirection::Desc => SortDirection::Asc,
+        };
+        self.emit_doc_change(
+            ViewDocChange::SetGroupBy {
+                index: self.document.view_index(),
+                group_by: Some(GroupBy {
+                    property: group.property.clone(),
+                    direction,
+                }),
+            },
+            cx,
+        );
+    }
+
+    /// 行数上限循环：无 → 10 → 50 → 100 → 500 → 无。
+    pub fn cycle_limit(&mut self, cx: &mut Context<Self>) {
+        const LIMITS: [Option<usize>; 5] = [None, Some(10), Some(50), Some(100), Some(500)];
+        let Some(view) = self.document.view() else {
+            return;
+        };
+        let next = LIMITS
+            .iter()
+            .position(|limit| *limit == view.limit)
+            .map_or(LIMITS[0], |position| LIMITS[(position + 1) % LIMITS.len()]);
+        self.emit_doc_change(
+            ViewDocChange::SetLimit {
+                index: self.document.view_index(),
+                limit: next,
+            },
+            cx,
+        );
     }
 
     /// 当前展开的面板（`None` = 全部收起）。
@@ -2141,7 +2354,7 @@ impl BaseView {
         match panel {
             BasePanel::View => self.render_view_panel(cx),
             BasePanel::Sort => self.render_sort_panel(cx),
-            BasePanel::Group => self.render_group_panel(),
+            BasePanel::Group => self.render_group_panel(cx),
             BasePanel::Filter => self.render_filter_panel(cx),
             BasePanel::Properties => self.render_properties_panel(cx),
             BasePanel::Search => self.render_search_panel(cx),
@@ -2307,6 +2520,46 @@ impl BaseView {
                     ),
             );
         }
+        if let Some(view) = self.document.view() {
+            let type_label = t_with(
+                msg::bases::VIEW_TYPE,
+                &[("name", ViewTypeOption::label(&view.view_type))],
+            );
+            panel = panel
+                .child(Self::panel_text_button(
+                    "base-view-type",
+                    type_label,
+                    cx,
+                    |view, _window, cx| view.cycle_view_type(cx),
+                ))
+                .child(Self::panel_text_button(
+                    "base-view-duplicate",
+                    t(msg::bases::VIEW_DUPLICATE),
+                    cx,
+                    |view, _window, cx| view.duplicate_view(cx),
+                ));
+            if self.document.views().len() > 1 {
+                panel = panel.child(Self::panel_text_button(
+                    "base-view-delete",
+                    t(msg::bases::VIEW_DELETE),
+                    cx,
+                    |view, _window, cx| view.delete_view(cx),
+                ));
+            }
+        }
+        panel = panel
+            .child(Self::panel_text_button(
+                "base-view-add",
+                t(msg::bases::VIEW_ADD),
+                cx,
+                |view, _window, cx| view.add_view(cx),
+            ))
+            .child(Self::panel_text_button(
+                "base-view-add-kanban",
+                t(msg::bases::VIEW_ADD_KANBAN),
+                cx,
+                |view, _window, cx| view.add_kanban_view(cx),
+            ));
         let toggle_label = match self.document.mode() {
             BaseMode::Table => t(msg::bases::EDIT_SOURCE),
             BaseMode::Source => t(msg::bases::TABLE_VIEW),
@@ -2391,24 +2644,44 @@ impl BaseView {
     }
 
     /// Group 面板：`groupBy` 只读展示 + 「分组编辑请用源码模式」。
-    fn render_group_panel(&self) -> AnyElement {
+    fn render_group_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = Self::panel_container("base-panel-group")
             .child(Self::panel_title(t(msg::bases::PANEL_GROUP)));
-        match self.group_by() {
-            Some((property, direction)) => {
-                panel = panel.child(Self::panel_hint(t_with(
-                    msg::bases::GROUP_BY,
-                    &[("name", &property)],
-                )));
-                panel = panel.child(Self::panel_hint(t(match direction {
+        let property_label = self.group_by().map_or_else(
+            || t(msg::bases::GROUP_NONE).to_owned(),
+            |(property, _)| t_with(msg::bases::GROUP_PROPERTY, &[("name", &property)]).to_owned(),
+        );
+        panel = panel.child(Self::panel_text_button(
+            "base-group-property",
+            property_label,
+            cx,
+            |view, _window, cx| view.cycle_group_property(cx),
+        ));
+        if let Some((_, direction)) = self.group_by() {
+            panel = panel.child(Self::panel_text_button(
+                "base-group-direction",
+                t(match direction {
                     SortDirection::Asc => msg::bases::SORT_ASC,
                     SortDirection::Desc => msg::bases::SORT_DESC,
-                })));
-            }
-            None => panel = panel.child(Self::panel_hint(t(msg::bases::GROUP_NONE))),
+                }),
+                cx,
+                |view, _window, cx| view.toggle_group_direction(cx),
+            ));
         }
+        let limit_label = match self.document.view().and_then(|view| view.limit) {
+            Some(limit) => {
+                t_with(msg::bases::GROUP_LIMIT, &[("name", &limit.to_string())]).to_owned()
+            }
+            None => t(msg::bases::GROUP_LIMIT_NONE).to_owned(),
+        };
         panel
-            .child(Self::panel_hint(t(msg::bases::GROUP_READ_ONLY)))
+            .child(Self::panel_text_button(
+                "base-group-limit",
+                limit_label,
+                cx,
+                |view, _window, cx| view.cycle_limit(cx),
+            ))
+            .child(Self::panel_hint(t(msg::bases::GROUP_CYCLE_HINT)))
             .into_any_element()
     }
 
@@ -4011,7 +4284,7 @@ mod tests {
 
     use super::{
         BaseEvent, BasePanel, BaseSnapshot, BaseView, FilterCombinator, FilterCondition,
-        FilterOperator, KanbanDrag,
+        FilterOperator, KanbanDrag, ViewDocChange, ViewType,
     };
     use crate::bases::model::{BaseDocument, BaseMode};
     use crate::bases::table_ui::HeaderMenuItem;
@@ -5497,6 +5770,158 @@ views:
         // 中文搜索也不 panic。
         update_view(cx, &view, |view, cx| view.set_search("中文".to_owned(), cx));
         assert_eq!(view_snapshot(cx, &view).result_count, 1);
+    }
+
+    #[gpui::test]
+    fn view_management_emits_doc_changes(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TWO_VIEWS);
+        let (events, _subscription) = subscribe(cx, &view);
+
+        update_view(cx, &view, |view, cx| view.add_view(cx));
+        update_view(cx, &view, |view, cx| view.duplicate_view(cx));
+        update_view(cx, &view, |view, cx| view.delete_view(cx));
+        update_view(cx, &view, |view, cx| view.cycle_view_type(cx));
+
+        let events_ref = events.borrow();
+        assert!(matches!(
+            &events_ref[0],
+            BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Add { .. }
+            }
+        ));
+        assert!(matches!(
+            &events_ref[1],
+            BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Duplicate { .. }
+            }
+        ));
+        assert!(matches!(
+            &events_ref[2],
+            BaseEvent::WriteBackDoc {
+                change: ViewDocChange::Remove { .. }
+            }
+        ));
+        assert!(
+            matches!(
+                &events_ref[3],
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::SetType {
+                        view_type: ViewType::Cards,
+                        ..
+                    }
+                }
+            ),
+            "实际事件：{events_ref:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn switching_to_kanban_defaults_group_by(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, "views:\n  - type: list\n");
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.cycle_view_type(cx)); // list -> kanban
+
+        let events_ref = events.borrow();
+        let mut iter = events_ref.iter();
+        assert!(
+            matches!(
+                iter.next(),
+                Some(BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::SetGroupBy {
+                        group_by: Some(_),
+                        ..
+                    }
+                })
+            ),
+            "实际事件：{events_ref:?}"
+        );
+        assert!(
+            matches!(
+                iter.next(),
+                Some(BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::SetType {
+                        view_type: ViewType::Kanban,
+                        ..
+                    }
+                })
+            ),
+            "实际事件：{events_ref:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn group_panel_cycles_property_direction_and_limit(cx: &mut TestAppContext) {
+        // 未分组 → 第一项分组属性。
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.cycle_group_property(cx));
+        let events_ref = events.borrow();
+        assert!(
+            matches!(
+                &events_ref[0],
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::SetGroupBy {
+                        group_by: Some(_),
+                        ..
+                    }
+                }
+            ),
+            "实际事件：{events_ref:?}"
+        );
+        drop(events_ref);
+
+        // 已分组 → 方向翻转。
+        let (view, cx) = mount(
+            cx,
+            "views:\n  - type: table\n    groupBy:\n      property: note.status\n",
+        );
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.toggle_group_direction(cx));
+        let events_ref = events.borrow();
+        match &events_ref[0] {
+            BaseEvent::WriteBackDoc {
+                change:
+                    ViewDocChange::SetGroupBy {
+                        group_by: Some(group),
+                        ..
+                    },
+            } => assert_eq!(group.direction, SortDirection::Desc),
+            other => panic!("期望方向写回，实际 {other:?}"),
+        }
+        drop(events_ref);
+
+        // 无 limit → 10。
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.cycle_limit(cx));
+        let events_ref = events.borrow();
+        assert!(
+            matches!(
+                &events_ref[0],
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::SetLimit {
+                        limit: Some(10),
+                        ..
+                    }
+                }
+            ),
+            "实际事件：{events_ref:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn view_panel_renders_management_buttons(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        cx.run_until_parked();
+        update_view(cx, &view, |view, cx| view.toggle_panel(BasePanel::View, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-view-add").is_some());
+        assert!(cx.debug_bounds("base-view-type").is_some());
+        assert!(cx.debug_bounds("base-view-duplicate").is_some());
+        assert!(
+            cx.debug_bounds("base-view-delete").is_none(),
+            "只有一个视图时隐藏删除"
+        );
     }
 
     #[gpui::test]

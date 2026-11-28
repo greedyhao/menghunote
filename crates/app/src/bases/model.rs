@@ -43,9 +43,10 @@
 
 use menghunote_bases_core::context::{Clock, NoteView, Rng};
 use menghunote_bases_query::{
-    apply_edit, build_table, parse_base_config, plan_view_change, verify_round_trip, BaseConfig,
-    BaseView, ByteSpan, ConfigError, ConfigWarning, FilterNode, NotesView, SortDirection, SortSpec,
-    TableResult, ViewChange, ViewType, WriteBackError, WriteBackPlan,
+    apply_edit, build_table, parse_base_config, plan_view_change, plan_view_doc_change,
+    verify_round_trip, verify_view_doc_round_trip, BaseConfig, BaseView, ByteSpan, ConfigError,
+    ConfigWarning, FilterNode, NotesView, SortDirection, SortSpec, TableResult, ViewChange,
+    ViewDocChange, ViewType, WriteBackError, WriteBackPlan,
 };
 
 /// 文档模式（§6.3-D：默认表格视图，可切到源码视图）。
@@ -305,6 +306,30 @@ impl BaseDocument {
             &ViewChange::Order(order),
             &self.source,
         )
+    }
+
+    /// 计算视图管理 / 配置字段的结构化写回计划（`ViewDocChange`）。
+    ///
+    /// # Errors
+    /// 同 [`Self::plan_sort`]；结构性操作（新增/删除/复制）在 flow-style 视图或空
+    /// `views:` 键上会被明确拒绝。
+    pub fn plan_view_doc(&self, change: &ViewDocChange) -> Result<WriteBackPlan, WriteBackError> {
+        let config = self.writable_config()?;
+        plan_view_doc_change(config, change, &self.source)
+    }
+
+    /// 预览视图管理写回结果（只读）：`apply_edit` + `verify_view_doc_round_trip` 门禁。
+    ///
+    /// # Errors
+    /// 编辑区间非法、写回后无法重新解析、视图数量/字段语义不符、区间外字节被改动。
+    pub fn preview_view_doc_writeback(
+        &self,
+        plan: &WriteBackPlan,
+        change: &ViewDocChange,
+    ) -> Result<String, WriteBackError> {
+        let preview = apply_edit(&self.source, &plan.edit)?;
+        verify_view_doc_round_trip(&self.source, &preview, &plan.edit, change)?;
+        Ok(preview)
     }
 
     /// 预览写回结果（只读，不修改文档）：`apply_edit` + `verify_round_trip` 门禁。

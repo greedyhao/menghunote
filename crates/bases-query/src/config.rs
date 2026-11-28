@@ -169,6 +169,16 @@ pub struct ViewFieldSpans {
     pub filters_full: Option<ByteSpan>,
     /// `order` 整段区间（整体替换用）。
     pub order_full: Option<ByteSpan>,
+    /// `type` 整段区间（key 起点 → 值终点；视图配置写回用）。
+    pub type_full: Option<ByteSpan>,
+    /// `name` 整段区间（key 起点 → 值终点；视图重命名写回用）。
+    pub name_full: Option<ByteSpan>,
+    /// `groupBy` 整段区间（key 起点 → 值终点；视图分组写回用）。
+    pub group_by_full: Option<ByteSpan>,
+    /// `summaries` 整段区间（key 起点 → 值终点；视图汇总写回用）。
+    pub summaries_full: Option<ByteSpan>,
+    /// `limit` 整段区间（key 起点 → 值终点；视图行数上限写回用）。
+    pub limit_full: Option<ByteSpan>,
 }
 
 /// 单个视图配置。
@@ -198,6 +208,11 @@ pub struct BaseView {
     pub indent: usize,
     /// 各字段值区间。
     pub field_spans: ViewFieldSpans,
+    /// 整个列表项区间（行首缩进 → 项尾换行之后）。
+    ///
+    /// 起点含行首缩进与 `- ` 前缀；终点含项尾换行（最后一项不含其后的顶层注释 /
+    /// 下一个键）。视图增删/复制按此整段操作，不破坏其它字节。
+    pub item_span: ByteSpan,
 }
 
 /// filter 语法树（保留源码与 span，便于警告定位）。
@@ -277,6 +292,8 @@ pub struct BaseConfig {
     pub views: Vec<BaseView>,
     /// 全局 filters 值区间（警告/写回定位）。
     pub filters_span: Option<ByteSpan>,
+    /// `views` 字段整段区间（key 起点 → 值终点；空 `views` 判定与「删到 0 个视图」用）。
+    pub views_full: Option<ByteSpan>,
     /// 顶层 mapping 内容区间（追加缺失顶层字段用）。
     pub span: ByteSpan,
     /// 顶层 mapping 缩进（0 基）。
@@ -391,6 +408,7 @@ pub fn parse_base_config(source: &str) -> Result<ParsedBaseConfig, ConfigError> 
             }
             "views" => {
                 config.views = parse_views(&map, value, value_span, &mut warnings)?;
+                config.views_full = Some(ByteSpan::new(map.key_start(key), value_span.end));
             }
             // 未知顶层键：保留原文、忽略语义（写回不重写整段 YAML）。
             _ => {}
@@ -435,15 +453,28 @@ impl<'a> SourceMap<'a> {
         ))
     }
 
-    /// 节点**值**的起始字节：mapping 的 start marker 指向首个 key 的冒号，
-    /// 因此 mapping 取首个 key 的起点；其余节点取自身起点。
+    /// 节点**值**的起始字节：块式 mapping 的 start marker 指向首个 key 的冒号，
+    /// 因此取首个 key 的起点；flow mapping（`{...}`）取 `{` 本身，让整段区间包含闭括号；
+    /// 其余节点取自身起点。
     fn value_start(&self, node: &Node) -> Option<usize> {
         match node {
-            Node::Mapping(map) => map.iter().next().and_then(|(key, _)| {
-                key.span()
+            Node::Mapping(map) => {
+                if let Some(start) = map
+                    .span()
                     .start()
                     .map(|marker| self.byte(marker.character()))
-            }),
+                {
+                    // flow mapping 的 start marker 指向 `{`；块式为首个 key 的冒号。
+                    if self.source.as_bytes().get(start) == Some(&b'{') {
+                        return Some(start);
+                    }
+                }
+                map.iter().next().and_then(|(key, _)| {
+                    key.span()
+                        .start()
+                        .map(|marker| self.byte(marker.character()))
+                })
+            }
             _ => node
                 .span()
                 .start()
@@ -457,27 +488,203 @@ impl<'a> SourceMap<'a> {
             .map_or(0, |marker| self.byte(marker.character()))
     }
 
-    /// 值区间：起点用 [`Self::value_start`]；终点优先用 end marker，否则用下一个 key 起点
-    /// / 父 mapping 终点，并去掉尾部空白（缩进/换行属于下一个字段）。
+    /// 值区间：起点用 [`Self::value_start`]；终点优先用**内容终点**
+    /// （[`Self::node_content_end`]：标量按源码精确扫描、flow 集合按括号配对、块式集合
+    /// 递归取最后一个子节点的终点），无法精确计算时才回退到旧口径（节点 end marker →
+    /// 下一个 key 起点 → 父 mapping 终点），最后去掉尾部空白。
     fn value_span(&self, node: &Node, next_start: Option<usize>, parent_end: usize) -> ByteSpan {
         let start = self.value_start(node).unwrap_or(parent_end);
-        let mut raw_end = node.span().end().map_or_else(
-            || next_start.unwrap_or(parent_end),
-            |marker| self.byte(marker.character()),
-        );
-        // `marked-yaml` 对**空** flow 集合（`[]` / `{}`）的 end marker 指向闭括号本身
-        // （半开区间会漏掉闭括号），非空集合才指向闭括号之后。写回替换整个字段时漏掉
-        // 闭括号会残留 `]` / `}`，写回后重新解析报 `direction: ASC]`。
-        let closing = match node {
-            Node::Sequence(_) => self.source.as_bytes().get(raw_end).copied() == Some(b']'),
-            Node::Mapping(_) => self.source.as_bytes().get(raw_end).copied() == Some(b'}'),
-            Node::Scalar(_) => false,
+        let raw_end = match self.node_content_end(node) {
+            Some(end) => end,
+            None => {
+                let mut fallback = node.span().end().map_or_else(
+                    || next_start.unwrap_or(parent_end),
+                    |marker| self.byte(marker.character()),
+                );
+                // `marked-yaml` 对**空** flow 集合（`[]` / `{}`）的 end marker 指向闭括号本身
+                // （半开区间会漏掉闭括号），非空集合才指向闭括号之后。写回替换整个字段时漏掉
+                // 闭括号会残留 `]` / `}`，写回后重新解析报 `direction: ASC]`。
+                let closing = match node {
+                    Node::Sequence(_) => {
+                        self.source.as_bytes().get(fallback).copied() == Some(b']')
+                    }
+                    Node::Mapping(_) => self.source.as_bytes().get(fallback).copied() == Some(b'}'),
+                    Node::Scalar(_) => false,
+                };
+                if closing {
+                    fallback += 1;
+                }
+                fallback
+            }
         };
-        if closing {
-            raw_end += 1;
-        }
         let end = self.trim_end(start, raw_end.max(start));
         ByteSpan::new(start, end)
+    }
+
+    /// 字段值区间：在 [`Self::value_span`] 基础上，对**空标量**（`key:` 后无值）用 key
+    /// 定位值起点——`marked-yaml` 对空标量只记录 key 之后的 start marker、没有 end marker，
+    /// 直接走 [`Self::value_span`] 会把父 mapping 终点当终点（区间吞掉后续字段）。
+    ///
+    /// 空标量的值区间取「冒号之后」的零宽区间（保留冒号后的空格/注释，替换后仍是合法 YAML）。
+    fn field_value_span(
+        &self,
+        key: &MarkedScalarNode,
+        value: &Node,
+        next_start: Option<usize>,
+        parent_end: usize,
+    ) -> ByteSpan {
+        if let Node::Scalar(scalar) = value {
+            let start = scalar
+                .span()
+                .start()
+                .map(|marker| self.byte(marker.character()));
+            let quoted = start.is_some_and(|position| {
+                matches!(self.source.as_bytes().get(position), Some(b'\'' | b'"'))
+            });
+            if scalar.as_str().is_empty() && !quoted {
+                let bytes = self.source.as_bytes();
+                let mut after_colon = self.key_start(key);
+                while let Some(&byte) = bytes.get(after_colon) {
+                    if byte == b':' {
+                        after_colon += 1;
+                        break;
+                    }
+                    if byte == b'\n' {
+                        break;
+                    }
+                    after_colon += 1;
+                }
+                return ByteSpan::new(after_colon, after_colon);
+            }
+        }
+        self.value_span(value, next_start, parent_end)
+    }
+
+    /// 节点的**内容终点**（不含尾部空白 / 行尾注释 / 后续键）。
+    ///
+    /// `marked-yaml` 只为标量记录起点，mapping/sequence 的 end marker 指向**下一个 token**
+    /// （会把行尾注释、空行甚至下一个顶层键吞进区间）。为了满足 §3.7「区间外逐字节保留」，
+    /// 这里按源码精确计算：
+    /// - 标量：源码以解析值原文开头且其后是分隔符时直接取长度；引号标量扫描到闭引号；
+    /// - flow 集合：括号配对（跳过引号内与注释）；
+    /// - 块式集合：递归最后一个子节点的终点。
+    ///
+    /// 返回 `None` 的少见形态（多行 plain scalar / 块标量 `|` `>` 等）由调用方回退到旧口径：
+    /// 区间可能偏大，但不会越界，也不会静默丢掉其它字段。
+    fn node_content_end(&self, node: &Node) -> Option<usize> {
+        match node {
+            Node::Scalar(scalar) => {
+                let start = scalar
+                    .span()
+                    .start()
+                    .map(|marker| self.byte(marker.character()))?;
+                self.scalar_content_end(scalar, start)
+            }
+            Node::Sequence(sequence) => {
+                let start = sequence
+                    .span()
+                    .start()
+                    .map(|marker| self.byte(marker.character()))?;
+                if self.source.as_bytes().get(start) == Some(&b'[') {
+                    return self.flow_collection_end(start);
+                }
+                let last = sequence.iter().next_back()?;
+                self.node_content_end(last)
+            }
+            Node::Mapping(mapping) => {
+                let start = mapping
+                    .span()
+                    .start()
+                    .map(|marker| self.byte(marker.character()))?;
+                if self.source.as_bytes().get(start) == Some(&b'{') {
+                    return self.flow_collection_end(start);
+                }
+                let (_, last) = mapping.iter().next_back()?;
+                self.node_content_end(last)
+            }
+        }
+    }
+
+    /// 标量内容终点：plain 标量与解析值逐字节一致时按原文长度（其后必须是分隔符），
+    /// 引号标量扫描到闭引号；多行 plain / 块标量返回 `None`（由调用方回退）。
+    fn scalar_content_end(&self, scalar: &MarkedScalarNode, start: usize) -> Option<usize> {
+        let raw = self.source.get(start..)?;
+        let text = scalar.as_str();
+        if !text.is_empty() && raw.starts_with(text) {
+            let boundary = raw.as_bytes().get(text.len()).copied();
+            let is_boundary = boundary.is_none_or(|byte| {
+                matches!(
+                    byte,
+                    b' ' | b'\t' | b'\r' | b'\n' | b'#' | b',' | b'}' | b']'
+                )
+            });
+            if is_boundary {
+                return Some(start + text.len());
+            }
+        }
+        self.quoted_end(start)
+    }
+
+    /// 引号标量：返回闭引号之后的字节位置（单引号 `''` / 双引号反斜杠转义）。
+    fn quoted_end(&self, start: usize) -> Option<usize> {
+        let bytes = self.source.as_bytes();
+        match *bytes.get(start)? {
+            b'\'' => {
+                let mut index = start + 1;
+                loop {
+                    if *bytes.get(index)? == b'\'' {
+                        if bytes.get(index + 1) == Some(&b'\'') {
+                            index += 2;
+                        } else {
+                            return Some(index + 1);
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'"' => {
+                let mut index = start + 1;
+                loop {
+                    match *bytes.get(index)? {
+                        b'\\' => index += 2,
+                        b'"' => return Some(index + 1),
+                        _ => index += 1,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// flow 集合（`[...]` / `{...}`）的闭括号之后：括号配对，跳过引号内与注释。
+    fn flow_collection_end(&self, start: usize) -> Option<usize> {
+        let bytes = self.source.as_bytes();
+        let mut depth = 0usize;
+        let mut index = start;
+        while let Some(&byte) = bytes.get(index) {
+            match byte {
+                b'\'' | b'"' => index = self.quoted_end(index)?,
+                b'#' if index > start && matches!(bytes.get(index - 1), Some(b' ' | b'\t')) => {
+                    while index < bytes.len() && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    index += 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        None
     }
 
     /// mapping 内容区间：首个 key 起点 → 最后一个值的终点（去尾空白）。
@@ -496,7 +703,7 @@ impl<'a> SourceMap<'a> {
             .map_or(self.source.len(), |marker| self.byte(marker.character()));
         let end = entries
             .last()
-            .map(|(_, value)| self.value_span(value, None, parent_end).end)
+            .map(|(key, value)| self.field_value_span(key, value, None, parent_end).end)
             .unwrap_or(start);
         ByteSpan::new(start, end)
     }
@@ -512,6 +719,48 @@ impl<'a> SourceMap<'a> {
             .rfind('\n')
             .map_or(0, |index| index + 1);
         self.source[line_start..start].chars().count()
+    }
+
+    /// 视图项 `- ` 所在行的行首（含行首缩进）；`floor` 是上一项的起点，避免跨项误命中。
+    ///
+    /// 常规 `.base` 的 `- ` 与首个 key 同行，一次就能命中；`-` 单独成行（值在下一行缩进）
+    /// 时向上逐行回溯。找不到返回 `None`（调用方回退到首个 key 所在行的行首）。
+    fn item_line_start(&self, view_start: usize, floor: usize) -> Option<usize> {
+        let mut search_end = view_start;
+        loop {
+            let line_start = self.line_start_of(search_end);
+            if line_start < floor || (line_start == floor && floor > 0) {
+                return None;
+            }
+            let prefix = self.source.get(line_start..view_start)?;
+            let trimmed = prefix.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('-') {
+                if rest.chars().next().is_none_or(char::is_whitespace) {
+                    return Some(line_start);
+                }
+            }
+            if line_start == 0 {
+                return None;
+            }
+            search_end = line_start;
+        }
+    }
+
+    /// `position` 所在行的行首字节。
+    fn line_start_of(&self, position: usize) -> usize {
+        self.source
+            .get(..position)
+            .and_then(|prefix| prefix.rfind('\n'))
+            .map_or(0, |index| index + 1)
+    }
+
+    /// 包含 `position` 那一行的换行符之后（无换行时取 `source.len()`）。
+    fn line_end_inclusive(&self, position: usize) -> usize {
+        let position = position.min(self.source.len());
+        self.source
+            .get(position..)
+            .and_then(|rest| rest.find('\n'))
+            .map_or(self.source.len(), |offset| position + offset + 1)
     }
 
     fn trim_end(&self, start: usize, end: usize) -> usize {
@@ -635,11 +884,37 @@ fn parse_views(
             Some(span),
         ));
     }
-    let mut views = Vec::with_capacity(sequence.len());
-    for item in sequence.iter() {
+    let items: Vec<&Node> = sequence.iter().collect();
+    let mut views = Vec::with_capacity(items.len());
+    for item in items {
         views.push(parse_view(map, item, warnings)?);
     }
+    annotate_item_spans(map, &mut views);
     Ok(views)
+}
+
+/// 为每个视图填入 [`BaseView::item_span`]（整个列表项：行首缩进 → 项尾换行之后）。
+///
+/// 视图区间互不相交且按列表顺序递增：除最后一项外，终点是下一项的行首；最后一项取视图内容
+/// 最后一行的换行之后（不含其后的顶层注释 / 下一个键）。这样删除项不会留下空行，也不会
+/// 吞掉相邻注释。
+fn annotate_item_spans(map: &SourceMap<'_>, views: &mut [BaseView]) {
+    let mut starts = Vec::with_capacity(views.len());
+    let mut floor = 0;
+    for view in views.iter() {
+        let start = map
+            .item_line_start(view.span.start, floor)
+            .unwrap_or_else(|| map.line_start_of(view.span.start));
+        starts.push(start);
+        floor = start;
+    }
+    for (index, view) in views.iter_mut().enumerate() {
+        let end = match starts.get(index + 1) {
+            Some(next) => *next,
+            None => map.line_end_inclusive(view.span.end),
+        };
+        view.item_span = ByteSpan::new(starts[index], end);
+    }
 }
 
 fn parse_view(
@@ -669,12 +944,13 @@ fn parse_view(
         span: view_span,
         indent,
         field_spans: ViewFieldSpans::default(),
+        item_span: ByteSpan::default(),
     };
     let mut has_type = false;
 
     for (index, (key, value)) in entries.iter().enumerate() {
         let next_start = entries.get(index + 1).map(|(key, _)| map.key_start(key));
-        let value_span = map.value_span(value, next_start, view_span.end);
+        let value_span = map.field_value_span(key, value, next_start, view_span.end);
         match key.as_str() {
             "type" => {
                 let raw = scalar_text(map, value, "views[].type")?;
@@ -686,10 +962,14 @@ fn parse_view(
                     "map" => ViewType::Map,
                     other => ViewType::Unknown(other.to_owned()),
                 };
+                view.field_spans.type_full =
+                    Some(ByteSpan::new(map.key_start(key), value_span.end));
                 has_type = true;
             }
             "name" => {
                 view.name = Some(scalar_text(map, value, "views[].name")?.to_owned());
+                view.field_spans.name_full =
+                    Some(ByteSpan::new(map.key_start(key), value_span.end));
             }
             "limit" => {
                 let raw = scalar_text(map, value, "views[].limit")?;
@@ -701,10 +981,14 @@ fn parse_view(
                 })?;
                 view.limit = Some(limit);
                 view.field_spans.limit = Some(value_span);
+                view.field_spans.limit_full =
+                    Some(ByteSpan::new(map.key_start(key), value_span.end));
             }
             "groupBy" => {
                 view.group_by = Some(parse_group_by(map, value, value_span)?);
                 view.field_spans.group_by = Some(value_span);
+                view.field_spans.group_by_full =
+                    Some(ByteSpan::new(map.key_start(key), value_span.end));
             }
             "groupOrder" => {
                 view.group_order = parse_string_list(map, value, "views[].groupOrder")?;
@@ -725,6 +1009,8 @@ fn parse_view(
             "summaries" => {
                 view.summaries = parse_summaries(map, value, value_span)?;
                 view.field_spans.summaries = Some(value_span);
+                view.field_spans.summaries_full =
+                    Some(ByteSpan::new(map.key_start(key), value_span.end));
             }
             "filters" => {
                 view.filters = Some(parse_filter_node(map, value, value_span, 0, warnings)?);
@@ -1000,6 +1286,136 @@ mod tests {
     fn fixture(name: &str) -> String {
         let path = format!("{}/../../spec/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("读取 {path} 失败：{error}"))
+    }
+
+    #[test]
+    fn view_field_full_spans_slice_exactly() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: \"Books\"\n",
+            "    limit: 10\n",
+            "    groupBy:\n",
+            "      property: note.status\n",
+            "      direction: DESC\n",
+            "    summaries:\n",
+            "      formula.ppu: Average\n",
+        );
+        let parsed = parse_base_config(source).expect("解析");
+        let view = &parsed.config.views[0];
+        let spans = &view.field_spans;
+        assert_eq!(
+            spans.type_full.and_then(|span| span.slice(source)),
+            Some("type: table")
+        );
+        assert_eq!(
+            spans.name_full.and_then(|span| span.slice(source)),
+            Some("name: \"Books\"")
+        );
+        assert_eq!(
+            spans.limit_full.and_then(|span| span.slice(source)),
+            Some("limit: 10")
+        );
+        assert_eq!(
+            spans.group_by_full.and_then(|span| span.slice(source)),
+            Some("groupBy:\n      property: note.status\n      direction: DESC")
+        );
+        assert_eq!(
+            spans.summaries_full.and_then(|span| span.slice(source)),
+            Some("summaries:\n      formula.ppu: Average")
+        );
+        for span in [
+            spans.type_full,
+            spans.name_full,
+            spans.limit_full,
+            spans.group_by_full,
+            spans.summaries_full,
+        ] {
+            let span = span.expect("整段区间");
+            assert!(
+                source.is_char_boundary(span.start) && source.is_char_boundary(span.end),
+                "span 必须在字符边界：{span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_span_covers_dash_and_trailing_newline() {
+        let source = "views:\n  - type: table\n    name: A\n  - type: cards\n    name: B\n";
+        let parsed = parse_base_config(source).expect("解析");
+        assert_eq!(parsed.config.views.len(), 2);
+        assert_eq!(
+            parsed.config.views[0].item_span.slice(source),
+            Some("  - type: table\n    name: A\n")
+        );
+        assert_eq!(
+            parsed.config.views[1].item_span.slice(source),
+            Some("  - type: cards\n    name: B\n")
+        );
+        for view in &parsed.config.views {
+            assert!(view.item_span.start <= view.span.start);
+            assert!(view.span.end <= view.item_span.end);
+        }
+    }
+
+    #[test]
+    fn item_span_excludes_trailing_top_level_comment() {
+        let source = "views:\n  - type: table\n    name: A\n# 顶层注释\nfilters: 'x'\n";
+        let parsed = parse_base_config(source).expect("解析");
+        let view = &parsed.config.views[0];
+        assert_eq!(
+            view.item_span.slice(source),
+            Some("  - type: table\n    name: A\n")
+        );
+        assert_eq!(view.span.slice(source), Some("type: table\n    name: A"));
+        let views_full = parsed.config.views_full.expect("views 整段区间");
+        assert_eq!(
+            views_full.slice(source),
+            Some("views:\n  - type: table\n    name: A")
+        );
+    }
+
+    #[test]
+    fn views_full_marks_existing_empty_views_key() {
+        let source = "views: []\n";
+        let parsed = parse_base_config(source).expect("空列表");
+        assert!(parsed.config.views.is_empty());
+        let full = parsed.config.views_full.expect("views 键区间");
+        assert_eq!(full.slice(source), Some("views: []"));
+    }
+
+    #[test]
+    fn empty_scalar_field_span_stops_at_colon() {
+        let source = "views:\n  - type: table\n    name:\n";
+        let parsed = parse_base_config(source).expect("解析");
+        let view = &parsed.config.views[0];
+        assert_eq!(view.name.as_deref(), Some(""));
+        assert_eq!(
+            view.field_spans
+                .name_full
+                .and_then(|span| span.slice(source)),
+            Some("name:")
+        );
+        assert_eq!(view.span.slice(source), Some("type: table\n    name:"));
+    }
+
+    #[test]
+    fn flow_item_span_and_content_span_are_consistent() {
+        let source = "views:\n  - {type: table, name: A}\n";
+        let parsed = parse_base_config(source).expect("解析");
+        let view = &parsed.config.views[0];
+        assert_eq!(view.view_type, ViewType::Table);
+        assert_eq!(view.span.slice(source), Some("type: table, name: A"));
+        assert_eq!(
+            view.item_span.slice(source),
+            Some("  - {type: table, name: A}\n")
+        );
+        assert_eq!(
+            view.field_spans
+                .name_full
+                .and_then(|span| span.slice(source)),
+            Some("name: A")
+        );
     }
 
     #[test]

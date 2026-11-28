@@ -159,6 +159,46 @@ fn click_base_header(cx: &mut VisualTestContext, shell: &Entity<AppShell>, prope
     cx.run_until_parked();
 }
 
+fn click_base_view_add(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.add_view(cx));
+    });
+    cx.run_until_parked();
+}
+
+fn cycle_base_view_type(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.cycle_view_type(cx));
+    });
+    cx.run_until_parked();
+}
+
+fn click_base_add_kanban_view(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.add_kanban_view(cx));
+    });
+    cx.run_until_parked();
+}
+
+fn click_base_view_duplicate(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.duplicate_view(cx));
+    });
+    cx.run_until_parked();
+}
+
+fn click_base_view_delete(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.delete_view(cx));
+    });
+    cx.run_until_parked();
+}
+
 fn click_base_source_toggle(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
     let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
     cx.update(|_window, app| {
@@ -482,6 +522,99 @@ fn kanban_view_groups_and_drag_changes_group(cx: &mut TestAppContext) {
         "目标笔记 frontmatter 必须改成 Done：{}",
         alpha_raw.body_md
     );
+}
+
+#[gpui::test]
+fn new_view_switch_to_kanban_renders_columns(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("kanban-view-manage");
+    seed_note(&vault, "Alpha", "---\nstatus: Done\n---\nAlpha 正文");
+    seed_note(&vault, "Beta", "---\nstatus: Todo\n---\nBeta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    // 新建视图 → 自动选中新视图。
+    click_base_view_add(cx, &shell);
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.view_tabs.len(), 2, "应有 2 个视图");
+    assert_eq!(snapshot.active_view, 1, "新增后选中新视图");
+
+    // table → cards → list → kanban。
+    cycle_base_view_type(cx, &shell);
+    cycle_base_view_type(cx, &shell);
+    cycle_base_view_type(cx, &shell);
+
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(
+        snapshot
+            .kanban_columns
+            .iter()
+            .map(|column| (column.key.as_str(), column.card_count))
+            .collect::<Vec<_>>(),
+        vec![("Done", 1), ("Todo", 1)],
+        "切到看板后按默认分组属性出列"
+    );
+    assert!(
+        cx.debug_bounds("base-kanban").is_some(),
+        "kanban 列容器必须可见"
+    );
+    let source = editor_text(cx, &shell);
+    assert!(
+        source.contains("type: kanban"),
+        "源码应写回 kanban：{source}"
+    );
+    assert!(
+        source.contains("groupBy:"),
+        "源码应写回默认 groupBy：{source}"
+    );
+}
+
+#[gpui::test]
+fn add_kanban_view_button_opens_board(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("kanban-quick");
+    seed_note(&vault, "Alpha", "---\nstatus: Done\n---\nAlpha 正文");
+    seed_note(&vault, "Beta", "---\nstatus: Todo\n---\nBeta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    click_base_add_kanban_view(cx, &shell);
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.view_tabs.len(), 2, "新增看板视图");
+    assert_eq!(snapshot.active_view, 1, "新增后直接选中看板");
+    assert_eq!(
+        snapshot
+            .kanban_columns
+            .iter()
+            .map(|column| (column.key.as_str(), column.card_count))
+            .collect::<Vec<_>>(),
+        vec![("Done", 1), ("Todo", 1)]
+    );
+    assert!(cx.debug_bounds("base-kanban").is_some());
+}
+
+#[gpui::test]
+fn duplicate_and_delete_view_update_tabs(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("view-manage-tabs");
+    seed_books(&vault);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Books.base");
+
+    click_base_view_add(cx, &shell);
+    assert_eq!(base_snapshot(cx, &shell).view_tabs.len(), 2);
+
+    click_base_view_duplicate(cx, &shell);
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.view_tabs.len(), 3, "复制后 3 个视图");
+    assert_eq!(snapshot.active_view, 2, "复制后选中副本");
+
+    click_base_view_delete(cx, &shell);
+    let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.view_tabs.len(), 2, "删除后回到 2 个视图");
+    assert_eq!(snapshot.active_view, 1, "删除后选中前一个视图");
 }
 
 #[gpui::test]

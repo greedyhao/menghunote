@@ -42,6 +42,6 @@ pub use table::{
     TableRow,
 };
 pub use writeback::{
-    apply_edit, plan_view_change, verify_round_trip, TextEdit, ViewChange, WriteBackError,
-    WriteBackPlan,
+    apply_edit, plan_view_change, plan_view_doc_change, verify_round_trip,
+    verify_view_doc_round_trip, TextEdit, ViewChange, ViewDocChange, WriteBackError, WriteBackPlan,
 };

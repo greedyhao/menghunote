@@ -2,7 +2,8 @@
 
 - 状态：**已决**；**M0 / M1 / M2 已实现**，**M3 引擎层（M3a–M3d）已完成**（2026-11-23），
   M3e（app table 渲染 + 筛选器）已完成并真机确认，M3f（kanban 分组 + 拖拽改分组）已实现
-  （2026-11-24）/ M4–M6 待实现（实施记录见 §10）；
+  （2026-11-24）；M4 视图管理 + groupBy/limit 配置 UI 已实现，M5 `.base` 导出已修
+  （实施记录见 §10）；M4 剩余（重命名/summaries UI）与 M5 导入/差分、M6 待实现；
   M3 动工前三项裁定见 §6.3（kanban 等价渲染 / 视图调整写回 / filters 并存宽松）；
   **只读呈现边界见 §6.3-E（2026-11-24 用户裁定）**
 - 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
@@ -463,8 +464,8 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M1 数据层 | frontmatter 缓存、tags 合并、links/embeds 物化、`file.*` 语义表、Object/File 表示 | M0 的类型与函数签字 |
 | M2 表达式引擎 | 词法 / postfix AST / thunk 求值 + 类型系统 + 注入 + rollup 上下文 + 依赖图与资源上限 | M0 + M1（可随机访问的 `NoteRecord` 视图） |
 | M3 table | summaries、groupOrder、order/sort/groupBy/limit、视图降级、**视图级写回（sort/filters，§6.3-B）**、**kanban table 等价渲染（§6.3-A，最后实现）** | M2 |
-| M4 cards/list + 视图/配置 UI | **进行中（2026-11-24）**：cards/list 布局、表头吸顶、分组折叠、列宽、列头菜单已完成；视图管理、groupBy/汇总/limit 配置 UI 待做；**不做单元格编辑**（§6.3-E） | M3 |
-| M5 互操作 + 验收 | `.base` 导入/导出、文档类型契约、字节 round-trip、真实社区 `.base` 差分 | M1–M4 |
+| M4 cards/list + 视图/配置 UI | **进行中（2026-11-24）**：cards/list、表头吸顶、分组折叠、列宽、列头菜单、**视图管理（新建/复制/删除/类型切换/＋看板）**、**groupBy/limit 配置 UI** 已完成；重命名/summaries UI 待补；**不做单元格编辑**（§6.3-E） | M3 |
+| M5 互操作 + 验收 | **`.base` 导出已修（2026-11-24，`<标题>.base` 原始 YAML）**；导入、字节 round-trip、真实社区 `.base` 差分待做 | M1–M4 |
 | M6 打磨 | 用户文档、已知差异清单、打包 | M1–M5 门禁全过 |
 
 **M0 阶段产出**：`spec/SPEC_LOCK.md` + `spec/snapshot/`；函数表逐条签字（以应用内探针为准）；
@@ -496,7 +497,7 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M3 引擎层（M3a–M3d） | **已完成** | `crates/bases-query::{config,filters,table,writeback}`（`.base` 配置 + span、filters、table 查询模型、视图写回计划） |
 | M3e | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** | `crates/app/src/bases/{model,view}.rs` + `AppShell` 接线（Obsidian 风格工具条 / 结构化筛选器 / 写回 / 源码切换 / 错误态）；71 lib + 20 headless 测试 |
 | M3f | **已完成（2026-11-24，用户裁定覆盖原「后置」）** | kanban 按 `groupBy` 分列显示卡片，拖动卡片改目标笔记 frontmatter 分组属性（`note.*`/裸属性；`file.*`/`formula.*` 只读） |
-| M4–M6 | 未开始 | 按 §8 |
+| M4 | **部分完成（2026-11-24）** | 视图管理（Add/Duplicate/Remove/SetType）、groupBy/limit 配置 UI、`.base` 导出扩展名；rename/summaries UI 与 M5 导入/差分、M6 未做 |
 
 **M2 交付对照 §8**：词法（`/` 消歧）、postfix AST + `Arg::Thunk`、thunk 求值与作用域、17 变体
 类型系统与类型规则、生成/消费两侧注入（`Clock` / `Rng` / `ThisRef` / `NoteLookup`）、

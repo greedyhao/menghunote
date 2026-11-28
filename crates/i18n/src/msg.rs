@@ -233,6 +233,12 @@ define_messages! {
         PANEL_VIEW = "bases.panel.view";
         PANEL_SORT = "bases.panel.sort";
         PANEL_GROUP = "bases.panel.group";
+        // 视图管理。
+        VIEW_ADD = "bases.view.add";
+        VIEW_ADD_KANBAN = "bases.view.add_kanban";
+        VIEW_TYPE = "bases.view.type";
+        VIEW_DUPLICATE = "bases.view.duplicate";
+        VIEW_DELETE = "bases.view.delete";
         PANEL_FILTER = "bases.panel.filter";
         PANEL_PROPERTIES = "bases.panel.properties";
         PANEL_SEARCH = "bases.panel.search";
@@ -241,7 +247,11 @@ define_messages! {
         ADD_PROPERTY = "bases.properties.add";
         FILTER_EMPTY = "bases.filter.empty";
         GROUP_BY = "bases.group.by";
+        GROUP_PROPERTY = "bases.group.property";
         GROUP_NONE = "bases.group.none";
+        GROUP_LIMIT = "bases.group.limit";
+        GROUP_LIMIT_NONE = "bases.group.limit_none";
+        GROUP_CYCLE_HINT = "bases.group.cycle_hint";
         GROUP_READ_ONLY = "bases.group.read_only";
         SEARCH_HINT = "bases.search.hint";
 

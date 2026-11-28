@@ -22,6 +22,16 @@
 //! flow style（`- {type: table, ...}`）视图不在写回范围：替换会产出块式文本，
 //! 由 [`verify_round_trip`] 门禁拒绝（不静默写坏），删除则直接报错。
 //!
+//! # 视图文档级写回（M4 视图管理 / 视图配置）
+//!
+//! [`ViewDocChange`] + [`plan_view_doc_change`] 覆盖 `views` 数组本身（`Add` / `Duplicate` /
+//! `Remove`）与视图配置字段（`Rename` / `SetType` / `SetGroupBy` / `SetSummaries` / `SetLimit`），
+//! 仍是**目标字段最小文本区间替换**：字段存在替换 `*_full`、缺失在 `view.span.end` 插入、
+//! 空值整行删除、增删复制按 `BaseView::item_span` 整段操作；其余字节（注释 / 引号 / 未知字段 /
+//! 兄弟视图）逐字节保留。flow-style 视图（`- {`）的结构性操作与字段插入/删除明确报错，
+//! 不静默写坏。门禁 [`verify_view_doc_round_trip`] 校验区间外字节、重新解析、视图数量与
+//! 目标视图语义。
+//!
 //! # 并发与门禁
 //!
 //! `body_seq` 乐观校验、冲突后重算区间与重试上限、冲突提示由**调用方**负责（§3.7 目标 2 的
@@ -30,9 +40,11 @@
 //! 该门禁与 §3.7 目标 2（单元格 → 目标笔记 frontmatter）形态相同，差异只在写入目标，
 //! 因此本模块的 span 语义与门禁可直接复用到目标 2。
 
+use std::collections::BTreeMap;
+
 use crate::config::{
-    parse_base_config, BaseConfig, BaseView, ByteSpan, ConfigWarning, FilterNode, SortSpec,
-    MAX_CONFIG_LIST_LEN, MAX_YAML_DEPTH,
+    parse_base_config, BaseConfig, BaseView, ByteSpan, ConfigWarning, FilterNode, GroupBy,
+    SortSpec, ViewType, MAX_CONFIG_LIST_LEN, MAX_CONFIG_STRING_BYTES, MAX_YAML_DEPTH,
 };
 use thiserror::Error;
 
@@ -135,7 +147,7 @@ pub fn plan_view_change(
                 ));
             }
             if matches!(change, ViewChange::Filters(None)) {
-                deletion_edit(source, full)?
+                deletion_edit(source, full, change.key())?
             } else {
                 TextEdit {
                     span: full,
@@ -280,6 +292,393 @@ pub fn verify_round_trip(
     Ok(())
 }
 
+// ==================== 视图文档级写回（M4 视图管理 / 视图配置） ====================
+
+/// 视图文档级写回意图（M4 视图管理 + 视图配置 UI，ADR 0027 §6.3-D / §3.9）。
+///
+/// 与 [`ViewChange`] 的分工：`ViewChange` 只改**当前视图**的 `sort` / `filters` / `order`；
+/// 本枚举覆盖 `views` 数组本身（增删复制）与视图配置字段（`type` / `name` / `groupBy` /
+/// `summaries` / `limit`）。所有变体都走目标字段最小文本区间替换：只改目标区间，其余字节
+/// （注释 / 引号 / 未知字段 / 兄弟视图）逐字节保留。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewDocChange {
+    /// 追加一个新视图（`views` 末尾；无 `views` 键时新建 `views:` 段）。
+    Add {
+        /// 视图名（`None` = 不写 `name`）。
+        name: Option<String>,
+        /// 视图类型（`table` / `cards` / `list` / `kanban` 等）。
+        view_type: ViewType,
+        /// 分组配置（`None` = 不写 `groupBy`）。
+        group_by: Option<GroupBy>,
+    },
+    /// 复制第 `index` 个视图（复制原文追加，保留格式 / 未知字段，不重新序列化）。
+    Duplicate {
+        /// 源视图下标。
+        index: usize,
+    },
+    /// 删除第 `index` 个视图（含行尾换行，不留空行；删到 0 个时把 `views` 值写成 `[]`）。
+    Remove {
+        /// 目标视图下标。
+        index: usize,
+    },
+    /// 重命名第 `index` 个视图（YAML 安全引号）。
+    Rename {
+        /// 目标视图下标。
+        index: usize,
+        /// 新视图名。
+        name: String,
+    },
+    /// 设置第 `index` 个视图的 `type`。
+    SetType {
+        /// 目标视图下标。
+        index: usize,
+        /// 新视图类型。
+        view_type: ViewType,
+    },
+    /// 设置 / 删除第 `index` 个视图的 `groupBy`（`None` = 删除该字段）。
+    SetGroupBy {
+        /// 目标视图下标。
+        index: usize,
+        /// 新分组配置。
+        group_by: Option<GroupBy>,
+    },
+    /// 设置 / 删除第 `index` 个视图的 `summaries`（空 map = 删除该字段）。
+    SetSummaries {
+        /// 目标视图下标。
+        index: usize,
+        /// 属性 → 汇总表达式。
+        summaries: BTreeMap<String, String>,
+    },
+    /// 设置 / 删除第 `index` 个视图的 `limit`（`None` = 删除该字段）。
+    SetLimit {
+        /// 目标视图下标。
+        index: usize,
+        /// 行数上限。
+        limit: Option<usize>,
+    },
+}
+
+impl ViewDocChange {
+    /// 目标字段的 YAML 键名（错误信息 / 门禁提示用）。
+    const fn key(&self) -> &'static str {
+        match self {
+            Self::Add { .. } | Self::Duplicate { .. } | Self::Remove { .. } => "views",
+            Self::Rename { .. } => "name",
+            Self::SetType { .. } => "type",
+            Self::SetGroupBy { .. } => "groupBy",
+            Self::SetSummaries { .. } => "summaries",
+            Self::SetLimit { .. } => "limit",
+        }
+    }
+
+    /// 目标视图下标（`Add` 没有目标）。
+    const fn target_index(&self) -> Option<usize> {
+        match self {
+            Self::Add { .. } => None,
+            Self::Duplicate { index }
+            | Self::Remove { index }
+            | Self::Rename { index, .. }
+            | Self::SetType { index, .. }
+            | Self::SetGroupBy { index, .. }
+            | Self::SetSummaries { index, .. }
+            | Self::SetLimit { index, .. } => Some(*index),
+        }
+    }
+}
+
+/// 单个视图字段的写回意图（[`ViewDocChange`] 字段型变体的内部表示）。
+enum DocField<'a> {
+    /// `name`。
+    Name(&'a str),
+    /// `type`。
+    Type(&'a ViewType),
+    /// `groupBy`（`None` = 删除）。
+    GroupBy(Option<&'a GroupBy>),
+    /// `summaries`（空 map = 删除）。
+    Summaries(&'a BTreeMap<String, String>),
+    /// `limit`（`None` = 删除）。
+    Limit(Option<usize>),
+}
+
+impl DocField<'_> {
+    /// 字段的 YAML 键名。
+    const fn key(&self) -> &'static str {
+        match self {
+            Self::Name(_) => "name",
+            Self::Type(_) => "type",
+            Self::GroupBy(_) => "groupBy",
+            Self::Summaries(_) => "summaries",
+            Self::Limit(_) => "limit",
+        }
+    }
+
+    /// 是否删除字段（空值：`groupBy: None` / 空 `summaries` / `limit: None`）。
+    fn is_deletion(&self) -> bool {
+        match self {
+            Self::GroupBy(group_by) => group_by.is_none(),
+            Self::Summaries(summaries) => summaries.is_empty(),
+            Self::Limit(limit) => limit.is_none(),
+            Self::Name(_) | Self::Type(_) => false,
+        }
+    }
+
+    /// 是否以块式 mapping 序列化（flow-style 视图里无法安全写回）。
+    const fn is_block_mapping(&self) -> bool {
+        matches!(self, Self::GroupBy(Some(_)) | Self::Summaries(_))
+    }
+
+    /// 字段整段区间（key 起点 → 值终点；字段缺失为 `None`）。
+    fn full_span(&self, view: &BaseView) -> Option<ByteSpan> {
+        match self {
+            Self::Name(_) => view.field_spans.name_full,
+            Self::Type(_) => view.field_spans.type_full,
+            Self::GroupBy(_) => view.field_spans.group_by_full,
+            Self::Summaries(_) => view.field_spans.summaries_full,
+            Self::Limit(_) => view.field_spans.limit_full,
+        }
+    }
+}
+
+/// 计算一次视图文档级写回计划（纯文本，不落盘）。
+///
+/// 语义（ADR 0027 §3.7 目标 1 / §6.3-B）：
+/// - **字段型**（`Rename` / `SetType` / `SetGroupBy` / `SetSummaries` / `SetLimit`）：
+///   字段存在时替换 `*_full` 区间；缺失时在 `view.span.end` 插入 `\n{indent}key: ...`；
+///   空值（`groupBy: None` / 空 `summaries` / `limit: None`）删除整行，字段本来缺失时空编辑；
+/// - **`Add`**：`views` 非空时在最后一项 `item_span.end` 追加序列化块（沿用 `- ` 前缀与缩进）；
+///   无 `views` 键时在 `config.span.end` 追加 `views:` 段；源码已有空 `views:` 键时明确报错；
+/// - **`Duplicate`**：复制 `source[item_span]` 原文追加（保留格式 / 未知字段）；
+/// - **`Remove`**：删除 `item_span`（含行尾换行，不留空行）；删到 0 个时把 `views` 值写成 `[]`。
+///
+/// flow-style 视图（`- {`）的结构性操作与字段插入/删除明确报错（不静默写坏）；标量字段替换
+/// （`name` / `type` / `limit`）在 flow-style 视图内仍安全，允许写回。
+///
+/// # Errors
+/// 视图下标越界；span 与 `source` 不一致（越界 / 非 UTF-8 字符边界 / 起点晚于终点 / 字段区间
+/// 不在视图区间内 / 视图项区间未覆盖视图内容）；flow-style 视图的结构性操作；序列化超出资源
+/// 上限时返回 [`WriteBackError`]。
+pub fn plan_view_doc_change(
+    config: &BaseConfig,
+    change: &ViewDocChange,
+    source: &str,
+) -> Result<WriteBackPlan, WriteBackError> {
+    let edit = match change {
+        ViewDocChange::Add {
+            name,
+            view_type,
+            group_by,
+        } => plan_add_view(
+            config,
+            name.as_deref(),
+            view_type,
+            group_by.as_ref(),
+            source,
+        )?,
+        ViewDocChange::Duplicate { index } => plan_duplicate_view(config, *index, source)?,
+        ViewDocChange::Remove { index } => plan_remove_view(config, *index, source)?,
+        ViewDocChange::Rename { index, name } => {
+            plan_doc_field(config, *index, &DocField::Name(name), source)?
+        }
+        ViewDocChange::SetType { index, view_type } => {
+            plan_doc_field(config, *index, &DocField::Type(view_type), source)?
+        }
+        ViewDocChange::SetGroupBy { index, group_by } => plan_doc_field(
+            config,
+            *index,
+            &DocField::GroupBy(group_by.as_ref()),
+            source,
+        )?,
+        ViewDocChange::SetSummaries { index, summaries } => {
+            plan_doc_field(config, *index, &DocField::Summaries(summaries), source)?
+        }
+        ViewDocChange::SetLimit { index, limit } => {
+            plan_doc_field(config, *index, &DocField::Limit(*limit), source)?
+        }
+    };
+    Ok(WriteBackPlan {
+        edit,
+        warnings: Vec::new(),
+    })
+}
+
+/// 视图文档级写回门禁：`after` 必须是 `before` 施加 `edit` 后的结果，且视图结构 / 目标字段
+/// 语义等于 `expected`。
+///
+/// 校验项（与 [`verify_round_trip`] 同一口径，ADR 0027 §3.7 / §6.3-B 边界 3）：
+/// 1. 编辑区间**之外**的字节逐字节一致（长度 + 前缀 + 后缀）；
+/// 2. `after` 能重新解析（写回后 YAML 仍合法）；
+/// 3. 视图数量等于预期（`Add` / `Duplicate` +1，`Remove` -1，其余不变）；
+/// 4. 目标视图 / 追加项的语义等于预期（`ViewType` / `name` / `groupBy` / `summaries` /
+///    `limit`；`FilterNode` 的 span 不参与比较；`Remove` 校验剩余视图逐项语义不变）。
+///
+/// # Errors
+/// 上述任一项不满足、或 `edit.span` 在 `before` 上非法时返回带说明的 [`WriteBackError`]。
+pub fn verify_view_doc_round_trip(
+    before: &str,
+    after: &str,
+    edit: &TextEdit,
+    expected: &ViewDocChange,
+) -> Result<(), WriteBackError> {
+    validate_span(before, edit.span, "编辑区间")?;
+
+    let expected_len = before.len() - edit.span.len() + edit.replacement.len();
+    if after.len() != expected_len {
+        return Err(WriteBackError::new(
+            format!(
+                "写回后正文 {} 字节，与预期 {expected_len} 字节不符（编辑区间外字节被改动）",
+                after.len()
+            ),
+            Some(edit.span),
+        ));
+    }
+    let tail = edit.span.start + edit.replacement.len();
+    if before.as_bytes()[..edit.span.start] != after.as_bytes()[..edit.span.start] {
+        return Err(WriteBackError::new(
+            "写回改动了编辑区间之前的字节",
+            Some(edit.span),
+        ));
+    }
+    if before.as_bytes()[edit.span.end..] != after.as_bytes()[tail..] {
+        return Err(WriteBackError::new(
+            "写回改动了编辑区间之后的字节",
+            Some(edit.span),
+        ));
+    }
+
+    let before_config = parse_base_config(before).map_err(|error| {
+        WriteBackError::new(
+            format!("写回前正文无法解析：{error}"),
+            error.span.or(Some(edit.span)),
+        )
+    })?;
+    let after_config = parse_base_config(after).map_err(|error| {
+        WriteBackError::new(
+            format!("写回后正文无法重新解析：{error}"),
+            error.span.or(Some(edit.span)),
+        )
+    })?;
+    let before_views = &before_config.config.views;
+    let after_views = &after_config.config.views;
+
+    let expected_count = match expected {
+        ViewDocChange::Add { .. } | ViewDocChange::Duplicate { .. } => {
+            before_views.len().saturating_add(1)
+        }
+        ViewDocChange::Remove { .. } => before_views.len().saturating_sub(1),
+        _ => before_views.len(),
+    };
+    if after_views.len() != expected_count {
+        return Err(WriteBackError::new(
+            format!(
+                "写回后视图数量 {}，与预期 {expected_count} 个不符",
+                after_views.len()
+            ),
+            Some(edit.span),
+        ));
+    }
+
+    match expected {
+        ViewDocChange::Add {
+            name,
+            view_type,
+            group_by,
+        } => {
+            let appended = after_views
+                .last()
+                .ok_or_else(|| WriteBackError::new("写回后缺少追加的视图", Some(edit.span)))?;
+            let matches_expected = appended.view_type == *view_type
+                && appended.name.as_deref() == name.as_deref()
+                && appended.group_by.as_ref() == group_by.as_ref()
+                && appended.limit.is_none()
+                && appended.summaries.is_empty()
+                && appended.order.is_empty()
+                && appended.sort.is_empty()
+                && appended.group_order.is_empty()
+                && appended.filters.is_none();
+            if !matches_expected {
+                return Err(WriteBackError::new(
+                    format!("写回后追加的视图语义与预期不一致：{appended:?}"),
+                    Some(edit.span),
+                ));
+            }
+        }
+        ViewDocChange::Duplicate { index } => {
+            let source_view = before_views.get(*index).ok_or_else(|| {
+                WriteBackError::new(format!("写回前缺少 views[{index}]"), Some(edit.span))
+            })?;
+            let appended = after_views
+                .last()
+                .ok_or_else(|| WriteBackError::new("写回后缺少复制的视图", Some(edit.span)))?;
+            if !same_view_semantics(source_view, appended) {
+                return Err(WriteBackError::new(
+                    format!("写回后追加的视图与 views[{index}] 语义不一致"),
+                    Some(edit.span),
+                ));
+            }
+        }
+        ViewDocChange::Remove { index } => {
+            let mut remaining = before_views
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| position != index)
+                .map(|(_, view)| view);
+            for (position, actual) in after_views.iter().enumerate() {
+                let Some(expect) = remaining.next() else {
+                    return Err(WriteBackError::new(
+                        format!("写回后多出 views[{position}]"),
+                        Some(edit.span),
+                    ));
+                };
+                if !same_view_semantics(expect, actual) {
+                    return Err(WriteBackError::new(
+                        format!("写回后 views[{position}] 语义与预期不一致"),
+                        Some(edit.span),
+                    ));
+                }
+            }
+            if remaining.next().is_some() {
+                return Err(WriteBackError::new(
+                    "写回后缺少视图（数量与预期不符）",
+                    Some(edit.span),
+                ));
+            }
+        }
+        _ => {
+            let index = expected.target_index().ok_or_else(|| {
+                WriteBackError::new("字段型写回意图缺少目标视图下标", Some(edit.span))
+            })?;
+            let before_view = before_views.get(index).ok_or_else(|| {
+                WriteBackError::new(format!("写回前缺少 views[{index}]"), Some(edit.span))
+            })?;
+            let after_view = after_views.get(index).ok_or_else(|| {
+                WriteBackError::new(format!("写回后缺少 views[{index}]"), Some(edit.span))
+            })?;
+            let mut expected_view = before_view.clone();
+            match expected {
+                ViewDocChange::Rename { name, .. } => expected_view.name = Some(name.clone()),
+                ViewDocChange::SetType { view_type, .. } => {
+                    expected_view.view_type = view_type.clone();
+                }
+                ViewDocChange::SetGroupBy { group_by, .. } => {
+                    expected_view.group_by = group_by.clone();
+                }
+                ViewDocChange::SetSummaries { summaries, .. } => {
+                    expected_view.summaries = summaries.clone();
+                }
+                ViewDocChange::SetLimit { limit, .. } => expected_view.limit = *limit,
+                _ => {}
+            }
+            if !same_view_semantics(&expected_view, after_view) {
+                return Err(WriteBackError::new(
+                    format!("写回后 views[{index}].{} 语义与预期不一致", expected.key()),
+                    Some(edit.span),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ==================== 内部：区间校验与定位 ====================
 
 /// 校验区间在 `source` 上可安全切片（顺序 / 越界 / UTF-8 字符边界）。
@@ -346,7 +745,7 @@ fn same_filter_semantics(left: &FilterNode, right: &FilterNode) -> bool {
 /// `filters` 整行删除：区间扩到行首缩进与行尾换行（含 `\r\n`）。
 ///
 /// 行尾若是注释则不吞注释（保留字节），只删到注释前的空白；这样既不留空行也不丢注释。
-fn deletion_edit(source: &str, full: ByteSpan) -> Result<TextEdit, WriteBackError> {
+fn deletion_edit(source: &str, full: ByteSpan, field: &str) -> Result<TextEdit, WriteBackError> {
     let bytes = source.as_bytes();
     let mut start = full.start;
     while start > 0 && bytes[start - 1] == b' ' {
@@ -354,7 +753,7 @@ fn deletion_edit(source: &str, full: ByteSpan) -> Result<TextEdit, WriteBackErro
     }
     if start > 0 && bytes[start - 1] != b'\n' {
         return Err(WriteBackError::new(
-            "filters 字段不在独立行（行首存在其它内容），无法安全整行删除",
+            format!("{field} 字段不在独立行（行首存在其它内容），无法安全整行删除"),
             Some(full),
         ));
     }
@@ -565,16 +964,435 @@ fn quote_double(value: &str) -> String {
     out
 }
 
+// ==================== 内部：视图文档级写回 ====================
+
+/// 取视图（越界报错）。
+fn get_view(config: &BaseConfig, index: usize) -> Result<&BaseView, WriteBackError> {
+    config.views.get(index).ok_or_else(|| {
+        WriteBackError::new(
+            format!("视图下标越界：{index}（共 {} 个视图）", config.views.len()),
+            None,
+        )
+    })
+}
+
+/// 结构性操作的目标视图：校验视图 / 视图项区间，并拒绝 flow-style 列表项。
+fn structural_view<'a>(
+    config: &'a BaseConfig,
+    index: usize,
+    source: &str,
+) -> Result<&'a BaseView, WriteBackError> {
+    let view = get_view(config, index)?;
+    validate_span(source, view.span, "视图内容区间")?;
+    validate_item_span(source, view)?;
+    item_prefix(source, view)?;
+    if is_flow_style_view(source, view) {
+        return Err(WriteBackError::new(
+            "flow-style 视图（`- {`）不支持视图增删 / 复制，请编辑源码",
+            Some(view.item_span),
+        ));
+    }
+    Ok(view)
+}
+
+/// 视图项区间必须完整覆盖视图 mapping 内容（`view.span`），且在源码内 / 字符边界。
+fn validate_item_span(source: &str, view: &BaseView) -> Result<(), WriteBackError> {
+    validate_span(source, view.item_span, "视图项区间")?;
+    if view.item_span.start > view.span.start || view.item_span.end < view.span.end {
+        return Err(WriteBackError::new(
+            format!(
+                "视图项区间 {:?} 未覆盖视图内容区间 {:?}",
+                view.item_span, view.span
+            ),
+            Some(view.item_span),
+        ));
+    }
+    Ok(())
+}
+
+/// 视图项的 `- ` 前缀（含行首缩进）；不是块式列表项时明确报错。
+fn item_prefix<'a>(source: &'a str, view: &BaseView) -> Result<&'a str, WriteBackError> {
+    let prefix = source
+        .get(view.item_span.start..view.span.start)
+        .ok_or_else(|| {
+            WriteBackError::new(
+                "视图项前缀无法切片（非 UTF-8 字符边界）",
+                Some(view.item_span),
+            )
+        })?;
+    let trimmed = prefix.trim_start();
+    let Some(rest) = trimmed.strip_prefix('-') else {
+        return Err(WriteBackError::new(
+            "视图项不是块式列表项（未找到 `- ` 前缀），无法执行视图结构编辑",
+            Some(view.item_span),
+        ));
+    };
+    if !rest.chars().next().is_none_or(char::is_whitespace) {
+        return Err(WriteBackError::new(
+            "视图项不是块式列表项（`-` 后缺少空白），无法执行视图结构编辑",
+            Some(view.item_span),
+        ));
+    }
+    Ok(prefix)
+}
+
+/// 视图 mapping 是否为 flow style（`- {`）：首个 key 之前（忽略空白）紧邻 `{`。
+fn is_flow_style_view(source: &str, view: &BaseView) -> bool {
+    let mut index = view.span.start;
+    while index > 0 {
+        index -= 1;
+        match source.as_bytes()[index] {
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            b'{' => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 追加视图：`views` 非空时在最后一项 `item_span.end` 追加；无 `views` 键时新建 `views:` 段。
+fn plan_add_view(
+    config: &BaseConfig,
+    name: Option<&str>,
+    view_type: &ViewType,
+    group_by: Option<&GroupBy>,
+    source: &str,
+) -> Result<TextEdit, WriteBackError> {
+    if !config.views.is_empty() {
+        let last_index = config.views.len() - 1;
+        let last = structural_view(config, last_index, source)?;
+        let prefix = item_prefix(source, last)?;
+        let block = serialize_new_view(prefix, last.indent, name, view_type, group_by)?;
+        let at = last.item_span.end;
+        let mut replacement = String::new();
+        if at > 0 && !source[..at].ends_with('\n') {
+            replacement.push('\n');
+        }
+        replacement.push_str(&block);
+        replacement.push('\n');
+        return Ok(TextEdit {
+            span: ByteSpan::new(at, at),
+            replacement,
+        });
+    }
+
+    // views 键不存在：在顶层 mapping 末尾追加 `views:` 段。
+    if let Some(full) = config.views_full {
+        return Err(WriteBackError::new(
+            "源码已有 `views` 键但列表为空（如 `views: []`），不自动追加；请先删除该键或补齐列表",
+            Some(full),
+        ));
+    }
+    // 追加到 `config.span.end` 所在行的换行之后：行尾注释留在原行，追加段从行首开始。
+    let at = line_end_inclusive(source, config.span.end);
+    validate_span(source, ByteSpan::new(at, at), "配置内容区间终点")?;
+    let top_indent = config.indent;
+    let item_indent = top_indent + 4;
+    let item_prefix = format!("{}{}- ", " ".repeat(top_indent), "  ");
+    let block = serialize_new_view(&item_prefix, item_indent, name, view_type, group_by)?;
+    let mut replacement = String::new();
+    if at > 0 && !source[..at].ends_with('\n') {
+        replacement.push('\n');
+    }
+    replacement.push_str(&" ".repeat(top_indent));
+    replacement.push_str("views:\n");
+    replacement.push_str(&block);
+    replacement.push('\n');
+    Ok(TextEdit {
+        span: ByteSpan::new(at, at),
+        replacement,
+    })
+}
+
+/// 复制视图：复制 `source[item_span]` 原文追加到 `views` 末尾（保留格式 / 未知字段）。
+fn plan_duplicate_view(
+    config: &BaseConfig,
+    index: usize,
+    source: &str,
+) -> Result<TextEdit, WriteBackError> {
+    let source_view = structural_view(config, index, source)?;
+    let last_index = config
+        .views
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| WriteBackError::new("views 为空，无法复制视图", None))?;
+    let last = structural_view(config, last_index, source)?;
+    let copy = source
+        .get(source_view.item_span.start..source_view.item_span.end)
+        .ok_or_else(|| {
+            WriteBackError::new(
+                "视图项区间无法切片（非 UTF-8 字符边界）",
+                Some(source_view.item_span),
+            )
+        })?;
+    let at = last.item_span.end;
+    let mut replacement = String::new();
+    if at > 0 && !source[..at].ends_with('\n') {
+        replacement.push('\n');
+    }
+    replacement.push_str(copy);
+    Ok(TextEdit {
+        span: ByteSpan::new(at, at),
+        replacement,
+    })
+}
+
+/// 删除视图：删除 `item_span`（含行尾换行，不留空行）；删到 0 个时把 `views` 值写成 `[]`。
+fn plan_remove_view(
+    config: &BaseConfig,
+    index: usize,
+    source: &str,
+) -> Result<TextEdit, WriteBackError> {
+    let view = structural_view(config, index, source)?;
+    if config.views.len() > 1 {
+        return Ok(TextEdit {
+            span: view.item_span,
+            replacement: String::new(),
+        });
+    }
+    // 只剩一个视图：直接删 item 会留下空 `views:`（YAML null，无法重新解析），
+    // 因此把整个 `views` 值替换成空列表。
+    let full = config.views_full.ok_or_else(|| {
+        WriteBackError::new(
+            "缺少 `views` 字段整段区间，无法把视图删到 0 个",
+            Some(view.item_span),
+        )
+    })?;
+    validate_span(source, full, "views 字段整段区间")?;
+    if full.start > view.item_span.start || full.end < view.span.end {
+        return Err(WriteBackError::new(
+            format!(
+                "`views` 字段区间 {full:?} 未覆盖视图项区间 {:?}",
+                view.item_span
+            ),
+            Some(full),
+        ));
+    }
+    Ok(TextEdit {
+        span: full,
+        replacement: "views: []".to_owned(),
+    })
+}
+
+/// 字段型写回：存在替换 `*_full`；缺失插入 `\n{indent}key: ...`；空值整行删除。
+fn plan_doc_field(
+    config: &BaseConfig,
+    index: usize,
+    field: &DocField<'_>,
+    source: &str,
+) -> Result<TextEdit, WriteBackError> {
+    let view = get_view(config, index)?;
+    validate_span(source, view.span, "视图内容区间")?;
+    let flow = is_flow_style_view(source, view);
+
+    let Some(full) = field.full_span(view) else {
+        if field.is_deletion() {
+            // 字段本来就不存在：幂等空编辑（不产生 diff）。
+            let at = ByteSpan::new(view.span.end, view.span.end);
+            return Ok(TextEdit {
+                span: at,
+                replacement: String::new(),
+            });
+        }
+        if flow {
+            return Err(WriteBackError::new(
+                format!(
+                    "flow-style 视图（`- {{`）不支持插入 `{}` 字段，请编辑源码",
+                    field.key()
+                ),
+                Some(view.span),
+            ));
+        }
+        let at = ByteSpan::new(view.span.end, view.span.end);
+        let replacement = format!(
+            "\n{}{}",
+            " ".repeat(view.indent),
+            serialize_doc_field(view.indent, field)?
+        );
+        return Ok(TextEdit {
+            span: at,
+            replacement,
+        });
+    };
+
+    validate_span(source, full, "字段整段区间")?;
+    if full.start < view.span.start || full.end > view.span.end {
+        return Err(WriteBackError::new(
+            format!(
+                "{} 字段区间 {full:?} 不在视图内容区间 {:?} 内",
+                field.key(),
+                view.span
+            ),
+            Some(full),
+        ));
+    }
+    if field.is_deletion() {
+        if flow {
+            return Err(WriteBackError::new(
+                format!(
+                    "flow-style 视图（`- {{`）不支持删除 `{}` 字段，请编辑源码",
+                    field.key()
+                ),
+                Some(full),
+            ));
+        }
+        return deletion_edit(source, full, field.key());
+    }
+    if flow && field.is_block_mapping() {
+        return Err(WriteBackError::new(
+            format!(
+                "flow-style 视图（`- {{`）不支持写回块式 `{}` 字段，请编辑源码",
+                field.key()
+            ),
+            Some(full),
+        ));
+    }
+    Ok(TextEdit {
+        span: full,
+        replacement: serialize_doc_field(view.indent, field)?,
+    })
+}
+
+/// 序列化字段正文：**首行不带缩进**（区间起点是 key 本身，行首缩进在区间外、逐字节保留），
+/// 后续行使用 `indent + 2` 的**绝对**缩进。
+fn serialize_doc_field(indent: usize, field: &DocField<'_>) -> Result<String, WriteBackError> {
+    match field {
+        DocField::Name(name) => {
+            check_string("views[].name", name)?;
+            Ok(format!("name: {}", quote_scalar(name)))
+        }
+        DocField::Type(view_type) => Ok(format!("type: {}", quote_scalar(view_type.as_str()))),
+        DocField::GroupBy(Some(group_by)) => serialize_group_by(indent, group_by),
+        DocField::GroupBy(None) => Err(WriteBackError::new(
+            "删除 groupBy 走整行删除，不参与序列化",
+            None,
+        )),
+        DocField::Summaries(summaries) => serialize_summaries(indent, summaries),
+        DocField::Limit(Some(limit)) => Ok(format!("limit: {limit}")),
+        DocField::Limit(None) => Err(WriteBackError::new(
+            "删除 limit 走整行删除，不参与序列化",
+            None,
+        )),
+    }
+}
+
+/// `groupBy:` 块（property 必填、direction 显式写出，保证 round-trip 语义确定）。
+fn serialize_group_by(indent: usize, group_by: &GroupBy) -> Result<String, WriteBackError> {
+    check_string("views[].groupBy.property", &group_by.property)?;
+    let mut out = String::from("groupBy:");
+    out.push('\n');
+    out.push_str(&" ".repeat(indent + 2));
+    out.push_str("property: ");
+    out.push_str(&quote_scalar(&group_by.property));
+    out.push('\n');
+    out.push_str(&" ".repeat(indent + 2));
+    out.push_str("direction: ");
+    out.push_str(group_by.direction.as_str());
+    Ok(out)
+}
+
+/// `summaries:` 块（属性 → 汇总表达式；空 map 由调用方走整行删除）。
+fn serialize_summaries(
+    indent: usize,
+    summaries: &BTreeMap<String, String>,
+) -> Result<String, WriteBackError> {
+    if summaries.len() > MAX_CONFIG_LIST_LEN {
+        return Err(WriteBackError::new(
+            format!("summaries 超过 {MAX_CONFIG_LIST_LEN} 项上限"),
+            None,
+        ));
+    }
+    let mut out = String::from("summaries:");
+    for (property, expression) in summaries {
+        check_string("views[].summaries 属性", property)?;
+        check_string("views[].summaries 表达式", expression)?;
+        out.push('\n');
+        out.push_str(&" ".repeat(indent + 2));
+        out.push_str(&quote_scalar(property));
+        out.push_str(": ");
+        out.push_str(&quote_scalar(expression));
+    }
+    Ok(out)
+}
+
+/// 新视图的序列化块：首行带列表项前缀（`  - `），后续字段用 `indent` 绝对缩进。
+fn serialize_new_view(
+    prefix: &str,
+    indent: usize,
+    name: Option<&str>,
+    view_type: &ViewType,
+    group_by: Option<&GroupBy>,
+) -> Result<String, WriteBackError> {
+    if let Some(name) = name {
+        check_string("views[].name", name)?;
+    }
+    let mut out = String::with_capacity(prefix.len() + 32);
+    out.push_str(prefix);
+    out.push_str("type: ");
+    out.push_str(&quote_scalar(view_type.as_str()));
+    if let Some(name) = name {
+        out.push('\n');
+        out.push_str(&" ".repeat(indent));
+        out.push_str("name: ");
+        out.push_str(&quote_scalar(name));
+    }
+    if let Some(group_by) = group_by {
+        out.push('\n');
+        out.push_str(&" ".repeat(indent));
+        out.push_str(&serialize_group_by(indent, group_by)?);
+    }
+    Ok(out)
+}
+
+/// 包含 `position` 那一行的换行符之后（无换行时取 `source.len()`）。
+fn line_end_inclusive(source: &str, position: usize) -> usize {
+    let position = position.min(source.len());
+    source
+        .get(position..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(source.len(), |offset| position + offset + 1)
+}
+
+/// 配置字符串资源上限（与 `config` 解析一致）。
+fn check_string(what: &str, value: &str) -> Result<(), WriteBackError> {
+    if value.len() > MAX_CONFIG_STRING_BYTES {
+        return Err(WriteBackError::new(
+            format!("{what} 超过 {MAX_CONFIG_STRING_BYTES} 字节上限"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// 视图**语义**相等（忽略源码 span；`FilterNode` 的 span 只用于警告定位）。
+fn same_view_semantics(left: &BaseView, right: &BaseView) -> bool {
+    left.view_type == right.view_type
+        && left.name == right.name
+        && left.limit == right.limit
+        && left.group_by == right.group_by
+        && left.group_order == right.group_order
+        && left.order == right.order
+        && left.sort == right.sort
+        && left.summaries == right.summaries
+        && match (&left.filters, &right.filters) {
+            (None, None) => true,
+            (Some(left), Some(right)) => same_filter_semantics(left, right),
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TextEdit;
     use super::{
-        apply_edit, plan_view_change, same_filter_semantics, verify_round_trip, ViewChange,
-        WriteBackError,
+        apply_edit, plan_view_change, plan_view_doc_change, same_filter_semantics,
+        verify_round_trip, verify_view_doc_round_trip, ViewChange, ViewDocChange, WriteBackError,
     };
     use crate::config::{
-        parse_base_config, BaseConfig, ByteSpan, FilterNode, SortDirection, SortSpec,
+        parse_base_config, BaseConfig, ByteSpan, FilterNode, GroupBy, SortDirection, SortSpec,
+        ViewType,
     };
+    use std::collections::BTreeMap;
 
     fn fixture(name: &str) -> String {
         let path = format!("{}/../../spec/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -1124,6 +1942,663 @@ mod tests {
         assert_eq!(reparsed.views[0].sort, specs);
         assert_eq!(reparsed.views[0].order, config.views[0].order);
         verify_round_trip(&source, &after, &plan.edit, &change).expect("fixture round-trip 门禁");
+    }
+
+    // ==================== 视图文档级写回（M4） ====================
+
+    fn group_by(property: &str, direction: SortDirection) -> GroupBy {
+        GroupBy {
+            property: property.to_owned(),
+            direction,
+        }
+    }
+
+    fn summaries(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// 计算计划 → 施加编辑（断言区间外字节一致）→ 过门禁，返回写回后的正文。
+    fn apply_and_verify_doc(source: &str, change: &ViewDocChange) -> String {
+        let config = parse(source);
+        let plan = plan_view_doc_change(&config, change, source).expect("写回计划");
+        let after = apply_and_check_bytes(source, &plan.edit);
+        verify_view_doc_round_trip(source, &after, &plan.edit, change).expect("round-trip 门禁");
+        after
+    }
+
+    #[test]
+    fn add_view_appends_block_item_after_last_view() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: First\n",
+            "  - type: cards\n",
+            "    name: Second\n",
+            "    limit: 5\n",
+        );
+        let change = ViewDocChange::Add {
+            name: Some("Third".to_owned()),
+            view_type: ViewType::List,
+            group_by: Some(group_by("note.status", SortDirection::Desc)),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    name: First\n",
+                "  - type: cards\n",
+                "    name: Second\n",
+                "    limit: 5\n",
+                "  - type: list\n",
+                "    name: Third\n",
+                "    groupBy:\n",
+                "      property: note.status\n",
+                "      direction: DESC\n",
+            )
+        );
+        let reparsed = parse(&after);
+        assert_eq!(reparsed.views.len(), 3);
+        assert_eq!(reparsed.views[2].view_type, ViewType::List);
+        assert_eq!(reparsed.views[2].name.as_deref(), Some("Third"));
+        let group = reparsed.views[2].group_by.as_ref().expect("groupBy");
+        assert_eq!(group.property, "note.status");
+        assert_eq!(group.direction, SortDirection::Desc);
+    }
+
+    #[test]
+    fn add_view_to_empty_source_creates_views_key() {
+        let change = ViewDocChange::Add {
+            name: None,
+            view_type: ViewType::Table,
+            group_by: None,
+        };
+        let after = apply_and_verify_doc("", &change);
+        assert_eq!(after, "views:\n  - type: table\n");
+        assert_eq!(parse(&after).views.len(), 1);
+    }
+
+    #[test]
+    fn add_view_after_other_top_level_keys() {
+        let source = "filters: 'note.price > 10'\n";
+        let change = ViewDocChange::Add {
+            name: Some("New".to_owned()),
+            view_type: ViewType::Table,
+            group_by: None,
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            "filters: 'note.price > 10'\nviews:\n  - type: table\n    name: New\n"
+        );
+        let reparsed = parse(&after);
+        assert_eq!(reparsed.views.len(), 1);
+        assert!(reparsed.filters.is_some(), "其它顶层字段必须保留");
+    }
+
+    #[test]
+    fn add_view_rejects_existing_empty_views_key() {
+        let source = "views: []\n";
+        let config = parse(source);
+        let change = ViewDocChange::Add {
+            name: None,
+            view_type: ViewType::Table,
+            group_by: None,
+        };
+        let error =
+            plan_view_doc_change(&config, &change, source).expect_err("空 views 键必须报错");
+        assert!(error.message.contains("views"), "{}", error.message);
+        assert!(error.span.is_some(), "错误必须带 span");
+    }
+
+    #[test]
+    fn add_view_rejects_flow_style_last_item() {
+        let source = "views:\n  - {type: table, name: A}\n";
+        let config = parse(source);
+        let change = ViewDocChange::Add {
+            name: None,
+            view_type: ViewType::Cards,
+            group_by: None,
+        };
+        let error = plan_view_doc_change(&config, &change, source).expect_err("flow 必须报错");
+        assert!(error.message.contains("flow-style"), "{}", error.message);
+        assert!(error.span.is_some());
+    }
+
+    #[test]
+    fn duplicate_view_copies_original_text_verbatim() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: A\n",
+            "    render_policy: pending\n",
+            "  - type: cards\n",
+            "    name: B\n",
+        );
+        let change = ViewDocChange::Duplicate { index: 0 };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    name: A\n",
+                "    render_policy: pending\n",
+                "  - type: cards\n",
+                "    name: B\n",
+                "  - type: table\n",
+                "    name: A\n",
+                "    render_policy: pending\n",
+            ),
+            "复制必须逐字节保留原文（含未知字段）"
+        );
+        assert_eq!(after.matches("render_policy: pending").count(), 2);
+        let reparsed = parse(&after);
+        assert_eq!(reparsed.views.len(), 3);
+        assert_eq!(reparsed.views[2].view_type, ViewType::Table);
+        assert_eq!(reparsed.views[2].name.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn duplicate_last_view_appends_after_itself() {
+        let source = "views:\n  - type: table\n    name: A\n";
+        let change = ViewDocChange::Duplicate { index: 0 };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    name: A\n",
+                "  - type: table\n",
+                "    name: A\n",
+            )
+        );
+    }
+
+    #[test]
+    fn remove_first_view_leaves_no_blank_line() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: A\n",
+            "  - type: cards\n",
+            "    name: B\n",
+        );
+        let change = ViewDocChange::Remove { index: 0 };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views:\n  - type: cards\n    name: B\n");
+        assert!(!after.contains("\n\n"), "删除后不得留空行");
+    }
+
+    #[test]
+    fn remove_middle_view_keeps_neighbours() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: A\n",
+            "  - type: cards\n",
+            "    name: B\n",
+            "  - type: list\n",
+            "    name: C\n",
+        );
+        let change = ViewDocChange::Remove { index: 1 };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    name: A\n",
+                "  - type: list\n",
+                "    name: C\n",
+            )
+        );
+        assert!(!after.contains("\n\n"));
+    }
+
+    #[test]
+    fn remove_last_view_keeps_earlier_views() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: A\n",
+            "  - type: cards\n",
+            "    name: B\n",
+        );
+        let change = ViewDocChange::Remove { index: 1 };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views:\n  - type: table\n    name: A\n");
+        assert!(!after.contains("\n\n"));
+    }
+
+    #[test]
+    fn remove_only_view_writes_empty_sequence() {
+        let source = "views:\n  - type: table\n    name: A\n";
+        let change = ViewDocChange::Remove { index: 0 };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views: []\n", "删到 0 个视图必须写成合法空列表");
+        assert!(parse(&after).views.is_empty());
+    }
+
+    #[test]
+    fn remove_view_out_of_range_is_error() {
+        let source = "views:\n  - type: table\n";
+        let config = parse(source);
+        let error = plan_view_doc_change(&config, &ViewDocChange::Remove { index: 3 }, source)
+            .expect_err("越界必须报错");
+        assert!(error.message.contains("越界"), "{}", error.message);
+        assert!(error.span.is_none());
+    }
+
+    #[test]
+    fn remove_flow_style_view_is_rejected() {
+        let source = "views:\n  - {type: table}\n  - type: cards\n";
+        let config = parse(source);
+        let error = plan_view_doc_change(&config, &ViewDocChange::Remove { index: 0 }, source)
+            .expect_err("flow-style 结构操作必须报错");
+        assert!(error.message.contains("flow-style"), "{}", error.message);
+    }
+
+    #[test]
+    fn rename_existing_view_preserves_trailing_comment() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: \"Books\"  # 目录注释\n",
+            "    limit: 5\n",
+        );
+        let change = ViewDocChange::Rename {
+            index: 0,
+            name: "新名字".to_owned(),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert!(
+            after.contains("name: '新名字'  # 目录注释"),
+            "注释必须逐字节保留：\n{after}"
+        );
+        assert_eq!(parse(&after).views[0].name.as_deref(), Some("新名字"));
+    }
+
+    #[test]
+    fn rename_missing_name_inserts_field() {
+        let source = "views:\n  - type: table\n    limit: 5\n";
+        let change = ViewDocChange::Rename {
+            index: 0,
+            name: "New".to_owned(),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            "views:\n  - type: table\n    limit: 5\n    name: New\n"
+        );
+    }
+
+    #[test]
+    fn rename_flow_style_scalar_replaces_inline() {
+        let source = "views:\n  - {type: table, name: A}\n";
+        let change = ViewDocChange::Rename {
+            index: 0,
+            name: "B".to_owned(),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views:\n  - {type: table, name: B}\n");
+    }
+
+    #[test]
+    fn set_type_replaces_existing_type() {
+        let source = "views:\n  - type: table\n    name: A\n";
+        let change = ViewDocChange::SetType {
+            index: 0,
+            view_type: ViewType::Cards,
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views:\n  - type: cards\n    name: A\n");
+    }
+
+    #[test]
+    fn set_group_by_replaces_existing_block() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    groupBy:\n",
+            "      property: note.status\n",
+            "      direction: ASC\n",
+            "    limit: 5\n",
+        );
+        let change = ViewDocChange::SetGroupBy {
+            index: 0,
+            group_by: Some(group_by("note.category", SortDirection::Desc)),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    groupBy:\n",
+                "      property: note.category\n",
+                "      direction: DESC\n",
+                "    limit: 5\n",
+            )
+        );
+    }
+
+    #[test]
+    fn set_group_by_missing_inserts_block() {
+        let source = "views:\n  - type: table\n    limit: 5\n";
+        let change = ViewDocChange::SetGroupBy {
+            index: 0,
+            group_by: Some(group_by("note.x", SortDirection::Asc)),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    limit: 5\n",
+                "    groupBy:\n",
+                "      property: note.x\n",
+                "      direction: ASC\n",
+            )
+        );
+    }
+
+    #[test]
+    fn set_group_by_none_deletes_whole_block() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    name: A\n",
+            "    groupBy:\n",
+            "      property: note.x\n",
+            "      direction: DESC\n",
+            "    limit: 5\n",
+        );
+        let change = ViewDocChange::SetGroupBy {
+            index: 0,
+            group_by: None,
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    name: A\n",
+                "    limit: 5\n",
+            ),
+            "删除 groupBy 必须整段删除且不留空行"
+        );
+        assert!(!after.contains("\n\n"));
+    }
+
+    #[test]
+    fn set_group_by_none_missing_is_noop() {
+        let source = "views:\n  - type: table\n    name: A\n";
+        let change = ViewDocChange::SetGroupBy {
+            index: 0,
+            group_by: None,
+        };
+        let config = parse(source);
+        let plan = plan_view_doc_change(&config, &change, source).expect("计划");
+        assert!(plan.edit.span.is_empty());
+        assert_eq!(plan.edit.replacement, "");
+        assert_eq!(
+            apply_edit(source, &plan.edit).expect("施加"),
+            source,
+            "字段本来缺失时必须幂等"
+        );
+        verify_view_doc_round_trip(source, source, &plan.edit, &change).expect("幂等门禁");
+    }
+
+    #[test]
+    fn set_summaries_replaces_existing_block() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    summaries:\n",
+            "      formula.ppu: Average\n",
+            "    limit: 5\n",
+        );
+        let change = ViewDocChange::SetSummaries {
+            index: 0,
+            summaries: summaries(&[("formula.ppu", "Sum"), ("note.price", "Average")]),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    summaries:\n",
+                "      formula.ppu: Sum\n",
+                "      note.price: Average\n",
+                "    limit: 5\n",
+            )
+        );
+        let reparsed = parse(&after);
+        assert_eq!(
+            reparsed.views[0]
+                .summaries
+                .get("formula.ppu")
+                .map(String::as_str),
+            Some("Sum")
+        );
+        assert_eq!(reparsed.views[0].limit, Some(5));
+    }
+
+    #[test]
+    fn set_summaries_missing_inserts_block() {
+        let source = "views:\n  - type: table\n    limit: 5\n";
+        let change = ViewDocChange::SetSummaries {
+            index: 0,
+            summaries: summaries(&[("formula.ppu", "Average")]),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!(
+                "views:\n",
+                "  - type: table\n",
+                "    limit: 5\n",
+                "    summaries:\n",
+                "      formula.ppu: Average\n",
+            )
+        );
+    }
+
+    #[test]
+    fn set_summaries_empty_deletes_whole_block() {
+        let source = concat!(
+            "views:\n",
+            "  - type: table\n",
+            "    summaries:\n",
+            "      a: Average\n",
+            "    limit: 5\n",
+        );
+        let change = ViewDocChange::SetSummaries {
+            index: 0,
+            summaries: BTreeMap::new(),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            concat!("views:\n", "  - type: table\n", "    limit: 5\n",)
+        );
+        assert!(!after.contains("\n\n"));
+    }
+
+    #[test]
+    fn set_limit_replaces_existing_value() {
+        let source = "views:\n  - type: table\n    limit: 10\n";
+        let change = ViewDocChange::SetLimit {
+            index: 0,
+            limit: Some(20),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views:\n  - type: table\n    limit: 20\n");
+    }
+
+    #[test]
+    fn set_limit_missing_inserts_field() {
+        let source = "views:\n  - type: table\n    name: A\n";
+        let change = ViewDocChange::SetLimit {
+            index: 0,
+            limit: Some(7),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(
+            after,
+            "views:\n  - type: table\n    name: A\n    limit: 7\n"
+        );
+    }
+
+    #[test]
+    fn set_limit_none_deletes_field() {
+        let source = "views:\n  - type: table\n    limit: 5\n    name: A\n";
+        let change = ViewDocChange::SetLimit {
+            index: 0,
+            limit: None,
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert_eq!(after, "views:\n  - type: table\n    name: A\n");
+    }
+
+    #[test]
+    fn field_change_out_of_range_is_error() {
+        let source = "views:\n  - type: table\n";
+        let config = parse(source);
+        let change = ViewDocChange::SetLimit {
+            index: 5,
+            limit: Some(1),
+        };
+        let error = plan_view_doc_change(&config, &change, source).expect_err("越界必须报错");
+        assert!(error.message.contains("越界"), "{}", error.message);
+    }
+
+    #[test]
+    fn field_insert_is_rejected_on_flow_style_view() {
+        let source = "views:\n  - {type: table}\n";
+        let config = parse(source);
+        let change = ViewDocChange::SetLimit {
+            index: 0,
+            limit: Some(5),
+        };
+        let error = plan_view_doc_change(&config, &change, source)
+            .expect_err("flow-style 插入字段必须报错");
+        assert!(error.message.contains("flow-style"), "{}", error.message);
+    }
+
+    #[test]
+    fn chinese_and_emoji_offsets_are_char_boundary_safe_for_doc_change() {
+        let source = concat!(
+            "# 中文注释 😀\n",
+            "views:\n",
+            "  - type: table\n",
+            "    name: \"盘点 📚\"\n",
+        );
+        let change = ViewDocChange::Add {
+            name: Some("新视图 🎉".to_owned()),
+            view_type: ViewType::Cards,
+            group_by: Some(group_by("note.标签", SortDirection::Asc)),
+        };
+        let after = apply_and_verify_doc(source, &change);
+        assert!(after.contains("😀") && after.contains("📚") && after.contains("🎉"));
+        let reparsed = parse(&after);
+        assert_eq!(reparsed.views.len(), 2);
+        assert_eq!(reparsed.views[1].name.as_deref(), Some("新视图 🎉"));
+        assert_eq!(
+            reparsed.views[1]
+                .group_by
+                .as_ref()
+                .map(|group| group.property.as_str()),
+            Some("note.标签")
+        );
+
+        let rename = ViewDocChange::Rename {
+            index: 0,
+            name: "重命名 🎯".to_owned(),
+        };
+        let after_rename = apply_and_verify_doc(&after, &rename);
+        assert_eq!(
+            parse(&after_rename).views[0].name.as_deref(),
+            Some("重命名 🎯")
+        );
+    }
+
+    #[test]
+    fn verify_view_doc_round_trip_rejects_tampered_after() {
+        let source = "views:\n  - type: table\n    name: A\n    limit: 5\n";
+        let config = parse(source);
+        let change = ViewDocChange::Rename {
+            index: 0,
+            name: "B".to_owned(),
+        };
+        let plan = plan_view_doc_change(&config, &change, source).expect("计划");
+        let after = apply_edit(source, &plan.edit).expect("施加");
+        verify_view_doc_round_trip(source, &after, &plan.edit, &change)
+            .expect("正确计划应通过门禁");
+
+        // 语义不符
+        let wrong = ViewDocChange::Rename {
+            index: 0,
+            name: "C".to_owned(),
+        };
+        let error = verify_view_doc_round_trip(source, &after, &plan.edit, &wrong)
+            .expect_err("语义不符必须报错");
+        assert!(error.message.contains("语义"), "{}", error.message);
+        assert!(error.span.is_some());
+
+        // 区间外字节被改动（长度不变）
+        let mut changed = after.clone();
+        changed.replace_range(0..1, "X");
+        let error = verify_view_doc_round_trip(source, &changed, &plan.edit, &change)
+            .expect_err("区间外改动必须报错");
+        assert!(error.message.contains("之前"), "{}", error.message);
+
+        // 写回后无法重新解析
+        let bad_edit = TextEdit {
+            span: plan.edit.span,
+            replacement: "name: '[".to_owned(),
+        };
+        let bad_after = apply_edit(source, &bad_edit).expect("施加");
+        let error = verify_view_doc_round_trip(source, &bad_after, &bad_edit, &change)
+            .expect_err("解析失败必须报错");
+        assert!(error.message.contains("解析"), "{}", error.message);
+    }
+
+    #[test]
+    fn doc_change_rejects_out_of_range_spans() {
+        let source = concat!("views:\n", "  - type: table\n", "    name: A\n",);
+        let mut config = parse(source);
+        let change = ViewDocChange::SetLimit {
+            index: 0,
+            limit: Some(1),
+        };
+
+        // 视图内容区间越界
+        config.views[0].span = ByteSpan::new(0, source.len() + 10);
+        let error = plan_view_doc_change(&config, &change, source).expect_err("越界必须报错");
+        assert!(error.message.contains("越界"), "{}", error.message);
+
+        // 视图项区间未覆盖视图内容（结构性操作才需要 item 区间）
+        let mut config = parse(source);
+        config.views[0].item_span = ByteSpan::new(config.views[0].span.start + 1, source.len());
+        let error = plan_view_doc_change(&config, &ViewDocChange::Remove { index: 0 }, source)
+            .expect_err("item 区间错误必须报错");
+        assert!(error.message.contains("视图项区间"), "{}", error.message);
+
+        // 字段整段区间不在视图区间内
+        let mut config = parse(source);
+        config.views[0].field_spans.limit_full = Some(ByteSpan::new(0, 3));
+        let error = plan_view_doc_change(&config, &change, source).expect_err("字段越界必须报错");
+        assert!(error.message.contains("视图内容区间"), "{}", error.message);
     }
 
     #[test]
