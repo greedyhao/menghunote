@@ -433,6 +433,15 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > durable `sync.control_pin`（record+bootstrap 各自 rev/CAS）、`RelayContext` 统一全部操作、
 > remote Create/Join 走受限 `InitSession`、安全指纹与 SecurityPaused、启动 pending 对账；
 > 离线 TLS harness 真跑。**真实鉴权 relay/Windows/DPAPI/TLS 系统根仍未验，不打生产 tag。**
+> **Stage A Windows 真机验收通过（2026-11-27）**：设备改名（Join 设备只能改自己、
+> 另一台可见）、附件链接保存与加固、15–20 MiB 保存 UI 响应均由用户 Windows 真机确认；
+> 这 4 项 `wip:` 改动在 2026-11-28 历史整理中并入 第 19 组（设备名）与 第 21 组（附件保存）；
+> 原始提交完整保留在 `backup/main-20261128`，验收事实不变，见
+> [`docs/notes/stage-a-acceptance-20261127.md`](docs/notes/stage-a-acceptance-20261127.md)。
+> **侧栏右键菜单/文件夹递归删除（2026-11-27）**：底部动作行避让、目录菜单 4 项、
+> 递归软删除整棵子树、恢复祖先链已在 第 23 组 实现；用户确认侧栏测试正常，
+> Linux headless 13+10 用例全绿，Windows 像素/DPI 不作为本轮门禁。记录见
+> [`docs/notes/sidebar-context-menu-plan.md`](docs/notes/sidebar-context-menu-plan.md) §9。
 > **附件链接点击保存（2026-11-26）**：正文 `asset://<64 小写 hex>` 链接点击不再弹
 > 「打开外部链接」，而是选择目录后把本机已验证字节按原文件名保存（重名追加 `-2`）；
 > 资产未下载/只有占位时提示先同步，不执行附件。保存走后台 executor，`create_new`
@@ -571,6 +580,17 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 多读一次 `/state`；仍走回滚/auth_rev/epoch 校验，不跨 client/轮次缓存 state。
 > 两阶段 SyncOnce 的 Finish 直接下发 `DevicesListed`，宿主不再补发 `ListDevices`；
 > 若成员刷新失败（`members=None`），宿主必须回退 `ListDevices`（`devices_refreshed`）。
+> **真实 TLS 验收（2026-11-27）**：用户提供的一次性 v2 创建票据已在
+> `https://zh-menghu-relay.odn.cc` 走通 create → publish → invite → join → 双向同步；
+> Linux 客户端 + 系统信任根，真实 TLS 下 keep-alive/UPDATE 预取可用。Windows 侧本日
+> 真机确认；25s 代理空闲、401/403、4 worker 握手计数仍待 U5/U8。
+> 结果见 [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)。
+> 当前持久实例：vault `49e23f25c552fd657429b1172232b2fc`，A/B 在
+> `target/tmp/real-tls-manual-49e23f25/`，A 恢复码 0600 保留；夹具接口见
+> [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)。
+> 真实 TLS worker 池实测：24 条 UPDATE → `update_prefetch=24`、整轮只新增 **5 次**
+> TLS 握手（主路径 + 4 worker），7.00s；`tls_handshake_count()` 为只读诊断。
+> 第一次票据的本地实例是临时目录、已删除，不能再作为 A 使用。
 > **缓存/预取指标（2026-11-27）**：`PullReport` 增加 `page_prefetch_hits` /
 > `asset_prefetch_hits` / `update_prefetch_hits` / `control_cache_hits` / `token_cache_hits`；
 > 同步摘要和 `[sync] prepare` 日志直接打印，用于判断缓存是否真的生效；`[sync] pull` 只打印页/资产/UPDATE 预取指标。

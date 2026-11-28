@@ -1049,7 +1049,19 @@ fn ui_click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("必须画出 selector={selector}"));
-    cx.simulate_click(bounds.center(), Modifiers::default());
+    // 设置面板有固定高度并滚动；轮换确认区底部的按钮可能只露出一部分，
+    // 直接点 `bounds.center()` 会落到面板裁剪区外（点击被丢弃）。点击可见交集。
+    let mut position = bounds.center();
+    if let Some(panel) = cx.debug_bounds("settings-panel") {
+        let margin = gpui::px(2.0);
+        let left = panel.origin.x + margin;
+        let right = panel.origin.x + panel.size.width - margin;
+        let top = panel.origin.y + margin;
+        let bottom = panel.origin.y + panel.size.height - margin;
+        position.x = position.x.max(left).min(right);
+        position.y = position.y.max(top).min(bottom);
+    }
+    cx.simulate_click(position, Modifiers::default());
     cx.run_until_parked();
 }
 

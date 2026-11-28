@@ -35,4 +35,5 @@ token 是短期 bearer 凭证，在有效期内、同一 origin/vault/device/API
   推本机单调过期点（`Instant`），缓存安装/续期都用同一单调点；
 - 本机时钟快/慢不再影响缓存命中率；challenge 的短时过期校验仍保留现有绝对时间检查。
 - 本地过期点用**发 token 请求前**的单调时刻计算，认证 RTT 只会收窄缓存，不会放宽。
+- `CachedToken` 与 client 内的 `TokenState` 在 drop 时 `zeroize` token 字符串，避免堆快照/崩溃转储残留。
 

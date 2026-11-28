@@ -1,6 +1,6 @@
 # 侧栏右键菜单：底部遮挡 + 文件夹删除（修改计划）
 
-> 2026-11-27 计划稿 → **当日已实现**（T1–T4 落地；Windows 真机验收待做，未提交）。
+> 2026-11-27 计划稿 → **当日已实现并验收**（T1–T4 落地；Linux headless 全绿，用户确认侧栏测试正常）。
 > 范围：**只改 `crates/app`**（`shell.rs` / `trash.rs`），外加测试与 `docs/notes/trash.md`。
 > **`crates/storage` / schema / sync wire / CRDT 数据形态全部不动**（理由见 §3）。
 > 实施记录与和计划的偏差见 §8。原行号是计划时的快照，以函数名为准。
@@ -352,4 +352,10 @@ T1、T2 可以并行但要**协调 `shell.rs`**（不同函数区，冲突概率
    避免恢复把笔记连到别的（历史隐藏）分支下。
 3. 仍**未做**：目录行进回收站 / 目录级彻底删除（§7）、结构删除 undo、Windows 真机验收。
 
-**未提交**：改动留在工作区（UI 改动按 AGENTS §3 需先真机验；本轮只做了 Linux headless）。
+## 9. 验收记录（2026-11-27）
+
+- 用户确认侧栏测试正常；按用户要求，本轮不以 Windows 真机作为该侧栏切片的门禁。
+- `headless_sidebar_interactions` **13/13**、`headless_sidebar_multiselect` **10/10**、
+  `headless_trash` / `headless_ui` 相关用例全绿；fmt/clippy 干净。
+- 该 `wip:` 改动已在 2026-11-28 历史整理中并入 第 23 组；原始提交完整保留在 `backup/main-20261128`，本记录作为验收事实。
+- 明确仍在的范围外：目录行进回收站 / 目录级彻底删除、结构删除 undo、Windows 像素/DPI 观感。

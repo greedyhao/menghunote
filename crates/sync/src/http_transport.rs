@@ -26,6 +26,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -42,6 +43,16 @@ pub const ALLOW_PLAINTEXT_HTTP_ENV: &str = "MENGHUNOTE_ALLOW_PLAINTEXT_HTTP";
 
 /// 同 origin 重定向最多跟随的跳数（防止恶意 relay 用无限 30x 拖死客户端）。
 pub const MAX_REDIRECTS: usize = 4;
+
+/// 成功完成的 TLS 握手计数（诊断/真实 TLS 验收用；不含明文与失败握手）。
+static TLS_HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
+
+/// 读取本进程成功 TLS 握手总数（只读诊断；不参与授权/重试判断）。
+#[doc(hidden)]
+#[must_use]
+pub fn tls_handshake_count() -> usize {
+    TLS_HANDSHAKES.load(Ordering::Relaxed)
+}
 
 /// 默认连接超时（与既有的读写 30s 语义一致；见 [`StdTcpTransport::with_connect_timeout`]）。
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -740,6 +751,7 @@ impl StdTcpTransport {
                     );
                     return Err(mapped);
                 }
+                TLS_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
                 trace::info(
                     "http",
                     format!(

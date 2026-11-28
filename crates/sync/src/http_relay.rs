@@ -59,6 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 // 传输层（含 TLS 门禁）已拆到 `http_transport`；这里重导出，保持既有 `http_relay::*` 路径可用。
 pub use crate::http_transport::{
@@ -126,6 +127,12 @@ struct TokenState {
     /// 本机单调时钟过期点：由服务端 `expires_at - server_time` 的 TTL 推出，
     /// 不受客户端墙钟偏移影响。
     expires_at: std::time::Instant,
+}
+
+impl Drop for TokenState {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 /// 控制链分页的安全上限：超过即 fail-stop，避免恶意 relay 用"每页 1 条 + 无限转发"
@@ -431,6 +438,13 @@ struct CachedToken {
     auth_rev: u64,
 }
 
+impl Drop for CachedToken {
+    fn drop(&mut self) {
+        // 短期 bearer 凭证：缓存槽位被替换/清空/进程退出时擦除，避免堆快照残留。
+        self.token.zeroize();
+    }
+}
+
 /// 跨轮 token 缓存（供 app worker 在多次 `sync_once` 之间复用）。
 #[derive(Default)]
 pub struct RelayTokenCache {
@@ -692,7 +706,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         );
         cache.record_hit();
         self.token = Some(TokenState {
-            token: cached.token,
+            token: cached.token.clone(),
             expires_at: cached.expires_at,
         });
         self.token_auth_rev = Some(cached.auth_rev);

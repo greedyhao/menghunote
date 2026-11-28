@@ -15,6 +15,7 @@ use menghunote_sync_proto::ObjectType;
 
 use crate::http_relay::{HttpRelayClient, SystemClock};
 use crate::http_transport::StdTcpTransport;
+use crate::prefetch_gate::acquire;
 use crate::relay::{RelayClient, RelayLogPage};
 use crate::upload::{fetch_verified_asset_data_with_cancel, AssetExpectation, VerifiedAssetFacts};
 use crate::{trace, ObjectId, SyncError};
@@ -208,7 +209,10 @@ pub(crate) fn spawn_page_prefetch<C: RelayClient + ?Sized>(
         .and_then(|any| any.downcast_mut::<HttpRelayClient<StdTcpTransport, SystemClock>>())?;
     let mut forks = http.forks_for_prefetch(1).ok()?;
     let mut fork = forks.pop()?;
-    Some(std::thread::spawn(move || fork.log(Some(&cursor), limit)))
+    Some(std::thread::spawn(move || {
+        let _permit = acquire();
+        fork.log(Some(&cursor), limit)
+    }))
 }
 
 /// 取 `[0, part_count)` 全部分片（串行或并发，返回顺序与分片号一致）。
@@ -264,6 +268,7 @@ fn fetch_serial<C: RelayClient + ?Sized>(
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
             return Err(SyncError::Transport("分片预取已取消"));
         }
+        let _permit = acquire();
         let started = Instant::now();
         match client.part(object_id, index) {
             Ok(bytes) => {
@@ -321,6 +326,7 @@ fn fetch_parallel(
                 if index >= end {
                     break;
                 }
+                let _permit = acquire();
                 let started = Instant::now();
                 match fork.part(object_id, index) {
                     Ok(bytes) => {
