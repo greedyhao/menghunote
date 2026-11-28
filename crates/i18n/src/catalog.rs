@@ -526,6 +526,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("sidebar.rename.links_read_failed", "已重命名为「{title}」；读取待更新链接失败（详见 stderr）"),
     ("sidebar.rename.links_rewritten", "已重命名为「{title}」；更新 {updated} 篇 / {links} 条链接，失败 {failed} 篇{retry}"),
     ("sidebar.rename.retry_suffix", "（可重试）"),
+    ("sidebar.rename.suffix_changed", "标题后缀已改变（「{from}」→「{to}」），笔记类型可能随之改变"),
     ("sidebar.rename.select_first", "先在左侧选中一行，再按 F2"),
     ("sidebar.rename.selection_missing", "选中的节点已不在列表里"),
     ("sidebar.structure.sync_frozen", "同步进行中，稍后再改结构"),
@@ -1846,6 +1847,7 @@ pub const EN: &[(&str, &str)] = &[
     ("sidebar.rename.links_read_failed", "Renamed to \"{title}\"; failed to read the links to update (see stderr)"),
     ("sidebar.rename.links_rewritten", "Renamed to \"{title}\"; updated {updated} notes / {links} links, {failed} notes failed{retry}"),
     ("sidebar.rename.retry_suffix", "(retryable)"),
+    ("sidebar.rename.suffix_changed", "The title suffix changed (\"{from}\" → \"{to}\"); the note type may change"),
     ("sidebar.rename.select_first", "Select a row in the sidebar first, then press F2"),
     ("sidebar.rename.selection_missing", "The selected node is no longer in the list"),
     ("sidebar.structure.sync_frozen", "Syncing is in progress; change the structure later"),
@@ -2817,7 +2819,7 @@ mod tests {
     /// 占位符必须成对、只允许已知名字（防止模板拼写错误静默留在 UI 上）。
     #[test]
     fn placeholders_are_balanced_and_known() {
-        const ALLOWED: [&str; 81] = [
+        const ALLOWED: [&str; 83] = [
             "count",
             "mode",
             "theme",
@@ -2829,6 +2831,9 @@ mod tests {
             "folder",
             "name",
             "title",
+            // 重命名后缀提醒（2026-11-27）：旧/新后缀都是动态值。
+            "from",
+            "to",
             "example",
             "reason",
             "format",

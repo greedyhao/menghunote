@@ -18,6 +18,9 @@
 - 编辑器里显示**该画布笔记的预览图**（图片式 Object Block，与图片同一套几何/选中/
   删除路径）；
 - 点击预览 → **打开目标画布笔记**（复用现有 wiki 打开路径，宿主负责按标题/路径解析）；
+  **点击命中只认预览矩形内部**：块右侧空白/上下内边距不算点击块本身（不会误打开）。
+  图片/表格/Mermaid 的 Object 命中同样走 rect-strict（2026-11-27 真机反馈修复：
+  原先整行都算可点击区域，点窄块末尾会误触）；
 - 目标不存在 / 预览失败 → 显示占位文案（不 panic、不改正文）：
   - 加载中：「画布预览加载中…」
   - 目标不存在：「画布笔记不存在」
@@ -92,8 +95,14 @@ prepaint/绘制: images.state(key) → Loading/Missing/Ready/Failed
 
 - Object 高度 = `内容高度 + 2 × OBJECT_PADDING`；就绪按内容宽度等比（`fit_size`），
   其它状态为 `OBJECT_PLACEHOLDER_HEIGHT` 占位框（与图片一致）；
+- **整行块**：块矩形（命中/选中描边）宽度铺满内容区，预览图按比例画在左侧
+  （`ObjectPaint.preview_rect`）；点预览打开目标，点整行右侧空白只选中块、
+  不跳转、不落 caret（块是原子对象，选中时隐藏文本 caret）；
 - 占位/失败文案见 §1；就绪时不叠文字；
-- 画布对象**没有**悬浮工具条（不提供「编辑源码」「放大」）：单击即打开目标画布；
+- 画布对象**右上角常驻「⤢ 放大」按钮**（Obsidian 同款展开图标；**不依赖 hover/选中**，
+  每个可见画布对象一枚 `drawing-zoom-<i>`；没有「编辑源码/重新渲染」）：单击预览
+  打开目标画布，放大按钮打开图片同款遮罩。按钮锚在**整行右上角**，方便分辨内嵌块
+  的点击区域（2026-11-27 真机反馈）。
 - 光标悬停仍显示手形（对象 hitbox 与图片共用）。
 
 ### 4.1 合成资产 key 协议（`crates/app/src/drawing.rs`）
@@ -148,7 +157,7 @@ pub fn scene_json_to_png(scene_json: &str, dark: bool) -> Result<Vec<u8>, String
 | `cargo test -p menghunote-editor --lib drawing` | 7 个：Object 载荷/投影占位/源码模式/别名/非画布保持原文/`drawing_of` |
 | `cargo test -p menghunote-app --lib drawing::tests` | 10 个（含既有画布覆盖层用例）：key 协议往返/非法 key/两种主题 PNG/损坏 JSON 不 panic/空串导出空白 PNG |
 | `cargo test -p menghunote-app --test headless_excalidraw_embed` | 2 个：真实 `EditorView` + fake provider（Ready/缺失/几何/点击事件/正文不变）|
-| `cargo test -p menghunote-app --test headless_excalidraw` | 25 个（含真实 vault provider 渲染预览、点击嵌入打开目标画布、空画布嵌入空白预览、离开画布自动保存）|
+| `cargo test -p menghunote-app --test headless_excalidraw` | 32 个（含真实 vault provider 渲染预览、点击嵌入打开目标画布、空画布嵌入空白预览、离开画布自动保存、`Ctrl+S` 就地保存且不弹 vendor 对话框、块外空白点击不误开、重命名时键盘焦点在输入框、改名联动改写内嵌、常驻放大按钮、整行空白只选中块、改后缀提醒）|
 
 headless 集成测试的 fake provider 命中 `drawing://` key 时返回 8×8 PNG；断言
 `display_text` 不出现 `![[...]]`、对象矩形 8×8、点击发出 `WikiLinkRequested`

@@ -302,6 +302,7 @@ define_messages! {
         RENAME_LINKS_READ_FAILED = "sidebar.rename.links_read_failed";
         RENAME_LINKS_REWRITTEN = "sidebar.rename.links_rewritten";
         RENAME_RETRY_SUFFIX = "sidebar.rename.retry_suffix";
+        RENAME_SUFFIX_CHANGED = "sidebar.rename.suffix_changed";
         RENAME_SELECT_FIRST = "sidebar.rename.select_first";
         RENAME_SELECTION_MISSING = "sidebar.rename.selection_missing";
 

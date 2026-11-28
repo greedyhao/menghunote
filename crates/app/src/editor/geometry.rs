@@ -240,8 +240,16 @@ pub struct ObjectPaint {
     pub end_line: usize,
     /// 视觉行号（0 起）。
     pub row: usize,
-    /// 块矩形（窗口坐标）。
+    /// 块矩形（窗口坐标）。命中/选中描边/工具条锚点都用它。
+    ///
+    /// 内嵌画布是**整行块**：宽度铺满内容区；实际绘制的预览图可能只占左侧
+    /// （见 [`Self::preview_rect`]）。
     pub rect: Bounds<Pixels>,
+    /// 实际绘制图片/占位框的矩形（窗口坐标）。
+    ///
+    /// 普通对象与 `rect` 相同；内嵌画布预览按内容宽度等比缩放，可能比整行窄，
+    /// 但点击/选中仍按整行块处理。
+    pub preview_rect: Bounds<Pixels>,
     /// 绘制载荷。
     pub content: ObjectPaintContent,
     /// 是否处于选中态（单击选中 / 文本选区相交）——画描边。
@@ -514,6 +522,7 @@ impl ObjectPaint {
     /// 矩形必须一起平移，否则表头/单元格会画在错误位置。
     pub fn translate(&mut self, origin: Point<Pixels>) {
         self.rect = Bounds::new(self.rect.origin + origin, self.rect.size);
+        self.preview_rect = Bounds::new(self.preview_rect.origin + origin, self.preview_rect.size);
         match &mut self.content {
             ObjectPaintContent::Table(table) => table.translate(origin),
             ObjectPaintContent::Base(base) => {
@@ -743,11 +752,16 @@ impl EditorGeometry {
         self.objects.iter().find(|object| object.row == row)
     }
 
-    /// 窗口坐标命中的图片对象（整行都是对象块的可点击区域）。
+    /// 窗口坐标命中的图片对象（**只认块矩形内部**）。
+    ///
+    /// 对象行的高度包含上下内边距、宽度也可能小于内容区（窄图/画布预览），
+    /// 因此不能按“整行”命中：点在块右侧空白或上下内边距时不算点击块本身，
+    /// 应正常落 caret（真机反馈：点内嵌画布预览右侧空白会误打开目标画布）。
     #[must_use]
     pub fn object_at(&self, position: Point<Pixels>) -> Option<&ObjectPaint> {
         let row = self.row_at_y(position.y);
-        self.object_row(row)
+        let object = self.object_row(row)?;
+        object.rect.contains(&position).then_some(object)
     }
 
     /// 窗口坐标命中的图片对象**源码行**（工具条/点选用的轻量查询）。

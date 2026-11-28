@@ -1022,3 +1022,58 @@ async fn ime_composition_in_a_list_keeps_the_checkbox_and_does_not_overlap_the_i
     );
     close_shell(&host, cx);
 }
+
+/// 点击图片块**之外**的空白（右侧/下方内边距）不能选中块，更不能打开放大；
+/// 只有落在块矩形内部才算点击块本身（真机反馈：点块末尾会误触）。
+#[gpui::test]
+async fn clicking_whitespace_around_an_image_does_not_select_it(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault = Vault::open(dir.path().join("vault.sqlite3")).expect("打开临时 vault");
+    let png = png_bytes();
+    let hash = asset_content_hash(&png);
+    insert_asset(&vault, &hash, png.len() as u64, Some("image/png"), &png).expect("写入资产失败");
+    let hash = hash_hex(&hash);
+    let text = format!("正文\n\n![示意](asset://{hash})\n\n结尾\n");
+    seed_note(&vault, "空白点击", &text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+    settle_images(&view, cx);
+    let (_, rect) = *cx
+        .update(|_window, app| view.read(app).object_rects())
+        .first()
+        .expect("图片对象必须可见");
+
+    // 右侧空白（同一对象行、块矩形之外）：不得选中，也不得出现工具条。
+    let right = point(rect.origin.x + rect.size.width + px(24.0), rect.center().y);
+    cx.simulate_click(right, Modifiers::default());
+    cx.run_until_parked();
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert!(
+        !snapshots[0].selected,
+        "块右侧空白不能选中图片：{snapshots:?}"
+    );
+    assert!(
+        cx.debug_bounds("object-toolbar").is_none(),
+        "块右侧空白不能出现对象工具条"
+    );
+
+    // 下方空白（对象行内边距/下一行）：同样不得选中。
+    let below = point(rect.center().x, rect.origin.y + rect.size.height + px(4.0));
+    cx.simulate_click(below, Modifiers::default());
+    cx.run_until_parked();
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert!(
+        !snapshots[0].selected,
+        "块下方空白不能选中图片：{snapshots:?}"
+    );
+
+    // 块内部仍然要能选中（不能把正常点击也挡掉）。
+    cx.simulate_click(rect.center(), Modifiers::default());
+    cx.run_until_parked();
+    let snapshots = cx.update(|_window, app| view.read(app).object_snapshots());
+    assert!(
+        snapshots[0].selected,
+        "块内部点击必须选中图片：{snapshots:?}"
+    );
+}

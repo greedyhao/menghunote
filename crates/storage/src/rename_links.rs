@@ -36,7 +36,9 @@ use rusqlite::types::Value;
 
 use crate::error::StorageError;
 use crate::session::{DriverOptions, EditOutcome, EditRequest, ScalarEdit, SessionDriver};
+use crate::store::load_body_doc;
 use crate::sync_bridge::SyncContext;
+use crate::tree_view::list_notes;
 use crate::Vault;
 
 /// 默认排空上限：与切换/关闭文档的 1500ms 保持同一口径。
@@ -169,6 +171,120 @@ pub fn plan_wiki_link_renames(
     renames
 }
 
+/// 内嵌笔记（`![[目标.excalidraw]]` / `![[目标.base]]`）的重命名改写计划。
+///
+/// 与 [`plan_wiki_link_renames`] 同一套字节区间语义：只替换 target 里 trim 后的
+/// 内容，保留路径前缀 / 别名 / 行尾空白。用 Markdown 解析器的 `drawings` 结果，
+/// 因此代码块/行内代码/非整行独占的 `![[...]]` 不会被误改。
+#[must_use]
+pub fn plan_drawing_embed_renames(
+    source: &str,
+    old_title: &str,
+    new_title: &str,
+) -> Vec<WikiLinkRename> {
+    if old_title.is_empty() || new_title.is_empty() || old_title == new_title {
+        return Vec::new();
+    }
+    let parsed = menghunote_markdown::parse(source);
+    let mut renames = Vec::new();
+    for drawing in &parsed.drawings {
+        let Some(raw) = source.get(drawing.target.start..drawing.target.end) else {
+            continue;
+        };
+        let target = raw.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let Some(new_target) = rename_target(old_title, new_title, target) else {
+            continue;
+        };
+        let leading = raw.len() - raw.trim_start().len();
+        let start = drawing.target.start.saturating_add(leading);
+        let end = start.saturating_add(target.len());
+        if source.get(start..end) != Some(target) {
+            continue;
+        }
+        renames.push(WikiLinkRename {
+            start,
+            end,
+            old_target: target.to_owned(),
+            new_target,
+        });
+    }
+    renames.sort_by_key(|rename| (rename.start, rename.end));
+    renames.dedup_by(|left, right| left.start == right.start && left.end == right.end);
+    renames
+}
+
+/// 扫描全库正文，找出内嵌目标匹配 `old_title` 的来源笔记（重命名联动用）。
+///
+/// 内嵌笔记不写 `links` 派生表（ADR 0025：`![[...]]` 不是 wiki 链接），所以这里
+/// 用一次全库正文扫描换取“改名后旧嵌入不断链”。重命名是低频操作，扫描成本可接受。
+pub fn drawing_embed_sources_for_title(
+    vault: &Vault,
+    old_title: &str,
+) -> Result<Vec<RenameLinkSource>, StorageError> {
+    if old_title.is_empty() {
+        return Ok(Vec::new());
+    }
+    let notes = list_notes(vault)?;
+    let mut sources = Vec::new();
+    for note in notes {
+        let Some(doc_id) = note.body_doc_id.as_deref() else {
+            continue;
+        };
+        let Some(note_id) = note.note_id.clone() else {
+            continue;
+        };
+        let Ok((doc, _)) = load_body_doc(vault, doc_id, 1, None) else {
+            continue;
+        };
+        let text = doc.text();
+        let targets: BTreeSet<String> = menghunote_markdown::parse(&text)
+            .drawings
+            .iter()
+            .filter_map(|drawing| {
+                let raw = text.get(drawing.target.start..drawing.target.end)?;
+                let target = raw.trim();
+                if target.is_empty() {
+                    return None;
+                }
+                // 只收录 basename 确实匹配 old_title 的目标（大小写不敏感）。
+                rename_target(old_title, old_title, target)?;
+                Some(target.to_owned())
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        sources.push(RenameLinkSource {
+            note_id,
+            title: note.title,
+            doc_id: doc_id.to_owned(),
+            targets,
+        });
+    }
+    Ok(sources)
+}
+
+/// 逐篇改写内嵌笔记目标（非活动来源；活动笔记由调用方走 `EditorView`）。
+pub fn rewrite_drawing_embed_sources(
+    vault: &Vault,
+    sources: &[RenameLinkSource],
+    old_title: &str,
+    new_title: &str,
+    options: RenameLinkOptions,
+) -> RenameLinkReport {
+    rewrite_sources(
+        vault,
+        sources,
+        old_title,
+        new_title,
+        options,
+        RenamePlanKind::Drawing,
+    )
+}
+
 /// 只按 title 的 basename 改写，路径前缀 / 末尾 `/` / `.md` 后缀逐字保留。
 fn rename_target(old_title: &str, new_title: &str, target: &str) -> Option<String> {
     // 解析器把路径首尾 `/` 当分隔符（`normalize_target` 会 trim 掉），这里全部保留，
@@ -292,12 +408,38 @@ pub fn rewrite_link_sources(
     new_title: &str,
     options: RenameLinkOptions,
 ) -> RenameLinkReport {
+    rewrite_sources(
+        vault,
+        sources,
+        old_title,
+        new_title,
+        options,
+        RenamePlanKind::Wiki,
+    )
+}
+
+/// 重命名改写的计划种类（wiki 链接 / 内嵌笔记）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenamePlanKind {
+    Wiki,
+    Drawing,
+}
+
+/// 逐篇改写公共实现。
+fn rewrite_sources(
+    vault: &Vault,
+    sources: &[RenameLinkSource],
+    old_title: &str,
+    new_title: &str,
+    options: RenameLinkOptions,
+    kind: RenamePlanKind,
+) -> RenameLinkReport {
     let mut report = RenameLinkReport {
         sources: sources.len(),
         ..RenameLinkReport::default()
     };
     for source in sources {
-        match rewrite_link_source(vault, source, old_title, new_title, options) {
+        match rewrite_link_source(vault, source, old_title, new_title, options, kind) {
             Ok(Some(links)) => {
                 report.notes_updated += 1;
                 report.links_rewritten += links;
@@ -327,6 +469,7 @@ fn rewrite_link_source(
     old_title: &str,
     new_title: &str,
     options: RenameLinkOptions,
+    kind: RenamePlanKind,
 ) -> Result<Option<usize>, String> {
     let mut driver_options = DriverOptions::default();
     driver_options.session.peer_id = options.peer_id;
@@ -335,7 +478,12 @@ fn rewrite_link_source(
         .map_err(|error| format!("打开正文会话失败：{error:?}"))?;
 
     let source_text = driver.markdown();
-    let renames = plan_wiki_link_renames(&source_text, old_title, new_title, &source.targets);
+    let renames = match kind {
+        RenamePlanKind::Wiki => {
+            plan_wiki_link_renames(&source_text, old_title, new_title, &source.targets)
+        }
+        RenamePlanKind::Drawing => plan_drawing_embed_renames(&source_text, old_title, new_title),
+    };
     if renames.is_empty() {
         // 计划为空也要关闭会话（停掉 ticker / 物化线程，保持资源有界）。
         let _ = driver.close(options.timeout);

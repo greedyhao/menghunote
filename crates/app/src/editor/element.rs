@@ -402,7 +402,7 @@ impl EditorElement {
                         // `bounds` 是视口裁剪框：图片可能被滚出视口，交给 gpui 裁剪。
                         if let Err(error) = window.paint_image(
                             bounds,
-                            rect,
+                            object.preview_rect,
                             Corners::default(),
                             std::sync::Arc::clone(image),
                             0,
@@ -807,7 +807,14 @@ impl EditorElement {
                         }
                     }
                     down_view
-                        .update(cx, |view, cx| view.select_object_at(line, Some(window), cx))
+                        .update(cx, |view, cx| {
+                            view.select_object_at_position(
+                                line,
+                                Some(event.position),
+                                Some(window),
+                                cx,
+                            )
+                        })
                         .ok();
                     return;
                 }
@@ -1459,6 +1466,7 @@ impl Element for EditorElement {
             self.paint_task_boxes(&geometry, window);
             self.paint_objects(bounds, &geometry, window, cx);
             let body_focused = self.view.read(cx).focus_handle(cx).is_focused(window);
+            let object_selected = self.view.read(cx).object_selected();
             // 聚焦/失焦：闪烁立刻回到可见并重新计时（只在绘制帧观察，不额外注册监听）。
             self.view
                 .update(cx, |view, _| view.note_caret_focus(body_focused));
@@ -1477,12 +1485,12 @@ impl Element for EditorElement {
                 self.paint_caret(
                     &geometry,
                     display_caret,
-                    body_focused && caret_visible,
+                    body_focused && caret_visible && !object_selected,
                     window,
                 );
             }
             self.view.update(cx, |view, _| {
-                view.caret_painted_last_frame = body_focused && caret_visible;
+                view.caret_painted_last_frame = body_focused && caret_visible && !object_selected;
             });
         });
 

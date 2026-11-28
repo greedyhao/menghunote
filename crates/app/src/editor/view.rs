@@ -61,7 +61,9 @@ use menghunote_editor::{
     FENCE_CARET_OFFSET, FENCE_INSERT, PAIR_CARET_OFFSET, PAIR_INSERT, SINGLE_CARET_OFFSET,
     SINGLE_INSERT, TASK_BOX_DISPLAY,
 };
-use menghunote_storage::rename_links::{plan_wiki_link_renames, scalar_edits_for_renames};
+use menghunote_storage::rename_links::{
+    plan_drawing_embed_renames, plan_wiki_link_renames, scalar_edits_for_renames, WikiLinkRename,
+};
 #[cfg(feature = "sync-ui")]
 use menghunote_storage::session::{
     AdoptError, AdoptOutcome, AppliedHeads, ExternalCommitLease, ExternalCommitTicket, GateError,
@@ -106,6 +108,8 @@ use super::theme;
 mod icons {
     /// lucide `copy`（24×24 viewBox）。
     pub const COPY: &[u8] = include_bytes!("../../assets/icons/copy.svg");
+    /// lucide `maximize-2`：放大/展开（图片与内嵌画布共用）。
+    pub const EXPAND: &[u8] = include_bytes!("../../assets/icons/expand.svg");
 }
 
 /// 会话驱动 pump 间隔：只做内存操作，50 ms 足够跟上 250 ms 的 flush 窗口。
@@ -946,6 +950,10 @@ pub struct EditorView {
     pending_focus_editor: bool,
     /// 本帧悬浮工具条的**窗口坐标**矩形（元素层用它避免把点击误当成正文命中）。
     toolbar_rect: Option<Bounds<Pixels>>,
+    /// 内嵌画布**常驻**放大按钮的窗口矩形（每个可见画布对象一枚）。
+    ///
+    /// 与悬浮 `toolbar_rect` 分开：画布块整行常驻按钮，不依赖 hover/选中。
+    drawing_zoom_rects: Vec<Bounds<Pixels>>,
     /// 本帧表格右下角「加行/加列」浮层的**窗口坐标**矩形（与 `toolbar_rect` 同样
     /// 用于“点击别当正文命中”，也用于 headless 断言浮层不遮挡单元格）。
     table_actions_rect: Option<Bounds<Pixels>>,
@@ -1040,6 +1048,7 @@ impl EditorView {
             pending_cell_focus: false,
             pending_focus_editor: false,
             toolbar_rect: None,
+            drawing_zoom_rects: Vec::new(),
             table_actions_rect: None,
             table_drag: None,
             table_axis_selection: None,
@@ -1363,6 +1372,15 @@ impl EditorView {
     #[must_use]
     pub fn embedded_base(&self, key: &str) -> Option<&Entity<BaseView>> {
         self.embedded_bases.get(key)
+    }
+
+    /// 当前是否选中了某个 Object 块（图片/表格/Mermaid/内嵌画布）。
+    ///
+    /// 选中块时隐藏文本 caret：块是整行原子对象，块尾不该出现一根与块同高的
+    /// “光标”（真机反馈：内嵌画布后面留一条蓝色竖线）。
+    #[must_use]
+    pub fn object_selected(&self) -> bool {
+        self.selected_object_line.is_some()
     }
 
     /// 当前正在编辑源码的对象行（测试/诊断用）。
@@ -1976,6 +1994,8 @@ impl EditorView {
             let left = theme::PAD_X + frame.row_indent(row);
             let row_top = theme::PAD_Y - scroll + frame.row_top_offset(row);
             let selected = highlighted.contains(&object.line());
+            // 内嵌画布：块矩形铺满整行，预览图只占左侧（`preview_rect`）。
+            let mut preview_rect: Option<Bounds<Pixels>> = None;
             let (rect, content) = match object.kind() {
                 menghunote_editor::ObjectKind::Image => {
                     let Some(image) = self.controller.image_of(object) else {
@@ -2125,9 +2145,15 @@ impl EditorView {
                         let state = self.drawing_state(drawing);
                         let (display_width, content_height) =
                             self.drawing_size_for_state(&state, content_width);
-                        let rect = Bounds::new(
+                        let preview = Bounds::new(
                             point(px(left), px(row_top + theme::OBJECT_PADDING)),
                             size(px(display_width), px(content_height)),
+                        );
+                        preview_rect = Some(preview);
+                        // 整行块：选中描边/命中铺满内容区，预览图仍按原比例画在左侧。
+                        let rect = Bounds::new(
+                            point(px(left), px(row_top + theme::OBJECT_PADDING)),
+                            size(px(content_width), px(content_height)),
                         );
                         let (paint_image, paint_state, label) = match state {
                             ImageState::Ready(decoded) => (
@@ -2227,6 +2253,7 @@ impl EditorView {
                 end_line: object.end_line(),
                 row,
                 rect,
+                preview_rect: preview_rect.unwrap_or(rect),
                 content,
                 selected,
             });
@@ -2273,13 +2300,14 @@ impl EditorView {
     ///
     /// 几何来自上一帧 `LayoutFrame`（与绘制/命中同源）；对象滚出可见范围时不在列表里。
     /// 表格矩形的宽度是内容宽度、高度是整个表格高度（点击/断言都共用它）。
+    /// 内嵌画布返回**预览图**矩形（整行块里的实际图像），便于测试点击预览打开。
     #[must_use]
     pub fn object_rects(&self) -> Vec<(usize, Bounds<Pixels>)> {
         self.shared.geometry().map_or_else(Vec::new, |geometry| {
             geometry
                 .objects()
                 .iter()
-                .map(|object| (object.line, object.rect))
+                .map(|object| (object.line, object.preview_rect))
                 .collect()
         })
     }
@@ -2557,6 +2585,10 @@ impl EditorView {
         self.toolbar_rect
             .is_some_and(|rect| rect.contains(&position))
             || self
+                .drawing_zoom_rects
+                .iter()
+                .any(|rect| rect.contains(&position))
+            || self
                 .table_actions_rect
                 .is_some_and(|rect| rect.contains(&position))
             || self
@@ -2617,26 +2649,55 @@ impl EditorView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.select_object_at_position(line, None, window, cx);
+    }
+
+    /// 带点击位置的选中（元素层用）：内嵌画布整行可点，但只有点在**预览图**上
+    /// 才打开目标；点在整行块右侧空白只选中块（不跳转、不落 caret）。
+    pub fn select_object_at_position(
+        &mut self,
+        line: usize,
+        position: Option<Point<Pixels>>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(object) = self.controller.object_at_line(line).cloned() else {
             return;
         };
-        // 内嵌画布（ADR 0025 后续切片）：点击预览 = **打开目标画布笔记**。
-        // 不移动 caret、不进源码模式、不选中对象（选中态只属于可原地绘制的对象）；
-        // 宿主已有的 wiki 打开路径会按标题/路径找到目标画布。
+        // 内嵌画布（ADR 0025 后续切片）：整行是块，但只有点**预览图**才打开目标画布；
+        // 点在整行右侧空白只选中块（不跳转），因此不会把 caret 落到块后面。
+        // 放大用右上角常驻的「⤢」按钮（Obsidian 同款 affordance），不提供编辑按钮。
         if object.kind().is_drawing() {
             if let Some(drawing) = self.controller.drawing_of(&object) {
-                let target = drawing.target().to_owned();
-                cx.emit(EditorEvent::WikiLinkRequested {
-                    target,
-                    heading: None,
+                let preview_hit = position.is_none_or(|position| {
+                    let Some(geometry) = self.shared.geometry() else {
+                        return true;
+                    };
+                    geometry
+                        .objects()
+                        .iter()
+                        .find(|paint| paint.line == line)
+                        .is_some_and(|paint| paint.preview_rect.contains(&position))
                 });
-                eprintln!(
-                    "[menghunote] 点击画布预览（行 {line}）→ 打开目标画布笔记（不改正文/caret）"
-                );
-            }
-            let had_selection = self.selected_object_line.take().is_some()
-                | self.selected_table_cell.take().is_some();
-            if had_selection {
+                if preview_hit {
+                    let target = drawing.target().to_owned();
+                    cx.emit(EditorEvent::WikiLinkRequested {
+                        target,
+                        heading: None,
+                    });
+                    eprintln!(
+                        "[menghunote] 点击画布预览（行 {line}）→ 打开目标画布笔记（不改正文/caret）"
+                    );
+                    let had_selection = self.selected_object_line.take().is_some()
+                        | self.selected_table_cell.take().is_some();
+                    if had_selection {
+                        cx.notify();
+                    }
+                    return;
+                }
+                eprintln!("[menghunote] 点击画布整行空白（行 {line}）→ 只选中块（不跳转/caret）");
+                self.selected_object_line = Some(line);
+                self.selected_table_cell = None;
                 cx.notify();
             }
             return;
@@ -4587,6 +4648,22 @@ impl EditorView {
 
     /// 打开图片放大预览（图片已解码时）。
     pub fn open_object_zoom(&mut self, line: usize, cx: &mut Context<Self>) {
+        // 内嵌画布：预览图来自 `ImageService`（合成 key），与图片同一套放大遮罩。
+        let drawing = self
+            .controller
+            .object_at_line(line)
+            .and_then(|object| self.controller.drawing_of(object).cloned());
+        if let Some(drawing) = drawing {
+            if let ImageState::Ready(decoded) = self.drawing_state(&drawing) {
+                self.zoomed_image = Some(ImageZoom {
+                    image: Arc::clone(&decoded.image),
+                    scale: 1.0,
+                });
+                self.selected_object_line = Some(line);
+                cx.notify();
+            }
+            return;
+        }
         let Some(image) = self.controller.block_image_at_line(line) else {
             return;
         };
@@ -5549,10 +5626,41 @@ impl EditorView {
         }
         let source = self.controller.source_text();
         let renames = plan_wiki_link_renames(&source, old_title, new_title, linked_targets);
+        self.apply_link_renames(&source, renames, timeout)
+    }
+
+    /// 重命名联动：改写当前活动笔记里的**内嵌笔记**目标（`![[旧名.excalidraw]]`）。
+    ///
+    /// 与 [`Self::rewrite_wiki_link_targets`] 同一套活动 driver 路径（不另开会话），
+    /// 只是计划来自 Markdown 解析器的 `drawings`。返回改写的嵌入条数。
+    pub fn rewrite_drawing_embed_targets(
+        &mut self,
+        old_title: &str,
+        new_title: &str,
+        timeout: Duration,
+    ) -> Result<usize, String> {
+        if self.frozen_by_external_commit() {
+            return Err(ui_text::editor_insert_sync_gate_rewrite());
+        }
+        if self.is_composing() {
+            return Err(ui_text::editor_insert_ime_rewrite());
+        }
+        let source = self.controller.source_text();
+        let renames = plan_drawing_embed_renames(&source, old_title, new_title);
+        self.apply_link_renames(&source, renames, timeout)
+    }
+
+    /// 把一份链接改写计划应用到活动 driver（wiki 链接 / 内嵌笔记共用）。
+    fn apply_link_renames(
+        &mut self,
+        source: &str,
+        renames: Vec<WikiLinkRename>,
+        timeout: Duration,
+    ) -> Result<usize, String> {
         if renames.is_empty() {
             return Ok(0);
         }
-        let edits = scalar_edits_for_renames(&source, &renames)?;
+        let edits = scalar_edits_for_renames(source, &renames)?;
         let selection = self.controller.selection();
         let request = self
             .controller
@@ -9164,6 +9272,84 @@ impl EditorView {
         buttons
     }
 
+    /// 内嵌画布右上角**常驻**放大按钮（每个可见画布对象一枚）。
+    ///
+    /// 与悬浮工具条不同：画布块是整行原子对象，放大入口必须一直可见（真机反馈：
+    /// 只有鼠标悬停才出现，用户找不到）。按钮锚在整行右上角，点击打开图片遮罩。
+    fn render_drawing_zoom_buttons(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.drawing_zoom_rects.clear();
+        let Some(geometry) = self.shared.geometry() else {
+            return Vec::new();
+        };
+        let (viewport_width, _) = self.shared.viewport();
+        let left = viewport_width - theme::PAD_X - theme::OBJECT_TOOLBAR_BUTTON_WIDTH;
+        if viewport_width <= 0.0 || left <= 0.0 {
+            return Vec::new();
+        }
+        let mut buttons = Vec::new();
+        for object in geometry
+            .objects()
+            .iter()
+            .filter(|object| object.kind.is_drawing())
+        {
+            let Some(drawing) = self
+                .controller
+                .object_at_line(object.line)
+                .and_then(|entry| self.controller.drawing_of(entry).cloned())
+            else {
+                continue;
+            };
+            if is_base_embed_target(drawing.target())
+                || !matches!(self.drawing_state(&drawing), ImageState::Ready(_))
+            {
+                continue;
+            }
+            let top = ((object.rect.origin.y - geometry.origin.y).as_f32()
+                + theme::OBJECT_TOOLBAR_GAP)
+                .max(0.0);
+            self.drawing_zoom_rects.push(Bounds::new(
+                point(geometry.origin.x + px(left), geometry.origin.y + px(top)),
+                size(
+                    px(theme::OBJECT_TOOLBAR_BUTTON_WIDTH),
+                    px(theme::OBJECT_TOOLBAR_HEIGHT),
+                ),
+            ));
+            let line = object.line;
+            let selector = format!("drawing-zoom-{}", object.index);
+            buttons.push(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(theme::OBJECT_TOOLBAR_BUTTON_WIDTH))
+                    .h(px(theme::OBJECT_TOOLBAR_HEIGHT))
+                    .rounded(px(6.0))
+                    .bg(theme::object_toolbar_bg())
+                    .border(px(1.0))
+                    .border_color(theme::object_toolbar_border())
+                    .text_color(theme::object_toolbar_text())
+                    .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                    .child(
+                        svg()
+                            .data(icons::EXPAND)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(theme::object_toolbar_text()),
+                    )
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.open_object_zoom(line, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        buttons
+    }
+
     fn render_object_toolbar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let line = self.toolbar_target_line()?;
         let geometry = self.shared.geometry()?;
@@ -9171,13 +9357,12 @@ impl EditorView {
             .objects()
             .iter()
             .find(|object| object.line == line)?;
-        // 内嵌画布没有工具条：单击预览直接打开目标画布笔记（ADR 0025 后续切片），
-        // 不提供「编辑源码」「放大」等原地动作。
+        // 内嵌画布走常驻按钮（`render_drawing_zoom_buttons`），不参与悬浮工具条。
         if object.kind.is_drawing() {
             return None;
         }
-        // 表格没有“放大”（ADR 0019 S3a：工具条只需要编辑源码）。
-        // Mermaid 没有“放大”，但提供「重新渲染」（失败/改主题后可重试；M2）。
+        // 图片有“放大”；表格只有「编辑源码」（ADR 0019 S3a）；Mermaid 有
+        // 「重新渲染」+「编辑源码」。
         let has_zoom = object.kind.is_image();
         let has_rerender = object.kind.is_mermaid();
         let button_count = if has_zoom || has_rerender { 2.0 } else { 1.0 };
@@ -9222,8 +9407,29 @@ impl EditorView {
                 .child(SharedString::from(label))
         };
 
+        let icon_button = |id: &'static str, icon: &'static [u8]| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(theme::OBJECT_TOOLBAR_BUTTON_WIDTH))
+                .h_full()
+                .rounded(px(6.0))
+                .text_color(theme::object_toolbar_text())
+                .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                .child(
+                    svg()
+                        .data(icon)
+                        .size(px(15.0))
+                        .flex_shrink_0()
+                        .text_color(theme::object_toolbar_text()),
+                )
+        };
+
         let zoom = has_zoom.then(|| {
-            button("object-toolbar-zoom", "⊕").on_click(cx.listener(
+            icon_button("object-toolbar-zoom", icons::EXPAND).on_click(cx.listener(
                 move |view, _event: &ClickEvent, _window, cx| {
                     view.open_object_zoom(target_line, cx);
                 },
@@ -10052,6 +10258,7 @@ impl Render for EditorView {
         // 工具条/表格边缘浮层/右键菜单/代码块复制按钮每帧重建：目标对象/几何变化时
         // 自动跟随，None 时清空命中矩形。
         self.toolbar_rect = None;
+        self.drawing_zoom_rects.clear();
         self.table_actions_rect = None;
         self.context_menu_rect = None;
         self.table_handle_rects.clear();
@@ -10060,6 +10267,7 @@ impl Render for EditorView {
         let cell_editor = self.render_table_cell_editor(cx);
         // 代码块右上角「复制」按钮：压住正文，但在单元格输入框/工具条/菜单之下。
         let code_copy_buttons = self.render_code_copy_buttons(cx);
+        let drawing_zoom_buttons = self.render_drawing_zoom_buttons(cx);
         let toolbar = self.render_object_toolbar(cx);
         let table_actions = self.render_table_actions(cx);
         let context_menu = self.render_context_menu(cx);
@@ -10153,6 +10361,7 @@ impl Render for EditorView {
                     .children(embedded_bases)
                     .when_some(properties, |this, panel| this.child(panel))
                     .children(code_copy_buttons)
+                    .children(drawing_zoom_buttons)
                     .when_some(axis_selection, |this, selection| this.child(selection))
                     .when_some(cell_editor, |this, editor| this.child(editor))
                     .children(drag_handles)

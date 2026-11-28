@@ -627,9 +627,27 @@ pub struct RenameInput {
 }
 
 impl RenameInput {
-    /// 新建标题输入框：预填 `initial` 并**全选**。
+    /// 新建标题输入框：预填 `initial`，默认选区**不含类型后缀**（`.excalidraw` / `.base`）。
+    ///
+    /// 普通笔记仍全选；画布/`.base` 只选主名，避免用户一次输入把后缀替换掉。
+    /// 改后缀需手动移到末尾（提交时会提醒类型可能变化）。
     pub fn new(initial: &str, cx: &mut Context<Self>) -> Self {
-        Self::new_with_mode(initial, RenameMode::Title, cx)
+        Self::new_title_selecting_range(
+            initial,
+            crate::drawing::rename_selection_range(initial),
+            cx,
+        )
+    }
+
+    /// 标题语义 + 指定初始选区（侧栏重命名 / 新建笔记自动改名共用）。
+    fn new_title_selecting_range(
+        initial: &str,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut state = RenameState::selecting_all(initial);
+        state.set_selection(range.start, range.end);
+        Self::new_with_state(RenameMode::Title, state, cx)
     }
 
     /// 新建表格单元格输入框：预填 `initial`，光标在**末尾**（单击单元格的默认落点）。
@@ -682,8 +700,11 @@ impl RenameInput {
     /// （如「未命名笔记」）不是用户想要的，全选后一次输入就能整体替换；
     /// 点击进入编辑则不能预选（用户是来补充/修改，不是来覆盖）。
     pub fn new_note_title_selected(initial: &str, cx: &mut Context<Self>) -> Self {
-        let mut input =
-            Self::new_with_state(RenameMode::Title, RenameState::selecting_all(initial), cx);
+        let mut input = Self::new_title_selecting_range(
+            initial,
+            crate::drawing::rename_selection_range(initial),
+            cx,
+        );
         input.large_title = true;
         input
     }

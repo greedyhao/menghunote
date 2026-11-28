@@ -33,7 +33,8 @@ use menghunote_bases_core::context::NoteLookup;
 use menghunote_bases_query::{fresh_rng, SystemClock, ViewChange};
 use menghunote_editor::EditorController;
 use menghunote_storage::rename_links::{
-    link_sources_for_note, rewrite_link_sources, RenameLinkOptions, DEFAULT_REWRITE_TIMEOUT,
+    drawing_embed_sources_for_title, link_sources_for_note, rewrite_drawing_embed_sources,
+    rewrite_link_sources, RenameLinkOptions, DEFAULT_REWRITE_TIMEOUT,
 };
 #[cfg(feature = "sync-ui")]
 use menghunote_storage::session::{
@@ -2963,6 +2964,9 @@ impl AppShell {
             &overlay,
             |shell, overlay, event: &DrawingOverlayEvent, cx| match *event {
                 DrawingOverlayEvent::Save => shell.save_drawing_overlay(overlay.clone(), cx),
+                DrawingOverlayEvent::SaveInPlace => {
+                    shell.save_drawing_overlay_in_place(cx);
+                }
                 DrawingOverlayEvent::Close => shell.close_drawing_overlay(cx),
             },
         );
@@ -3019,6 +3023,42 @@ impl AppShell {
         self.drawing_events = None;
         // 保存后显示占位页，不把焦点交给隐藏的 JSON 编辑器。
         self.pending_focus_editor = !self.active_is_drawing();
+        self.notice = Some(crate::ui_text::drawing_saved());
+        cx.notify();
+    }
+
+    /// `Ctrl/Cmd+S`：把场景 JSON 写回活动编辑器，但**保持覆盖层打开**。
+    ///
+    /// 与「保存并关闭」共用同一条写回路径，区别只在收尾：成功后把覆盖层当前
+    /// 场景记为已保存（脏判定基准），不丢弃实体；失败同样保留覆盖层以便重试。
+    /// vendor 的 `Ctrl+S` 默认打开「Save to…」文件对话框（导出场景文件），
+    /// 覆盖层在捕获阶段拦截并改发本事件。
+    fn save_drawing_overlay_in_place(&mut self, cx: &mut Context<Self>) {
+        let Some(overlay) = self.drawing.clone() else {
+            return;
+        };
+        let Some(view) = self.active.as_ref().map(|active| active.view.clone()) else {
+            self.notice = Some(crate::ui_text::drawing_save_failed("没有打开的笔记"));
+            cx.notify();
+            return;
+        };
+        let json = match overlay.read(cx).scene_json(cx) {
+            Ok(json) => json,
+            Err(error) => {
+                eprintln!("[menghunote] 画布序列化失败（Ctrl+S）：{error}");
+                self.notice = Some(crate::ui_text::drawing_save_failed(&error));
+                cx.notify();
+                return;
+            }
+        };
+        let applied = view.update(cx, |view, cx| view.replace_source_text(&json, cx));
+        if !applied {
+            self.notice = Some(crate::ui_text::drawing_save_failed("编辑器未受理整篇替换"));
+            cx.notify();
+            return;
+        }
+        overlay.update(cx, |overlay, cx| overlay.mark_saved(cx));
+        eprintln!("[menghunote] 画布已保存（Ctrl+S，{} 字节）", json.len());
         self.notice = Some(crate::ui_text::drawing_saved());
         cx.notify();
     }
@@ -3081,7 +3121,11 @@ impl AppShell {
             || self.graph.is_some()
             || self.template_picker.is_some()
             || self.history_panel.is_some()
-            || self.trash_panel.is_some();
+            || self.trash_panel.is_some()
+            // 行内重命名（侧栏 F2/右键、顶部标题）需要键盘焦点：画布覆盖层里的
+            // vendor 编辑器每帧自抢焦点，不让位的话按键会全进画布。
+            || self.editing.is_some()
+            || self.title_edit.is_some();
         #[cfg(feature = "sync-ui")]
         {
             base || self.settings_open || self.daily_template_picker.is_some()
@@ -3988,6 +4032,16 @@ impl AppShell {
             .find(|entry| entry.node_id == node_id)
             .cloned();
         let old_title = entry.as_ref().map(|entry| entry.title.clone());
+        // 允许用户改后缀（手动），但必须提醒类型可能变化；不允许静默把画布变普通笔记。
+        let suffix_warning = entry
+            .as_ref()
+            .filter(|entry| entry.is_note())
+            .and_then(|entry| {
+                let old_suffix = drawing::title_suffix(&entry.title);
+                let new_suffix = drawing::title_suffix(&title);
+                (!old_suffix.eq_ignore_ascii_case(new_suffix))
+                    .then(|| crate::ui_text::sidebar_rename_suffix_changed(old_suffix, new_suffix))
+            });
         if old_title.as_deref() == Some(title.as_str()) {
             trace_menu!("[menghunote] 重命名未变化，直接退出 node={node_id}");
             self.notice = None;
@@ -4050,6 +4104,13 @@ impl AppShell {
                 }
             } else {
                 self.notice = None;
+            }
+            if let Some(warning) = suffix_warning {
+                // 链接联动结果更重要，但后缀提醒也必须可见：追加在提示末尾。
+                self.notice = Some(match self.notice.take() {
+                    Some(existing) if !existing.is_empty() => format!("{existing}；{warning}"),
+                    _ => warning,
+                });
             }
         }
         cx.notify();
@@ -4159,6 +4220,73 @@ impl AppShell {
                     "[menghunote] 重命名联动：来源「{}」未更新：{}",
                     failure.title, failure.message
                 );
+            }
+        }
+        // 内嵌笔记（`![[旧名.excalidraw]]` / `.base`）不写 `links` 派生表，单独扫全库
+        // 正文改写；活动笔记走活动 driver（与 wiki 链接同一原则，避免双会话覆盖）。
+        match drawing_embed_sources_for_title(&self.vault, old_title) {
+            Ok(sources) => {
+                let mut deferred_drawings = Vec::new();
+                for source in sources {
+                    if active_note_id.as_deref() == Some(source.note_id.as_str()) {
+                        let Some(active) = self.active.as_ref() else {
+                            deferred_drawings.push(source);
+                            continue;
+                        };
+                        let view = active.view.clone();
+                        let result = view.update(cx, |view, cx| {
+                            let result = view.rewrite_drawing_embed_targets(
+                                old_title,
+                                new_title,
+                                DEFAULT_REWRITE_TIMEOUT,
+                            );
+                            cx.notify();
+                            result
+                        });
+                        match result {
+                            Ok(0) => {}
+                            Ok(links) => {
+                                totals.notes_updated += 1;
+                                totals.links_rewritten += links;
+                            }
+                            Err(message) => {
+                                eprintln!(
+                                    "[menghunote] 重命名联动：活动笔记内嵌改写失败 note={}：{message}",
+                                    source.note_id
+                                );
+                                totals.notes_failed += 1;
+                            }
+                        }
+                    } else {
+                        deferred_drawings.push(source);
+                    }
+                }
+                if !deferred_drawings.is_empty() {
+                    let options = RenameLinkOptions {
+                        peer_id: self.peer_id,
+                        sync: self.sync,
+                        timeout: DEFAULT_REWRITE_TIMEOUT,
+                    };
+                    let report = rewrite_drawing_embed_sources(
+                        &self.vault,
+                        &deferred_drawings,
+                        old_title,
+                        new_title,
+                        options,
+                    );
+                    totals.notes_updated += report.notes_updated;
+                    totals.links_rewritten += report.links_rewritten;
+                    totals.notes_failed += report.notes_failed;
+                    for failure in &report.failures {
+                        eprintln!(
+                            "[menghunote] 重命名联动：内嵌来源「{}」未更新：{}",
+                            failure.title, failure.message
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("[menghunote] 重命名联动：扫描内嵌笔记失败：{error}");
             }
         }
         eprintln!(

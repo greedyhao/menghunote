@@ -9,7 +9,9 @@
 //! - 打开画布笔记时照常创建 [`crate::editor::view::EditorView`]（正文是 JSON 文本），
 //!   再在内容区叠一层 Excalidraw 覆盖层；vendor 命中已按画布原点校正，侧栏保持可见；
 //! - 保存 = 把 [`gpui_excalidraw::Editor::scene_json`] 一次性写回活动编辑器的源文
-//!   （一条 replace-all 编辑 / 一个撤销组），然后关闭覆盖层；
+//!   （一条 replace-all 编辑 / 一个撤销组），然后关闭覆盖层；`Ctrl/Cmd+S` 是
+//!   **就地保存**：只写回、不关闭覆盖层（vendor 默认的 `Ctrl+S` 会弹「Save to…」
+//!   文件对话框，已被覆盖层在捕获阶段拦截）；
 //! - 离开画布（切换笔记 / 重命名当前画布 / 删除活动笔记 / 关窗）时**自动保存**
 //!   未提交的场景，用户不必记得点「保存并关闭」；显式「关闭（不保存）」仍然丢弃；
 //! - 取消 = 丢弃覆盖层，正文一个字节都不动。
@@ -36,6 +38,8 @@
 //! - vendor 的命中用**窗口坐标**（`MouseDownEvent.position` 直接当画布坐标），
 //!   覆盖层挂在编辑器内容区；保存/关闭动作放在 shell 状态栏，不用悬浮 bar；
 //! - 画布预览不跟随缩略图缩放/分页缓存（`ImageService` 的 LRU 预算内按主题缓存）。
+
+use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{div, App, Context, Entity, Render, Window};
@@ -150,6 +154,36 @@ pub fn is_drawing_title(title: &str) -> bool {
     title.to_ascii_lowercase().ends_with(DRAWING_SUFFIX)
 }
 
+/// 标题的类型后缀（`.excalidraw` / `.base`，大小写不敏感；没有则空串）。
+///
+/// 只用于重命名时的**选区**与**后缀变更提醒**，不改变标题本身。
+#[must_use]
+pub fn title_suffix(title: &str) -> &str {
+    let lower = title.to_ascii_lowercase();
+    if lower.ends_with(DRAWING_SUFFIX) {
+        &title[title.len() - DRAWING_SUFFIX.len()..]
+    } else if lower.ends_with(".base") {
+        &title[title.len() - ".base".len()..]
+    } else {
+        ""
+    }
+}
+
+/// 行内重命名的默认选区：**只选主名，不选类型后缀**。
+///
+/// 画布/`.base` 笔记改名时用户通常只想改主名；把 `.excalidraw` / `.base` 留在
+/// 选区内会被一次键入整体替换掉，笔记类型意外改变。普通笔记（无类型后缀）仍全选。
+/// 用户要改后缀时手动移到末尾编辑即可（提交时会提醒）。
+#[must_use]
+pub fn rename_selection_range(title: &str) -> Range<usize> {
+    let suffix_len = title_suffix(title).len();
+    if suffix_len > 0 && suffix_len < title.len() {
+        0..title.len() - suffix_len
+    } else {
+        0..title.len()
+    }
+}
+
 /// 侧栏/标题栏展示用的标题。
 ///
 /// 当前**保留原样**（含 `.excalidraw` 后缀）：用户能一眼看出这是画布笔记，
@@ -222,6 +256,16 @@ impl DrawingSession {
             .map_or(true, |current| current != self.initial_json)
     }
 
+    /// 把当前场景记为**已保存**（`Ctrl+S` 就地保存后调用）。
+    ///
+    /// 只更新脏判定基准，不写正文（写正文由宿主 `AppShell` 完成）；序列化失败时
+    /// 保持旧基准，下一次离开仍会触发自动保存，不会静默丢改动。
+    pub fn mark_saved(&mut self, cx: &App) {
+        if let Ok(current) = self.scene_json(cx) {
+            self.initial_json = current;
+        }
+    }
+
     /// Excalidraw 编辑器实体（渲染用）。
     #[must_use]
     pub fn editor(&self) -> &Entity<Editor> {
@@ -243,6 +287,11 @@ fn editor_theme() -> ExcalidrawTheme {
 pub enum DrawingOverlayEvent {
     /// 「保存并关闭」：把 `scene_json()` 写回活动编辑器。
     Save,
+    /// `Ctrl/Cmd+S`：把 `scene_json()` 写回活动编辑器，但**保持覆盖层打开**。
+    ///
+    /// vendor 自己的 `Ctrl+S` 会打开「Save to…」文件对话框（导出场景文件），
+    /// 那不是画布笔记的保存语义；覆盖层在捕获阶段拦下它，改为写回笔记正文。
+    SaveInPlace,
     /// 「关闭（不保存）」：丢弃覆盖层改动。
     Close,
 }
@@ -300,15 +349,36 @@ impl DrawingOverlay {
     pub fn dirty(&self, cx: &App) -> bool {
         self.session.dirty(cx)
     }
+
+    /// 标记当前场景已保存（`Ctrl/Cmd+S` 就地保存后由宿主调用）。
+    pub fn mark_saved(&mut self, cx: &App) {
+        self.session.mark_saved(cx);
+    }
 }
 
 impl Render for DrawingOverlay {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.session.editor().clone();
         // 覆盖层只占编辑器内容区；保存/关闭动作在 shell 状态栏，避免遮挡
         // Excalidraw 自己的工具栏。
         div()
             .id("drawing-overlay")
+            // `Ctrl/Cmd+S`：在**捕获阶段**先于 vendor 处理。vendor 的 `Ctrl+S`
+            // 打开「Save to…」文件对话框（导出场景文件），不是画布笔记的保存；
+            // 这里改为发 `SaveInPlace`，由宿主写回正文、覆盖层保持打开。
+            .capture_key_down(
+                cx.listener(|_overlay, event: &gpui::KeyDownEvent, window, cx| {
+                    let keystroke = &event.keystroke;
+                    if (keystroke.modifiers.control || keystroke.modifiers.platform)
+                        && !keystroke.modifiers.alt
+                        && keystroke.key.eq_ignore_ascii_case("s")
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.emit(DrawingOverlayEvent::SaveInPlace);
+                    }
+                }),
+            )
             // 测试元数据（只读断言用）：覆盖层存在 = 打开；`debug_bounds` 为 `None` = 关闭。
             .debug_selector(|| "drawing-overlay".to_string())
             .absolute()
@@ -346,6 +416,27 @@ mod tests {
         // 非 ASCII 标题不受 ASCII 折叠影响。
         assert!(is_drawing_title("画布.excalidraw"));
         assert!(!is_drawing_title("画布.画布"));
+    }
+
+    #[test]
+    fn rename_selection_excludes_type_suffix() {
+        assert_eq!(super::title_suffix("未命名画布.excalidraw"), ".excalidraw");
+        assert_eq!(super::title_suffix("书单.BASE"), ".BASE");
+        assert_eq!(super::title_suffix("普通笔记"), "");
+        assert_eq!(
+            super::rename_selection_range("未命名画布.excalidraw"),
+            0.."未命名画布".len()
+        );
+        assert_eq!(super::rename_selection_range("书单.base"), 0.."书单".len());
+        assert_eq!(
+            super::rename_selection_range("普通笔记"),
+            0.."普通笔记".len()
+        );
+        // 纯后缀（没有主名）：仍全选，避免空选区。
+        assert_eq!(
+            super::rename_selection_range(".excalidraw"),
+            0..".excalidraw".len()
+        );
     }
 
     #[test]

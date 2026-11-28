@@ -1016,15 +1016,52 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   写回活动编辑器（一条 `EditRequest`/一个撤销组），序列化或写入失败则**中止离开**
   （覆盖层保留）；「关闭（不保存）」仍显式丢弃。空串/纯空白按**空场景**导出空白
   PNG（嵌入显示空白画布，不再误报不存在）。重命名/删除**其它**节点不再误丢当前画布。
-  测试：`headless_excalidraw` **25**（新增切换自动保存、关窗自动保存、空画布嵌入
-  空白预览）、`drawing::tests` **10**；fmt/clippy 干净。**Windows 真机复验待用户
-  （画布内画几笔 → 直接切笔记或关窗 → 重开；嵌入空画布应显示空白）**。详见
+  **画布改名联动内嵌 + 缺失块编辑（2026-11-27 真机反馈）**：重命名画布笔记后，
+  全库正文里的 `![[旧名.excalidraw]]` / `.base` 自动改写成新标题（storage
+  `drawing_embed_sources_for_title` 扫全库正文，活动笔记走
+  `rewrite_drawing_embed_targets`；保留路径前缀/别名；此前只改 `[[wiki]]`，
+  改名后旧嵌入显示「画布笔记不存在」）。内嵌画布是**整行块**（`ObjectPaint.rect`
+  铺满内容宽、`preview_rect` 只画预览图），右上角**常驻「⤢ 放大」**按钮（不依赖
+  hover，每个可见画布一枚 `drawing-zoom-<i>`），不给「编辑源码」；点预览打开目标，
+  点整行右侧空白只选中块、不跳转、不落 caret（选中块时隐藏 caret）。行内重命名
+  默认**只选主名、不选 `.excalidraw`/`.base` 后缀**；
+  用户手动改后缀时允许提交，但提示「笔记类型可能随之改变」（不自动保留后缀）。
+  回归：`headless_excalidraw::renaming_canvas_rewrites_existing_embeds`、
+  `embedded_drawing_toolbar_offers_zoom_but_not_edit_source`、
+  `clicking_embedded_drawing_row_blank_selects_block_without_caret`、
+  `removing_canvas_suffix_warns_but_is_allowed`、storage `rename_links` 10 个。
+  **手写笔无原生支持**：GPUI 只暴露鼠标事件，无压感/倾斜/橡皮擦；自由笔用速度
+  模拟压感（`simulate_pressure`）。真压感需要平台层 `WM_POINTER` + GPUI 事件扩展。
+  **画布重命名让位（2026-11-27 真机反馈）**：画布打开时侧栏 F2/右键「重命名」
+  与顶部标题重命名会让覆盖层暂时不渲染，焦点归行内输入框（vendor 每帧自抢焦点，
+  否则键入全进画布、文件名改不了）；`drawing_yields_to_modal()` 加入
+  `editing.is_some() || title_edit.is_some()`。回归：
+  `headless_excalidraw::renaming_a_canvas_note_keeps_keys_in_the_rename_input`；
+  画布 28 / 侧栏交互 13 / ui 9 / wiki 重命名 2 全绿。
+  **注意**：行内重命名默认全选整段标题，直接输入会替换掉 `.excalidraw` 后缀；
+  若希望自动保留后缀，需要再改 rename 提交逻辑（本轮未做）。
+  **Object 命中改为 rect-strict（2026-11-27 真机反馈）**：点击内嵌画布块末尾的空白
+  会误打开目标画布；根因是 `geometry.object_at` 只按行命中（整行都算对象块）。
+  现改为必须落在 `ObjectPaint.rect` 内，块右侧空白/上下内边距正常落 caret；
+  图片/表格/Mermaid/Base 同一入口一并收紧（表格单元格仍按 cell rect 命中）。
+  回归：`headless_excalidraw::clicking_whitespace_around_embedded_drawing_does_not_open_it`、
+  `headless_images::clicking_whitespace_around_an_image_does_not_select_it`；
+  图片 13 / excalidraw 27 / 表格 49 / ui 9 / import 11 / bases 35 / mermaid 5 全绿。
+  **Windows 真机复验待用户（点块右侧/下方空白不应选中或打开）**。
+  **`Ctrl/Cmd+S` 直接保存正文**（2026-11-27 追加）：覆盖层在捕获阶段拦截 vendor
+  的「Save to…」文件对话框，把场景 JSON 写回活动编辑器并**保持覆盖层打开**、
+  清除脏标记；写回失败保留覆盖层并提示。vendor 工具栏的「Save to…」菜单项仍是
+  **导出场景文件**，不写笔记正文。
+  测试：`headless_excalidraw` **26**（新增切换自动保存、关窗自动保存、空画布嵌入
+  空白预览、`Ctrl+S` 就地保存且不弹 vendor 对话框）、`drawing::tests` **10**；
+  fmt/clippy 干净。**Windows 真机复验待用户（画布内画几笔 → 直接切笔记或关窗 →
+  重开；`Ctrl+S` 不应弹保存路径；嵌入空画布应显示空白）**。详见
   [`docs/notes/excalidraw.md`](docs/notes/excalidraw.md) §8、
   [`docs/notes/excalidraw-embed.md`](docs/notes/excalidraw-embed.md) §1。
 
 - **i18n 文案迁移收口（2026-11-27）**：ADR 0020 §9.5 的文案项全部迁完——
   图谱/搜索 **44**、同步面板 **168**、onboarding **117**、编辑器 **47**、
-  侧栏/历史/回收站 **86**、设置页/指纹 **65**，合计 **527** key（中英各 527 条；
+  侧栏/历史/回收站 **86**、设置页/指纹 **65**，合计 **528** key（中英各 528 条；
   catalog 总计 **906** 条/语言）。中文逐字不变、动态数据/错误原文/日志不译、
   `debug_selector` 未变；各切片测试与 app 默认 **1199** / dev-sync **1349** 全绿。
   剩余仅非文案项：日期/数字/相对时间格式化、RTL、字体/CJK 换行、复数

@@ -8,8 +8,9 @@ use std::time::Duration;
 use support::*;
 
 use menghunote_storage::rename_links::{
-    link_sources_for_note, plan_wiki_link_renames, rewrite_link_sources, scalar_edits_for_renames,
-    RenameLinkOptions, WikiLinkRename,
+    drawing_embed_sources_for_title, link_sources_for_note, plan_drawing_embed_renames,
+    plan_wiki_link_renames, rewrite_drawing_embed_sources, rewrite_link_sources,
+    scalar_edits_for_renames, RenameLinkOptions, WikiLinkRename,
 };
 use menghunote_storage::{materialize_body, BodyDoc, Value, Vault};
 
@@ -362,4 +363,60 @@ fn rewrite_failure_does_not_roll_back_other_sources() {
     assert_eq!(report.failures.len(), 1);
     assert_eq!(report.failures[0].note_id, "note-broken");
     assert_eq!(body_md(&vault, "note-ok"), "[[新目标]]");
+}
+
+#[test]
+fn plan_drawing_embed_renames_preserves_alias_and_path_prefix() {
+    let source = "![[旧画布.excalidraw|别名]]\n\n![[Folder/旧画布.excalidraw]]\n\n![[旧画布.excalidraw#标题]]\n";
+    let renames = plan_drawing_embed_renames(source, "旧画布.excalidraw", "新画布.excalidraw");
+    assert_eq!(renames.len(), 2, "{renames:?}");
+    assert_eq!(
+        apply_renames(source, &renames),
+        "![[新画布.excalidraw|别名]]\n\n![[Folder/新画布.excalidraw]]\n\n![[旧画布.excalidraw#标题]]\n",
+        "只改 target 的 basename；带 #标题 的写法解析器不认，保持原样"
+    );
+}
+
+#[test]
+fn drawing_embed_sources_are_scanned_and_rewritten() {
+    let (_dir, vault) = fresh_vault();
+    let target = seed_tree_note(
+        &vault,
+        "node-dst",
+        "note-dst",
+        "doc-dst",
+        "旧画布.excalidraw",
+    );
+    let source = seed_tree_note(&vault, "node-src", "note-src", "doc-src", "入口");
+    source
+        .insert_scalars(0, "![[旧画布.excalidraw]]")
+        .expect("写正文");
+    target.insert_scalars(0, "{}").expect("写画布正文");
+    commit_and_materialize(&vault, "note-src", &source);
+    commit_and_materialize(&vault, "note-dst", &target);
+    vault
+        .exec(
+            "UPDATE tree SET title = '新画布.excalidraw' WHERE note_id = 'note-dst'",
+            &[],
+        )
+        .expect("改标题");
+
+    let sources =
+        drawing_embed_sources_for_title(&vault, "旧画布.excalidraw").expect("扫描内嵌来源");
+    assert_eq!(sources.len(), 1, "{sources:?}");
+    assert_eq!(sources[0].note_id, "note-src");
+    let report = rewrite_drawing_embed_sources(
+        &vault,
+        &sources,
+        "旧画布.excalidraw",
+        "新画布.excalidraw",
+        RenameLinkOptions {
+            peer_id: PEER_A,
+            sync: None,
+            timeout: Duration::from_millis(1500),
+        },
+    );
+    assert_eq!(report.notes_updated, 1, "{report:?}");
+    assert_eq!(report.links_rewritten, 1, "{report:?}");
+    assert_eq!(body_md(&vault, "note-src"), "![[新画布.excalidraw]]");
 }

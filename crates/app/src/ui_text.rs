@@ -232,6 +232,17 @@ pub fn sidebar_rename_links_rewritten(
     )
 }
 
+/// 重命名时类型后缀改变（空串显示为「—」）：允许提交，但提醒笔记类型可能变化。
+#[must_use]
+pub fn sidebar_rename_suffix_changed(from: &str, to: &str) -> String {
+    let from = if from.is_empty() { "—" } else { from };
+    let to = if to.is_empty() { "—" } else { to };
+    t_with(
+        msg::sidebar::RENAME_SUFFIX_CHANGED,
+        &[("from", from), ("to", to)],
+    )
+}
+
 /// 链接联动失败篇数非零时的后缀「（可重试）」。
 #[must_use]
 pub fn sidebar_rename_retry_suffix() -> String {

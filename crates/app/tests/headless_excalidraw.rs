@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use gpui::{
-    div, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
+    div, point, px, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
     NavigationDirection, ParentElement as _, Render, Styled as _, TestAppContext,
     VisualTestContext,
 };
@@ -1124,5 +1124,385 @@ async fn clicking_embedded_drawing_opens_the_target_canvas(cx: &mut TestAppConte
     assert!(
         cx.debug_bounds("drawing-overlay").is_some(),
         "打开画布后必须出现覆盖层"
+    );
+}
+
+/// `Ctrl+S` 必须**直接保存**画布笔记正文（写回活动编辑器），不能弹 vendor 的
+/// 「Save to…」文件对话框（那是导出场景文件，不是笔记保存）。
+#[gpui::test]
+async fn ctrl_s_saves_in_place_without_vendor_save_dialog(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("ctrl-s");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    inject_rectangle(&overlay, cx);
+    assert!(
+        cx.update(|_window, app| overlay.read(app).dirty(app)),
+        "注入矩形后场景必须是脏的"
+    );
+
+    let editor = cx.update(|_window, app| overlay.read(app).editor_entity());
+    assert!(
+        !cx.update(|_window, app| editor.read(app).save_dialog_open()),
+        "Ctrl+S 之前不能有 vendor 保存对话框"
+    );
+
+    // 点击画布确保焦点在覆盖层内（vendor 每帧自抢焦点，点击只是兜底）。
+    let bounds = cx.debug_bounds("drawing-editor").expect("画布必须可见");
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+
+    assert!(overlay_open(&host, cx), "Ctrl+S 必须保持覆盖层打开");
+    assert!(
+        !cx.update(|_window, app| editor.read(app).save_dialog_open()),
+        "Ctrl+S 不能弹 vendor 的「Save to…」对话框"
+    );
+    assert!(
+        !cx.update(|_window, app| overlay.read(app).dirty(app)),
+        "Ctrl+S 后场景必须回到干净状态"
+    );
+
+    let view = active_view(&host, cx);
+    let source = source_of(&view, cx);
+    assert!(
+        source.contains("\"type\": \"rectangle\""),
+        "Ctrl+S 必须把矩形写回正文：{source}"
+    );
+    assert_eq!(
+        source,
+        overlay_scene_json(&overlay, cx),
+        "正文必须与覆盖层当前场景逐字一致"
+    );
+}
+
+/// 点击内嵌画布块**之外**的空白（同一行右侧 / 块下方内边距）不能打开目标画布；
+/// 只有落在预览矩形内部才打开（真机反馈：点块末尾会误跳转）。
+#[gpui::test]
+async fn clicking_whitespace_around_embedded_drawing_does_not_open_it(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("embed-whitespace");
+    let mut scene = gpui_excalidraw::core::scene::Scene::new();
+    scene.add(gpui_excalidraw::core::factory::new_rectangle(
+        10.0,
+        20.0,
+        120.0,
+        80.0,
+        &gpui_excalidraw::core::factory::ElementOptions::default(),
+    ));
+    let scene_json =
+        gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
+            .expect("序列化画布失败");
+    seed_note(&vault, "目标画布.excalidraw", &scene_json);
+    seed_note(&vault, "嵌入入口", "![[目标画布.excalidraw]]\n");
+
+    let (host, cx) = open_shell(cx, vault.clone());
+    let row = tree_row(&vault, "嵌入入口");
+    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
+    click_selector(cx, selector);
+    let view = active_view(&host, cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(view.settle_images(std::time::Duration::from_secs(10), cx));
+        });
+    });
+    cx.run_until_parked();
+    let rect = cx
+        .update(|_window, app| view.read(app).object_rects())
+        .into_iter()
+        .next()
+        .map(|(_, rect)| rect)
+        .expect("嵌入预览必须有矩形");
+
+    for (label, position) in [
+        (
+            "块右侧空白",
+            point(rect.origin.x + rect.size.width + px(24.0), rect.center().y),
+        ),
+        (
+            "块下方空白",
+            point(rect.center().x, rect.origin.y + rect.size.height + px(4.0)),
+        ),
+    ] {
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| host.read(app).shell.read(app).active_note_title()),
+            Some("嵌入入口".to_owned()),
+            "{label}不能打开目标画布"
+        );
+        assert!(
+            cx.debug_bounds("drawing-overlay").is_none(),
+            "{label}不能出现画布覆盖层"
+        );
+    }
+}
+
+/// 画布笔记重命名时，画布覆盖层必须**让位**给行内输入框：vendor 编辑器每帧自抢
+/// 焦点，若不让位，键入会全进画布（真机反馈：Excalidraw 文件改不了名）。
+#[gpui::test]
+async fn renaming_a_canvas_note_keeps_keys_in_the_rename_input(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("rename-canvas");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+    click_selector(cx, "sidebar-new-drawing");
+    assert!(overlay_open(&host, cx), "新建画布后必须打开覆盖层");
+
+    let row = tree_row(&vault, "未命名画布.excalidraw");
+    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
+    let bounds = cx.debug_bounds(selector).expect("画布行必须可见");
+    cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename = cx.debug_bounds("menu-item-0").expect("菜单第一项是重命名");
+    cx.simulate_click(rename.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|_window, app| host.read(app).shell.read(app).is_renaming()),
+        "右键「重命名」必须进入行内编辑"
+    );
+    assert!(
+        cx.debug_bounds("drawing-overlay").is_none(),
+        "重命名时画布覆盖层必须让位（否则 vendor 会抢走键盘焦点）"
+    );
+    let input = cx
+        .update(|_window, app| host.read(app).shell.read(app).rename_input())
+        .expect("重命名输入框必须存在");
+    let (text, selected, focused) = cx.update(|window, app| {
+        let input = input.read(app);
+        (
+            input.state().text().to_owned(),
+            input.state().selected_byte_range(),
+            input.is_focused(window),
+        )
+    });
+    assert_eq!(text, "未命名画布.excalidraw", "初始标题");
+    assert_eq!(
+        selected,
+        0.."未命名画布".len(),
+        "默认只选主名，不选 .excalidraw 后缀"
+    );
+    assert!(focused, "焦点必须在重命名输入框，而不是画布");
+
+    cx.simulate_input("新画布");
+    cx.run_until_parked();
+    let typed = cx.update(|_window, app| input.read(app).state().text().to_owned());
+    assert_eq!(
+        typed, "新画布.excalidraw",
+        "键入只替换主名，后缀原位保留；按键必须进输入框"
+    );
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let tree = list_tree_sorted(&vault, TreeSort::NameAsc).expect("读树失败");
+    assert!(
+        tree.iter().any(|entry| entry.title == "新画布.excalidraw"),
+        "重命名必须落库：{:?}",
+        tree.iter()
+            .map(|entry| entry.title.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(overlay_open(&host, cx), "重命名后画布应重新打开");
+}
+
+/// 重命名画布笔记后，其它笔记里已有的 `![[旧名.excalidraw]]` 必须自动改写。
+#[gpui::test]
+async fn renaming_canvas_rewrites_existing_embeds(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("rename-embed");
+    let mut scene = gpui_excalidraw::core::scene::Scene::new();
+    scene.add(gpui_excalidraw::core::factory::new_rectangle(
+        10.0,
+        20.0,
+        120.0,
+        80.0,
+        &gpui_excalidraw::core::factory::ElementOptions::default(),
+    ));
+    let scene_json =
+        gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
+            .expect("序列化画布失败");
+    seed_note(&vault, "旧画布.excalidraw", &scene_json);
+    seed_note(&vault, "入口", "前文\n\n![[旧画布.excalidraw]]\n\n后文\n");
+
+    let (host, cx) = open_shell(cx, vault.clone());
+    let entry_row = tree_row(&vault, "入口");
+    let entry_selector: &'static str = Box::leak(format!("tree-row-{entry_row}").into_boxed_str());
+    click_selector(cx, entry_selector);
+    let view = active_view(&host, cx);
+
+    let canvas_row = tree_row(&vault, "旧画布.excalidraw");
+    let canvas_selector: &'static str =
+        Box::leak(format!("tree-row-{canvas_row}").into_boxed_str());
+    let bounds = cx.debug_bounds(canvas_selector).expect("画布行必须可见");
+    cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename = cx.debug_bounds("menu-item-0").expect("菜单第一项是重命名");
+    cx.simulate_click(rename.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_input("新画布");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(
+        source_of(&view, cx),
+        "前文\n\n![[新画布.excalidraw]]\n\n后文\n",
+        "重命名必须联动改写内嵌笔记目标"
+    );
+}
+
+/// 内嵌画布的悬浮工具条：只给**放大**（Obsidian 同款右上角展开按钮），
+/// 不给「编辑源码」；放大后走图片同款遮罩。
+#[gpui::test]
+async fn embedded_drawing_toolbar_offers_zoom_but_not_edit_source(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("embed-zoom");
+    let mut scene = gpui_excalidraw::core::scene::Scene::new();
+    scene.add(gpui_excalidraw::core::factory::new_rectangle(
+        10.0,
+        20.0,
+        120.0,
+        80.0,
+        &gpui_excalidraw::core::factory::ElementOptions::default(),
+    ));
+    let scene_json =
+        gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
+            .expect("序列化画布失败");
+    seed_note(&vault, "目标画布.excalidraw", &scene_json);
+    seed_note(&vault, "入口", "![[目标画布.excalidraw]]\n");
+
+    let (host, cx) = open_shell(cx, vault.clone());
+    let row = tree_row(&vault, "入口");
+    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
+    click_selector(cx, selector);
+    let view = active_view(&host, cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(view.settle_images(std::time::Duration::from_secs(10), cx));
+        });
+    });
+    cx.run_until_parked();
+    // 常驻按钮：**不需要**悬停就该在（真机反馈：只有 hover 才出现，用户找不到）。
+    assert!(
+        cx.debug_bounds("object-toolbar").is_none(),
+        "内嵌画布不再走悬浮工具条"
+    );
+    assert!(
+        cx.debug_bounds("object-toolbar-edit").is_none(),
+        "内嵌画布不给「编辑源码」按钮"
+    );
+    let zoom = cx
+        .debug_bounds("drawing-zoom-0")
+        .expect("内嵌画布右上角必须常驻放大按钮");
+    cx.simulate_click(zoom.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("image-zoom-overlay").is_some(),
+        "点击放大必须打开遮罩"
+    );
+    assert!(
+        cx.debug_bounds("image-zoom-image").is_some(),
+        "遮罩里必须有放大后的预览图"
+    );
+}
+
+/// 允许用户手动改类型后缀（去掉 `.excalidraw`），但必须提醒类型可能变化。
+#[gpui::test]
+async fn removing_canvas_suffix_warns_but_is_allowed(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("rename-suffix-warn");
+    seed_note(&vault, "普通笔记", "正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+    click_selector(cx, "sidebar-new-drawing");
+
+    let row = tree_row(&vault, "未命名画布.excalidraw");
+    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
+    let bounds = cx.debug_bounds(selector).expect("画布行必须可见");
+    cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename = cx.debug_bounds("menu-item-0").expect("菜单第一项是重命名");
+    cx.simulate_click(rename.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    // 默认只选中主名；移到末尾后手动删掉 `.excalidraw` 后缀。
+    cx.simulate_keystrokes("end");
+    for _ in 0..".excalidraw".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    let tree = list_tree_sorted(&vault, TreeSort::NameAsc).expect("读树失败");
+    assert!(
+        tree.iter().any(|entry| entry.title == "未命名画布"),
+        "后缀修改必须真的落库：{:?}",
+        tree.iter()
+            .map(|entry| entry.title.clone())
+            .collect::<Vec<_>>()
+    );
+    let notice = cx
+        .update(|_window, app| {
+            host.read(app)
+                .shell
+                .read(app)
+                .notice_text()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    assert!(
+        notice.contains("后缀"),
+        "改后缀必须明确提醒用户类型可能变化：{notice:?}"
+    );
+}
+
+/// 嵌入式画布是整行块：点在预览右侧空白只选中块，不跳转、不落 caret（真机反馈：
+/// 块后面不该出现一条与块同高的光标）。
+#[gpui::test]
+async fn clicking_embedded_drawing_row_blank_selects_block_without_caret(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("embed-row-blank");
+    let mut scene = gpui_excalidraw::core::scene::Scene::new();
+    scene.add(gpui_excalidraw::core::factory::new_rectangle(
+        10.0,
+        20.0,
+        120.0,
+        80.0,
+        &gpui_excalidraw::core::factory::ElementOptions::default(),
+    ));
+    let scene_json =
+        gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
+            .expect("序列化画布失败");
+    seed_note(&vault, "目标画布.excalidraw", &scene_json);
+    seed_note(&vault, "入口", "![[目标画布.excalidraw]]\n");
+
+    let (host, cx) = open_shell(cx, vault.clone());
+    let row = tree_row(&vault, "入口");
+    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
+    click_selector(cx, selector);
+    let view = active_view(&host, cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(view.settle_images(std::time::Duration::from_secs(10), cx));
+        });
+    });
+    cx.run_until_parked();
+    let preview = cx
+        .update(|_window, app| view.read(app).object_rects())
+        .into_iter()
+        .next()
+        .map(|(_, rect)| rect)
+        .expect("嵌入预览必须有矩形");
+    // 预览右侧仍在整行块内：点击只选中块。
+    let blank = point(
+        preview.origin.x + preview.size.width + px(24.0),
+        preview.center().y,
+    );
+    cx.simulate_click(blank, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| host.read(app).shell.read(app).active_note_title()),
+        Some("入口".to_owned()),
+        "点整行空白不能跳转目标画布"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).object_selected()),
+        "点整行空白必须选中块"
     );
 }
