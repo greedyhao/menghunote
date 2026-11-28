@@ -1192,14 +1192,22 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   m2_acceptance 5）；fmt/clippy 干净。已知限制（`date.format` Moment 子集、正则无
   backref/lookaround、`$1..$9`、`icon()` 不校验、混合类型比较错误态）见
   [`docs/notes/bases-m2.md`](docs/notes/bases-m2.md)，M6 发布前并入 ADR §3.10 差异清单。
-  **M3 起未做**：`.base` YAML/filters 解析、table/cards/list/kanban 渲染、
-  summaries/groupBy/order/sort/limit、单元格编辑与写回、导入导出互操作。
-  **M3 动工前三项已裁定**（ADR §6.3，2026-11-23 15:35，**未开工**）：
-  kanban 用 table 等价渲染（按 `groupBy` 分组，**排在 M3 最后实现**）；
-  **视图调整持久化写回**（表头排序 `sort` / 筛选增删 `filters`，目标字段最小文本区间替换 +
-  `body_seq` 乐观校验，**覆盖原 C2「配置只读」裁决**；完整配置可视化编辑仍不做）；
-  filters `and`/`or`/`not` 并存**宽松**，按 `and` → `or` → `not` 顺序取第一个 + 警告。
-  列宽等无官方字段的调整不持久化（进差异清单）。
+  **M3 引擎层已完成（M3a–M3d，2026-11-23）**：`bases-query` 新增
+  `config`（`.base` YAML → `BaseConfig`/`BaseView`/`FilterNode`，每字段带半开字节区间；
+  `marked-yaml 0.8` span 保留型依赖；U-07 错误态、U-08 并存按 §6.3-C 收窄 + 警告；
+  YAML 深度 64 / 列表 1000 / 字符串 64 KiB）、`filters`（and/or/not 短路、全局+视图 AND、
+  空列表空真值、错误带 span 传播）、`table`（列 → 行源 `doc_kind` 排除 `.base` → 公式拓扑 →
+  filters → 单元格 → 多键排序 → limit → groupBy/groupOrder → summaries；map/未知 type 空态降级；
+  kanban 与 table 同路径；单格/单行错误隔离；裸属性名 `(price / age)` 与 `this` 绑定由调用方解析）、
+  `writeback`（sort/filters/order 目标字段最小文本区间替换 + `apply_edit` +
+  `verify_round_trip`：re-parse 语义相等 + 区间外逐字节一致 + 视图数量不变；flow-style 明确报错）。
+  测试：`cargo test -p menghunote-bases-core -p menghunote-bases-query` = **219 passed**
+  （core 47+31+5+5；query 126+5）；fmt/clippy 干净。详见
+  [`docs/notes/bases-m3.md`](docs/notes/bases-m3.md)。
+  **M3 未做（M3e/M3f）**：app 内 table 视图渲染与 `.base` 文档打开/源码切换、视图调整写回接线
+  （`body_seq` + 撤销组）、kanban 等价呈现（§6.3-A，最后实现）；列宽等无官方字段的调整不持久化。
+  **M4 起未做**：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
+  导入导出互操作、真实社区 `.base` 差分；用户文档/差异清单定稿、性能 smoke。
 
 - **日常体验修复（2026-11-23）**：
   - **属性类型（显式）**：`PropertyType { Text, Number, Checkbox, Date, List, Tags }`；

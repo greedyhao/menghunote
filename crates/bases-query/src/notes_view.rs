@@ -131,6 +131,16 @@ impl NotesView {
         self.by_id.is_empty()
     }
 
+    /// 按 `note_id` 稳定顺序遍历全部笔记视图（table 行源用）。
+    ///
+    /// 内部是 `HashMap`，直接迭代顺序不确定；table 的「行顺序 / 分组下标 / 稳定排序」
+    /// 都要求同一份视图两次构建结果一致，因此这里统一按 `note_id` 升序输出。
+    pub fn iter(&self) -> impl Iterator<Item = &NoteView> {
+        let mut views: Vec<&NoteView> = self.by_id.values().collect();
+        views.sort_by(|left, right| left.note_id.cmp(&right.note_id));
+        views.into_iter()
+    }
+
     /// 复用 M1 的链接目标解析（在连接可用时更精确）；`resolver` 由调用方用
     /// `|target| resolve_link_target(&snapshot, target)` 构造。
     ///

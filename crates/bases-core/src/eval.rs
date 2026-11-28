@@ -1267,8 +1267,16 @@ fn collect_strings(values: &[Value]) -> Result<Vec<&str>, EvalError> {
     values.iter().map(|value| as_str(Some(value))).collect()
 }
 
-/// 值的展示串（join / toString）。
-fn display_value(value: &Value) -> Result<String, EvalError> {
+/// 值的展示串（`join` / `toString` / table 单元格展示共用口径）。
+///
+/// 只覆盖「可转字符串」的标量：`Str` 原文、`Url` 原文、`Number` 走
+/// [`crate::value::format_number`]（`3.0 → "3"`）、`Bool` 的 `true` / `false`、
+/// `Null` 的 `null`。其余类型（`List` / `Object` / `File` / `Date` / …）**不猜**
+/// 展示形态，返回类型错误；需要渲染的调用方自行决定回退文本。
+///
+/// # Errors
+/// 值为错误态时原样传播；该类型不可转字符串时返回 [`EvalError::TypeError`]。
+pub fn display_value(value: &Value) -> Result<String, EvalError> {
     match value {
         Value::Str(text) => Ok(text.clone()),
         Value::Url(url) => Ok(url.url.clone()),

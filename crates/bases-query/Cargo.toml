@@ -11,8 +11,11 @@ license.workspace = true
 [dependencies]
 menghunote-bases-core = { path = "../bases-core" }
 menghunote-storage = { path = "../storage" }
+# ADR 0027 §3.2：文档类型判定唯一入口是 markdown::doc_kind（数据层不得自行猜后缀）。
+menghunote-markdown = { path = "../markdown" }
 thiserror = "2"
 chrono = "0.4"
+marked-yaml = "0.8.0"
 
 [dev-dependencies]
 proptest = "1.12"

@@ -44,7 +44,9 @@ pub fn this_note<'a>(
 /// - `note`：本行 frontmatter 对象（供 `note.x` / `note["x"]`）；
 /// - `file`：本行 File 值（供 `file.hasTag()` / `file.name` / rollup）；
 /// - `this`：传入即绑定为 File 值；`None` 时不插入该键（求值 → `UnknownIdent`）；
-/// - `formula`：非空时绑定为 Object；空表不插入该键。
+/// - `formula`：非空时绑定为 Object；空表不插入该键；
+/// - **裸属性名**：本行 frontmatter 的每个 key 同时绑定为顶层标识符（官方例式
+///   `(price / age)` 的口径）；保留名 `note`/`file`/`this`/`formula` 优先。
 ///
 /// `values` 是 M3 summary 的绑定，不在这里注入。
 #[must_use]
@@ -61,6 +63,12 @@ pub fn row_bindings(
     }
     if !formulas.is_empty() {
         bindings.insert("formula".to_owned(), Value::Object(formulas.clone()));
+    }
+    // 官方例式 `(price / age).toFixed(2)` 用**裸属性名**引用本行 frontmatter：
+    // 每个属性键同时绑定为顶层标识符。保留名（note/file/this/formula）优先，
+    // 不被同名属性覆盖（`values` 由 summary 上下文注入，本函数不绑定）。
+    for (key, value) in &row.properties {
+        bindings.entry(key.clone()).or_insert_with(|| value.clone());
     }
     bindings
 }
@@ -196,7 +204,11 @@ mod tests {
         formulas.insert("total".to_owned(), Value::Number(1.0));
 
         let bindings = row_bindings(&row, Some(&this), &formulas);
-        assert_eq!(bindings.len(), 4, "四键：note/file/this/formula");
+        assert_eq!(
+            bindings.len(),
+            5,
+            "note/file/this/formula + 裸属性 x（官方 (price / age) 口径）"
+        );
         assert_eq!(
             bindings.get("note"),
             Some(&Value::Object(row.properties.clone()))
@@ -236,7 +248,26 @@ mod tests {
         let row = row_note();
         let bindings = row_bindings(&row, None, &BTreeMap::new());
         assert!(!bindings.contains_key("this"), "缺 this 时不绑定该键");
-        assert_eq!(bindings.len(), 2, "仅 note + file");
+        assert_eq!(bindings.len(), 3, "note + file + 裸属性 x");
+    }
+
+    #[test]
+    fn row_bindings_binds_bare_property_names_and_reserved_names_win() {
+        let mut row = row_note();
+        row.properties
+            .insert("note".to_owned(), Value::Str("shadow".to_owned()));
+        row.properties
+            .insert("price".to_owned(), Value::Number(3.0));
+        let bindings = row_bindings(&row, None, &BTreeMap::new());
+        // 官方例式 `(price / age)`：裸属性名必须可解析。
+        assert_eq!(bindings.get("price"), Some(&Value::Number(3.0)));
+        // 保留名优先：属性 key 叫 note 也不覆盖 note Object。
+        assert!(matches!(bindings.get("note"), Some(Value::Object(_))));
+        assert_eq!(
+            bindings.get("x"),
+            Some(&Value::Str("y".to_owned())),
+            "普通属性同样绑定"
+        );
     }
 
     #[test]

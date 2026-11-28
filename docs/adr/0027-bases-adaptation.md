@@ -1,6 +1,7 @@
 # ADR 0027 — Bases 适配：数据真源与表达式引擎（v1 基线）
 
-- 状态：**已决**；**M0 / M1 / M2 已实现**（2026-11-23），M3–M6 待实现（实施记录见 §10）；
+- 状态：**已决**；**M0 / M1 / M2 已实现**，**M3 引擎层（M3a–M3d）已完成**（2026-11-23），
+  M3e（app table 渲染）/ M3f（kanban 呈现）/ M4–M6 待实现（实施记录见 §10）；
   M3 动工前三项裁定见 §6.3（kanban 等价渲染 / 视图调整写回 / filters 并存宽松）
 - 决策者：用户（产品负责人）；设计修正来自 2026-11-22 外部评审与线上官方文档预检
 - 关联：[ADR 0001](0001-storage-format.md)（SQLite 单库真源 / Markdown 单向导出）、
@@ -484,7 +485,9 @@ C 项沿用既有默认**；按「范围调整原则」，§3.1 / §3.7 / §3.9 
 | M0 规范锁定 | **已完成** | `spec/SPEC_LOCK.md` + `spec/snapshot/` + `spec/probe/` + `spec/fixtures/{expressions,views,filters}` |
 | M1 数据层 | **已完成** | `crates/storage` Bases 物化（schema v5：frontmatter 原文+span、tags、links/embeds、依赖边、`bases_seq` 守卫、`.base` 门控） |
 | M2 表达式引擎 | **已完成** | `crates/bases-core`（零 IO 语义层）+ `crates/bases-query`（只读查询层） |
-| M3–M6 | 未开始 | 按 §8 |
+| M3 引擎层（M3a–M3d） | **已完成** | `crates/bases-query::{config,filters,table,writeback}`（`.base` 配置 + span、filters、table 查询模型、视图写回计划） |
+| M3e / M3f | 未开工 | app 内 table 渲染与 `.base` 文档打开；kanban 等价呈现（§6.3-A，最后实现） |
+| M4–M6 | 未开始 | 按 §8 |
 
 **M2 交付对照 §8**：词法（`/` 消歧）、postfix AST + `Arg::Thunk`、thunk 求值与作用域、17 变体
 类型系统与类型规则、生成/消费两侧注入（`Clock` / `Rng` / `ThisRef` / `NoteLookup`）、
@@ -535,3 +538,23 @@ cargo test  -p menghunote-bases-core -p menghunote-bases-query   # 137 passed / 
 
 M2 代码（`crates/bases-core` / `crates/bases-query`）**不受本次裁定影响**，无返工；
 `docs/notes/bases-m2.md` §6「未做」清单中的 M3 项按上述口径执行。
+
+**M3 引擎层交付（2026-11-23）**：`bases-query` 新增四个模块，完整记录见
+[`docs/notes/bases-m3.md`](../notes/bases-m3.md)：
+
+1. **`config`（M3a）**：`.base` YAML → `BaseConfig`/`BaseView`/`FilterNode`，每个视图字段带
+   半开字节区间（`ViewFieldSpans`，含整段区间与列号），供 §6.3-B 最小写回；U-07 错误态、
+   U-08 并存按 §6.3-C 收窄 + 警告；资源上限（YAML 深度 64 / 列表 1000 / 字符串 64 KiB）。
+   依赖 `marked-yaml 0.8`（span 保留型、纯 Rust）；**锚点/别名不支持**（源码视图 + 错误提示）。
+2. **`filters`（M3b）**：`and`/`or`/`not` 短路求值、全局+视图 AND、空列表空真值、
+   `Value::Error` → 带 span 的 `FilterEvalError`（不静默当 false）。
+3. **`table`（M3c）**：列 → 行源（`doc_kind` 排除 `.base`）→ 公式拓扑 → filters → 单元格 →
+   多键排序 → limit → groupBy/groupOrder → summaries；map/未知 type 空态降级；kanban 与
+   table 同路径（§6.3-A）；单格/单行错误隔离；裸属性名（官方 `(price / age)`）与 `this`
+   绑定（由调用方解析）。
+4. **`writeback`（M3d）**：`sort`/`filters`/`order` 的**目标字段最小文本区间替换** +
+   `apply_edit` + `verify_round_trip`（re-parse 语义相等 + 区间外逐字节一致 + 视图数量不变）；
+   flow-style 视图等无法安全替换的形态明确报错。
+
+**验证**：`cargo test -p menghunote-bases-core -p menghunote-bases-query` = **219 passed**
+（core 47+31+5+5；query lib 126 + 集成 5）；fmt/clippy 干净。M3e/M3f 未开工，M3 尚未整体关闭。
