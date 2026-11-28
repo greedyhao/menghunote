@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use chrono::{Datelike, NaiveDate};
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, App, Context, Entity, IntoElement, MouseButton, MouseDownEvent, Render,
-    SharedString, Subscription, WeakEntity, Window,
+    div, px, AnyElement, App, ClickEvent, Context, Entity, IntoElement, MouseButton,
+    MouseDownEvent, Render, SharedString, Subscription, WeakEntity, Window,
 };
 
 use menghunote_editor::model::frontmatter::{self, Frontmatter, FrontmatterProperty, PropertyType};
@@ -468,10 +468,15 @@ impl NotePropertiesPanel {
         let Some(view) = self.view.upgrade() else {
             return;
         };
+        // 整篇替换会先把 caret 放到文末、再放回正文起点；两次 `ensure_caret_visible`
+        // 都会改滚动位置。属性面板是“在顶部编辑元数据”，用户的正文滚动位置必须
+        // 原样保留（否则每次改属性正文都会弹一下）。
+        let scroll_y = view.read(cx).scroll_y();
         let applied = view.update(cx, |view, cx| {
             let applied = view.replace_source_text(&next, cx);
             if applied {
                 view.move_caret_to_body_start(cx);
+                view.restore_scroll_y(scroll_y);
             }
             applied
         });
@@ -604,7 +609,7 @@ impl NotePropertiesPanel {
                 "property-context-type",
                 ui_text::properties_type_menu(),
                 false,
-                cx.listener(|panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(|panel, _event: &ClickEvent, _window, cx| {
                     if let Some(menu) = panel.context_menu.as_mut() {
                         menu.type_submenu = !menu.type_submenu;
                     }
@@ -619,7 +624,7 @@ impl NotePropertiesPanel {
                 "property-context-cut",
                 ui_text::editor_menu_cut(),
                 false,
-                cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
                     panel.cut_property(index, cx);
                     cx.stop_propagation();
                 }),
@@ -628,7 +633,7 @@ impl NotePropertiesPanel {
                 "property-context-copy",
                 ui_text::editor_menu_copy(),
                 false,
-                cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
                     panel.copy_property(index, cx);
                     cx.stop_propagation();
                 }),
@@ -637,7 +642,7 @@ impl NotePropertiesPanel {
                 "property-context-paste",
                 ui_text::editor_menu_paste(),
                 false,
-                cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
                     panel.paste_property(index, cx);
                     cx.stop_propagation();
                 }),
@@ -647,7 +652,7 @@ impl NotePropertiesPanel {
                 "property-context-remove",
                 ui_text::properties_remove(),
                 true,
-                cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
                     panel.delete_property(index, cx);
                     cx.stop_propagation();
                 }),
@@ -700,7 +705,7 @@ impl NotePropertiesPanel {
                     selector,
                     label,
                     false,
-                    cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
+                    cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
                         panel.set_property_type(index, option, cx);
                         panel.context_menu = None;
                         cx.stop_propagation();
@@ -930,13 +935,10 @@ impl NotePropertiesPanel {
                     .text_size(px(12.0))
                     .text_color(theme::status_bar_text())
                     .child(if collapsed { "▸" } else { "▾" })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|panel, _event: &MouseDownEvent, _window, cx| {
-                            panel.toggle_collapsed(cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(|panel, _event: &ClickEvent, _window, cx| {
+                        panel.toggle_collapsed(cx);
+                        cx.stop_propagation();
+                    })),
             )
             .child(
                 div()
@@ -962,13 +964,10 @@ impl NotePropertiesPanel {
                         .cursor_pointer()
                         .hover(|style| style.text_color(theme::danger_text()))
                         .child("清除")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|panel, _event: &MouseDownEvent, _window, cx| {
-                                panel.clear_properties(cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
+                        .on_click(cx.listener(|panel, _event: &ClickEvent, _window, cx| {
+                            panel.clear_properties(cx);
+                            cx.stop_propagation();
+                        })),
                 )
             })
             .into_any_element()
@@ -996,13 +995,10 @@ impl NotePropertiesPanel {
             .cursor_pointer()
             .hover(|style| style.bg(theme::sidebar_selected_bg()))
             .child(SharedString::from(type_icon(property_type)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                    panel.toggle_type_menu(index, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                panel.toggle_type_menu(index, cx);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
@@ -1067,35 +1063,26 @@ impl NotePropertiesPanel {
                         .text_color(theme::task_box_check())
                         .cursor_pointer()
                         .when(checked, |this| this.child("✓"))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                                panel.toggle_checkbox(index, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
+                        .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                            panel.toggle_checkbox(index, cx);
+                            cx.stop_propagation();
+                        })),
                 )
             }
             PropertyType::Date => cell
                 .cursor_pointer()
                 .child(SharedString::from(display_value(property_type, value)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                        panel.open_date_picker(index, cx);
-                        cx.stop_propagation();
-                    }),
-                ),
+                .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                    panel.open_date_picker(index, cx);
+                    cx.stop_propagation();
+                })),
             PropertyType::Text | PropertyType::Number | PropertyType::List | PropertyType::Tags => {
                 cell.cursor_pointer()
                     .child(SharedString::from(display_value(property_type, value)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, window, cx| {
-                            panel.begin_edit(index, PropertyField::Value, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, window, cx| {
+                        panel.begin_edit(index, PropertyField::Value, window, cx);
+                        cx.stop_propagation();
+                    }))
             }
         }
         .into_any_element()
@@ -1234,13 +1221,10 @@ impl NotePropertiesPanel {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(item.clone()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                            panel.apply_value_suggestion(edit_index, item.clone(), cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                        panel.apply_value_suggestion(edit_index, item.clone(), cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         Some(list.into_any_element())
@@ -1306,13 +1290,10 @@ impl NotePropertiesPanel {
                             .child(type_icon(property_type)),
                     )
                     .child(SharedString::from(key.clone()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, window, cx| {
-                            panel.apply_key_suggestion(edit_index, key.clone(), window, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, window, cx| {
+                        panel.apply_key_suggestion(edit_index, key.clone(), window, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         Some(list.into_any_element())
@@ -1408,13 +1389,10 @@ impl NotePropertiesPanel {
                     .text_color(theme::text_color())
                     .cursor_pointer()
                     .child(SharedString::from(property.key.clone()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, window, cx| {
-                            panel.begin_edit(index, PropertyField::Key, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, window, cx| {
+                        panel.begin_edit(index, PropertyField::Key, window, cx);
+                        cx.stop_propagation();
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
@@ -1439,13 +1417,10 @@ impl NotePropertiesPanel {
                     .cursor_pointer()
                     .hover(|style| style.text_color(theme::danger_text()))
                     .child("×")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                            panel.delete_property(index, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                        panel.delete_property(index, cx);
+                        cx.stop_propagation();
+                    })),
             )
             .into_any_element()
     }
@@ -1626,13 +1601,10 @@ impl NotePropertiesPanel {
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(type_icon(option)))
                     .child(SharedString::from(label))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                            panel.set_property_type(index, option, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                        panel.set_property_type(index, option, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         menu.into_any_element()
@@ -1663,7 +1635,7 @@ impl NotePropertiesPanel {
             .child(date_picker_button(
                 "property-date-prev",
                 "‹",
-                cx.listener(|panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(|panel, _event: &ClickEvent, _window, cx| {
                     panel.shift_month(false, cx);
                     cx.stop_propagation();
                 }),
@@ -1679,7 +1651,7 @@ impl NotePropertiesPanel {
             .child(date_picker_button(
                 "property-date-next",
                 "›",
-                cx.listener(|panel, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(|panel, _event: &ClickEvent, _window, cx| {
                     panel.shift_month(true, cx);
                     cx.stop_propagation();
                 }),
@@ -1732,13 +1704,10 @@ impl NotePropertiesPanel {
                                 .text_color(theme::search_toggle_active_text())
                         })
                         .child(SharedString::from(day.to_string()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                                panel.choose_date((year, month, day), cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
+                        .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                            panel.choose_date((year, month, day), cx);
+                            cx.stop_propagation();
+                        })),
                 );
             }
             grid = grid.child(row);
@@ -1784,13 +1753,10 @@ impl NotePropertiesPanel {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(ui_text::properties_today()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event: &MouseDownEvent, _window, cx| {
-                            panel.choose_date(today_date, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |panel, _event: &ClickEvent, _window, cx| {
+                        panel.choose_date(today_date, cx);
+                        cx.stop_propagation();
+                    })),
             );
         container.into_any_element()
     }
@@ -1857,19 +1823,24 @@ impl Render for NotePropertiesPanel {
             .border_b(px(1.0))
             .border_color(theme::sidebar_border())
             .bg(theme::window_bg())
+            // 按下只阻止冒泡（避免点属性行时正文同时落 caret）；浮层关闭放到
+            // `on_click`，否则点菜单项的 down 会先把菜单关掉，动作永远等不到 up。
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|panel, _event: &MouseDownEvent, _window, cx| {
-                    // 点面板空白处 = 关掉浮层（行/按钮会 stop_propagation，不会走到这里）。
-                    if panel.type_menu.is_some() || panel.date_picker.is_some() {
-                        panel.type_menu = None;
-                        panel.date_picker = None;
-                        cx.notify();
-                    }
-                    panel.close_context_menu(cx);
+                cx.listener(|_panel, _event: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener(|panel, _event: &ClickEvent, _window, cx| {
+                // 点面板空白处 = 关掉浮层（行/按钮会 stop_propagation，不会走到这里）。
+                if panel.type_menu.is_some() || panel.date_picker.is_some() {
+                    panel.type_menu = None;
+                    panel.date_picker = None;
+                    cx.notify();
+                }
+                panel.close_context_menu(cx);
+                cx.stop_propagation();
+            }))
             .child(self.render_header(frontmatter.properties.len(), cx));
         if !self.collapsed {
             for (index, property) in frontmatter.properties.iter().enumerate() {
@@ -1891,13 +1862,10 @@ impl Render for NotePropertiesPanel {
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child("+")
                     .child(SharedString::from(ui_text::properties_add()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|panel, _event: &MouseDownEvent, window, cx| {
-                            panel.add_property(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(|panel, _event: &ClickEvent, window, cx| {
+                        panel.add_property(window, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         // 浮层最后添加：绘制/命中都在行之上；`absolute` 不参与高度计算。
@@ -2058,7 +2026,7 @@ fn overlay_top(index: usize, overlay_height: f32, panel_height: f32) -> f32 {
 fn date_picker_button(
     selector: &'static str,
     label: &'static str,
-    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(selector)
@@ -2074,7 +2042,7 @@ fn date_picker_button(
         .cursor_pointer()
         .hover(|style| style.bg(theme::sidebar_selected_bg()))
         .child(label)
-        .on_mouse_down(MouseButton::Left, listener)
+        .on_click(listener)
         .into_any_element()
 }
 
@@ -2083,7 +2051,7 @@ fn menu_item(
     selector: &'static str,
     label: String,
     danger: bool,
-    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     menu_item_owned(selector.to_owned(), label, danger, listener)
 }
@@ -2093,7 +2061,7 @@ fn menu_item_owned(
     selector: String,
     label: String,
     danger: bool,
-    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let debug = selector.clone();
     div()
@@ -2113,7 +2081,7 @@ fn menu_item_owned(
         .cursor_pointer()
         .hover(|style| style.bg(theme::sidebar_selected_bg()))
         .child(SharedString::from(label))
-        .on_mouse_down(MouseButton::Left, listener)
+        .on_click(listener)
         .into_any_element()
 }
 

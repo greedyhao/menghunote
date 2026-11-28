@@ -748,6 +748,24 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   周期笔记；设置字段不做失焦自动保存；设置不参与多设备同步。详见
   [`docs/notes/templates-daily-notes.md`](docs/notes/templates-daily-notes.md)。
 
+- **Bases 普通笔记嵌入（2026-11-25，`wip`）**：
+  `![[X.base]]` 整行独占 → 编辑器投影成只读表格 Object（表头 + 前 50 行，
+  超出显示「还有 N 行」），点击打开目标 `.base`；宿主按 `BaseEmbedRequested`
+  回填快照，错误/找不到显示占位；不写回、不实时订阅底层变化。
+  另支持 fenced ` ```base ` 内联 YAML 嵌入（同一套只读表格；光标进入块内显示源码）；
+  工具栏已启用功能（排序/分组/筛选/搜索）文字用强调色高亮。
+  测试：app lib **740**、`headless_bases` **32**（含文件/内联嵌入快照 + 点击打开）、
+  workspace **3375 passed / 0 failed**；UI 未真机验收，`wip:`。
+
+- **Bases P0 互操作/筛选/看板空态（2026-11-25，整理后 第 16 组）**：
+  `.base` 导入（拖入侧栏 / `import_base_file`；纯解码校验、逐字节落库、导入→导出
+  round-trip、同名 ` 2` 不覆盖）；嵌套筛选组纯模型 `bases/filter_tree.rs`（35 单测）
+  与属性值模型 `bases/property_values.rs`（32 单测，`note.*` 候选 + 类型归一化已接
+  筛选值选择器）；嵌套筛选组已接面板（递归组、ALL/ANY/NOT、加条件/子组、删组）；
+  看板新建先显示「添加列」空态，选分组属性后出列再拖卡片。
+  测试：app lib **736 passed**、`headless_bases` **30**、`headless_base_import` **4**；
+  UI/拖放/看板空态未真机验收，仍 `wip:`。
+
 - **日记日期格式预设（2026-11-25）**：
   设置 → 日记新增「日期格式预设」行：平铺 `YYYY-MM-DD` / 按年月 `YYYY/MM/YYYY-MM-DD`
   （推荐、新装默认）/ 按年月日 `YYYY/MM/DD`；点击即原子写 `daily-notes.json`，同步
@@ -1277,7 +1295,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   类型切换/＋看板/重命名）+ groupBy/summaries/limit 配置 UI**；视图下拉搜索/布局图标/
   ＋添加 4 种布局 + 配置视图（名称/布局/行高/默认/复制/删除）+ 右键列头**鼠标位置浮动菜单**（隐藏列/汇总…/
   排序 A→Z/Z→A/清除排序/编辑属性…，汇总按列；ⓘ 仅视觉提示）；`.base` 导出为 `<标题>.base` 原始 YAML；
-  app `bases` lib **189 passed** + `headless_bases` **29 passed**，fmt/clippy 干净；
+  app `bases` lib **276 passed** + `headless_bases` **32 passed** + `headless_base_import` **4 passed**，fmt/clippy 干净；
   列宽/行高/默认视图只保存在本会话（不写 `.base`）；M4 已完成，`.base` 导入/差分待做。
   **M4 起未做**：cards/list 单元格编辑、并发校验、白名单、frontmatter 文本区间写回；
   导入导出互操作、真实社区 `.base` 差分；用户文档/差异清单定稿、性能 smoke。

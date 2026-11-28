@@ -205,6 +205,21 @@ pub enum ObjectPaintContent {
     /// 与图片共用 [`ImagePaint`]：两者都是“一张位图 + 可选占位文案”，绘制路径相同，
     /// 差异只在数据来源（资产解码 / Mermaid 渲染）与状态文案。
     Mermaid(Box<ImagePaint>),
+    /// `.base` 嵌入的只读表格行（表头 + 数据行；每行预先 shaping）。
+    Base(Box<BasePaint>),
+}
+
+/// 内嵌 `.base` 的只读表格绘制数据。
+#[derive(Debug, Clone)]
+pub struct BasePaint {
+    /// 表格外框（窗口坐标）。
+    pub rect: Bounds<Pixels>,
+    /// 每行文本（[`BasePaint::header_count`] 行表头；其余为数据行）。
+    pub rows: Vec<ShapedLine>,
+    /// 表头行数（通常 1；错误/空态为 0）。
+    pub header_count: usize,
+    /// 行高（表头与数据行共用）。
+    pub row_height: f32,
 }
 
 /// 一个**可见**的 Object 行（ADR 0019 S2a 图片 / S3a 表格）：绘制、命中、工具条共用它。
@@ -499,8 +514,12 @@ impl ObjectPaint {
     /// 矩形必须一起平移，否则表头/单元格会画在错误位置。
     pub fn translate(&mut self, origin: Point<Pixels>) {
         self.rect = Bounds::new(self.rect.origin + origin, self.rect.size);
-        if let ObjectPaintContent::Table(table) = &mut self.content {
-            table.translate(origin);
+        match &mut self.content {
+            ObjectPaintContent::Table(table) => table.translate(origin),
+            ObjectPaintContent::Base(base) => {
+                base.rect = Bounds::new(base.rect.origin + origin, base.rect.size);
+            }
+            ObjectPaintContent::Image(_) | ObjectPaintContent::Mermaid(_) => {}
         }
     }
 
@@ -511,7 +530,7 @@ impl ObjectPaint {
             ObjectPaintContent::Image(image) | ObjectPaintContent::Mermaid(image) => {
                 matches!(image.state, ObjectPaintState::Ready) && image.image.is_some()
             }
-            ObjectPaintContent::Table(_) => true,
+            ObjectPaintContent::Table(_) | ObjectPaintContent::Base(_) => true,
         }
     }
 
@@ -519,7 +538,9 @@ impl ObjectPaint {
     #[must_use]
     pub fn table(&self) -> Option<&TablePaint> {
         match &self.content {
-            ObjectPaintContent::Image(_) | ObjectPaintContent::Mermaid(_) => None,
+            ObjectPaintContent::Image(_)
+            | ObjectPaintContent::Mermaid(_)
+            | ObjectPaintContent::Base(_) => None,
             ObjectPaintContent::Table(table) => Some(table),
         }
     }

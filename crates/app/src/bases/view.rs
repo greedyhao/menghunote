@@ -79,6 +79,7 @@
 //! `base-filter-value-manual`。
 
 use gpui::prelude::*;
+use gpui::ClickEvent;
 use gpui::{
     anchored, div, point, px, AnyElement, Context, Entity, EventEmitter, IntoElement, MouseButton,
     MouseDownEvent, Point, Render, SharedString, Subscription, Window,
@@ -94,7 +95,9 @@ use menghunote_i18n::{msg, t, t_with};
 use super::column_menu::{
     column_menu_items, summary_choices, ColumnMenuItem, ColumnMenuState, SummaryChoice,
 };
+use super::filter_tree::{FilterCombinator as TreeCombinator, FilterTree, FilterTreeError};
 use super::model::{BaseDocument, BaseMode};
+use super::property_values::{normalize_value, PropertyValueKind};
 use super::table_ui::{reorder_order, ColumnWidths, GroupCollapse};
 use super::view_manage::{ViewTypeOption, MAX_VIEW_NAME_CHARS};
 use crate::sidebar_rename::{RenameEvent, RenameInput};
@@ -202,6 +205,8 @@ pub enum BaseEvent {
     NewNote,
     /// 重新读取行源并重载（外部修改 / 写回冲突后）。
     Refresh,
+    /// 嵌入视图的「编辑源码」按钮：宿主把对象切到源码模式（普通 `.base` 页面不显示）。
+    EditSourceRequested,
 }
 
 /// kanban 拖拽载荷（卡片 → 另一列）。
@@ -355,6 +360,34 @@ impl FilterCombinator {
             Self::None => msg::bases::COMBINATOR_NONE,
         })
     }
+
+    /// 映射到嵌套筛选组模型（展示层 → 树模型）。
+    const fn to_tree(self) -> TreeCombinator {
+        match self {
+            Self::All => TreeCombinator::All,
+            Self::Any => TreeCombinator::Any,
+            Self::None => TreeCombinator::None,
+        }
+    }
+
+    /// 映射到嵌套筛选组模型（树模型 → 展示层）。
+    const fn from_tree(combinator: TreeCombinator) -> Self {
+        match combinator {
+            TreeCombinator::All => Self::All,
+            TreeCombinator::Any => Self::Any,
+            TreeCombinator::None => Self::None,
+        }
+    }
+
+    /// 从查询层组节点读取组合器；条件语句返回 `None`。
+    fn from_filter_node(node: &FilterNode) -> Option<Self> {
+        match node {
+            FilterNode::And { .. } => Some(Self::All),
+            FilterNode::Or { .. } => Some(Self::Any),
+            FilterNode::Not { .. } => Some(Self::None),
+            FilterNode::Stmt { .. } => None,
+        }
+    }
 }
 
 /// 一条结构化筛选条件：`属性 操作符 值`。
@@ -418,6 +451,15 @@ const FILE_PROPERTIES: [(&str, &str); 15] = [
 
 /// 新条件行的默认属性（首个文件属性；保证生成的表达式合法）。
 const DEFAULT_FILTER_PROPERTY: &str = "file.name";
+
+/// 新条件行的默认值（`file.name` / 是 / 空值）。
+fn default_filter_condition() -> FilterCondition {
+    FilterCondition {
+        property: DEFAULT_FILTER_PROPERTY.to_owned(),
+        operator: FilterOperator::Is,
+        value: String::new(),
+    }
+}
 
 /// 值 → 表达式字面量（空串 / 布尔 / null / 数字原样，其余加引号并转义）。
 fn format_filter_value(value: &str) -> String {
@@ -622,40 +664,173 @@ fn parse_filter_condition(source: &str) -> Option<FilterCondition> {
     None
 }
 
-/// 从文档解析结构化筛选状态：`(组合器, 条件列表, 是否可编辑)`。
+/// 结构化筛选的解析结果（文档 → 编辑器状态）。
 ///
-/// 组合器取 `config.filters` 的 `and` / `or` / `not`（缺失 → `All`）；任一条语句
-/// （或嵌套节点）不可解析时返回只读（`editable = false`），保留原有 chips 路径。
-fn parse_filter_state(document: &BaseDocument) -> (FilterCombinator, Vec<FilterCondition>, bool) {
+/// 顶层组合器（[`FilterState::combinator`]）与嵌套组树（[`FilterState::tree`]）分离：
+/// 根组合器维持原有「满足以下所有/任一/均不成立」体验，嵌套子组由
+/// [`super::filter_tree`] 的模型承载。
+struct FilterState {
+    /// 嵌套筛选树（根组恒 `and`，子节点可含任意组合器的子组）。
+    tree: FilterTree,
+    /// 顶层组合器（`and` / `or` / `not`）。
+    combinator: FilterCombinator,
+    /// 是否全部可结构化编辑（任一条语句不可解析 / 深度超限 / 空子组 → `false`）。
+    editable: bool,
+    /// 扁平条件缓存（DFS 文档序；与 `paths` 一一对应，供选择器按下标取用）。
+    conditions: Vec<FilterCondition>,
+    /// 条件在树中的路径（0 基；与 `conditions` 一一对应）。
+    paths: Vec<Vec<usize>>,
+}
+
+impl FilterState {
+    /// 空筛选（没有 `filters` 字段）。
+    fn empty() -> Self {
+        Self {
+            tree: FilterTree::new(),
+            combinator: FilterCombinator::All,
+            editable: true,
+            conditions: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+
+    /// 只读形态（保留原有 chips 路径，不猜语义；组合器仅供展示）。
+    fn read_only(combinator: FilterCombinator) -> Self {
+        Self {
+            tree: FilterTree::new(),
+            combinator,
+            editable: false,
+            conditions: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+/// 从文档解析结构化筛选状态（支持嵌套子组）。
+///
+/// 顶层 `and` / `or` / `not` 映射为 [`FilterState::combinator`]，其列表项作为
+/// [`FilterTree`] 根组的子节点（根组恒 `and`）；列表项里的嵌套组递归保留。任一条
+/// 语句解析不了（非 12 种操作符 / 非字面量值）、嵌套深度超过模型上限、或存在空子组
+/// 时整体退回只读，保留原有 chips 路径、不猜语义。
+fn parse_filter_state(document: &BaseDocument) -> FilterState {
     let Some(view) = document.view() else {
-        return (FilterCombinator::All, Vec::new(), false);
+        return FilterState::read_only(FilterCombinator::All);
     };
     let Some(node) = view.filters.as_ref() else {
-        return (FilterCombinator::All, Vec::new(), true);
+        return FilterState::empty();
     };
-    if let FilterNode::Stmt { source, .. } = node {
-        return match parse_filter_condition(source) {
-            Some(condition) => (FilterCombinator::All, vec![condition], true),
-            None => (FilterCombinator::All, Vec::new(), false),
-        };
-    }
     let (combinator, items) = match node {
-        FilterNode::And { items, .. } => (FilterCombinator::All, items),
-        FilterNode::Or { items, .. } => (FilterCombinator::Any, items),
-        FilterNode::Not { items, .. } => (FilterCombinator::None, items),
-        FilterNode::Stmt { .. } => return (FilterCombinator::All, Vec::new(), false),
+        FilterNode::Stmt { .. } => (FilterCombinator::All, std::slice::from_ref(node)),
+        FilterNode::And { items, .. } => (FilterCombinator::All, items.as_slice()),
+        FilterNode::Or { items, .. } => (FilterCombinator::Any, items.as_slice()),
+        FilterNode::Not { items, .. } => (FilterCombinator::None, items.as_slice()),
     };
-    let mut conditions = Vec::with_capacity(items.len());
-    for item in items {
-        let FilterNode::Stmt { source, .. } = item else {
-            return (combinator, Vec::new(), false);
-        };
-        let Some(condition) = parse_filter_condition(source) else {
-            return (combinator, Vec::new(), false);
-        };
-        conditions.push(condition);
+    // 根组恒 and：顶层列表项原样作为根组子节点，顶层组合器单独保存。
+    let root = FilterNode::And {
+        items: items.to_vec(),
+        span: ByteSpan::default(),
+    };
+    let Ok(tree) = FilterTree::from_filter_node(&root) else {
+        return FilterState::read_only(combinator);
+    };
+    let mut conditions = Vec::new();
+    let mut paths = Vec::new();
+    let mut prefix = Vec::new();
+    if !collect_filter_conditions(
+        tree.root().children.as_slice(),
+        &mut prefix,
+        &mut conditions,
+        &mut paths,
+    ) {
+        return FilterState::read_only(combinator);
     }
-    (combinator, conditions, true)
+    FilterState {
+        tree,
+        combinator,
+        editable: true,
+        conditions,
+        paths,
+    }
+}
+
+/// 按 DFS（文档序）收集树内条件；遇到不可解析语句返回 `false`。
+fn collect_filter_conditions(
+    children: &[FilterNode],
+    prefix: &mut Vec<usize>,
+    conditions: &mut Vec<FilterCondition>,
+    paths: &mut Vec<Vec<usize>>,
+) -> bool {
+    for (index, child) in children.iter().enumerate() {
+        prefix.push(index);
+        match child {
+            FilterNode::Stmt { source, .. } => {
+                let Some(condition) = parse_filter_condition(source) else {
+                    prefix.pop();
+                    return false;
+                };
+                conditions.push(condition);
+                paths.push(prefix.clone());
+            }
+            _ => {
+                if !collect_filter_conditions(filter_node_items(child), prefix, conditions, paths) {
+                    prefix.pop();
+                    return false;
+                }
+            }
+        }
+        prefix.pop();
+    }
+    true
+}
+
+/// 查询层组节点的子节点（条件语句返回空切片）。
+fn filter_node_items(node: &FilterNode) -> &[FilterNode] {
+    match node {
+        FilterNode::And { items, .. }
+        | FilterNode::Or { items, .. }
+        | FilterNode::Not { items, .. } => items.as_slice(),
+        FilterNode::Stmt { .. } => &[],
+    }
+}
+
+/// 组路径 → selector 片段（`[0, 1]` → `"0.1"`；空路径 → `"root"`）。
+fn filter_path_key(path: &[usize]) -> String {
+    if path.is_empty() {
+        return "root".to_owned();
+    }
+    path.iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// 找出第一个空子组的路径（DFS；根组为空是合法状态，不算）。
+fn find_empty_filter_group(children: &[FilterNode]) -> Option<Vec<usize>> {
+    find_empty_filter_group_inner(children, &mut Vec::new())
+}
+
+/// [`find_empty_filter_group`] 的递归实现。
+fn find_empty_filter_group_inner(
+    children: &[FilterNode],
+    prefix: &mut Vec<usize>,
+) -> Option<Vec<usize>> {
+    for (index, child) in children.iter().enumerate() {
+        prefix.push(index);
+        if !matches!(child, FilterNode::Stmt { .. }) {
+            let items = filter_node_items(child);
+            if items.is_empty() {
+                let path = prefix.clone();
+                prefix.pop();
+                return Some(path);
+            }
+            if let Some(path) = find_empty_filter_group_inner(items, prefix) {
+                prefix.pop();
+                return Some(path);
+            }
+        }
+        prefix.pop();
+    }
+    None
 }
 
 /// 构造属性目录：文件属性 15 项 → 笔记属性（去重排序）→ 公式。
@@ -736,8 +911,12 @@ pub struct BaseSnapshot {
     pub order: Vec<String>,
     /// 当前展开的面板（`None` = 全部收起）。
     pub panel: Option<BasePanel>,
-    /// 结构化筛选条件（只读形态为空）。
+    /// 结构化筛选条件（只读形态为空；嵌套组内条件也按 DFS 文档序展开）。
     pub filter_conditions: Vec<FilterCondition>,
+    /// 各结构化条件在筛选树中的路径（0 基；与 `filter_conditions` 一一对应）。
+    pub filter_condition_paths: Vec<Vec<usize>>,
+    /// 结构化筛选树（根组恒 `and`；空筛选 / 只读形态为 `None`），嵌套组断言用。
+    pub filter_tree: Option<FilterNode>,
     /// 结构化筛选组合器。
     pub filter_combinator: FilterCombinator,
     /// 值选择器当前可见候选（已按搜索词过滤；未展开为空）。
@@ -801,6 +980,8 @@ impl Render for HeaderDrag {
 pub struct BaseView {
     /// 文档状态机（配置 / table / 模式 / 视图下标）。
     document: BaseDocument,
+    /// 是否普通笔记里的嵌入视图（工具条多一个「编辑源码」按钮）。
+    embedded: bool,
     /// 当前展开的内联面板（同一时间只开一个）。
     panel: Option<BasePanel>,
     /// 面板输入框（Sort / Properties / Filter / Search 共用；`None` = 未展开输入）。
@@ -837,9 +1018,13 @@ pub struct BaseView {
     default_view: Option<usize>,
     /// 客户端搜索词（**不写回**；空串 = 不过滤）。
     search: String,
-    /// 结构化筛选条件（可编辑形态；只读形态为空）。
+    /// 结构化筛选树（嵌套条件组；根组恒 `and`；只读形态为空树）。
+    filter_tree: FilterTree,
+    /// 扁平条件缓存（DFS 文档序；与 `filter_condition_paths` 一一对应）。
     filter_conditions: Vec<FilterCondition>,
-    /// 结构化筛选组合器。
+    /// 各条件在筛选树中的路径（0 基；选中/写回按路径定位）。
+    filter_condition_paths: Vec<Vec<usize>>,
+    /// 结构化筛选组合器（顶层：`and` / `or` / `not`）。
     filter_combinator: FilterCombinator,
     /// 现有 `filters` 是否全部可解析成结构化条件（`false` = 只读 chips）。
     filter_editable: bool,
@@ -875,6 +1060,8 @@ pub struct BaseView {
     column_menu: ColumnMenuState,
     /// 列菜单弹出位置（窗口坐标；右键列头时记录）。
     column_menu_position: Option<Point<gpui::Pixels>>,
+    /// 看板空态「选择属性」弹层是否展开。
+    group_property_picker: bool,
 }
 
 impl BaseView {
@@ -1001,6 +1188,12 @@ impl BaseView {
         cx.notify();
     }
 
+    /// 标记为普通笔记里的嵌入视图（工具条多一个「编辑源码」按钮）。
+    pub fn set_embedded(&mut self, embedded: bool, cx: &mut Context<Self>) {
+        self.embedded = embedded;
+        cx.notify();
+    }
+
     /// 当前列的汇总表达式（无汇总 / 无视图时为 `None`）。
     #[must_use]
     pub fn summary_expression(&self, expr: &str) -> Option<&str> {
@@ -1014,10 +1207,11 @@ impl BaseView {
 impl BaseView {
     /// 用已装配的文档创建视图。
     pub fn new(document: BaseDocument, _cx: &mut Context<Self>) -> Self {
-        let (filter_combinator, filter_conditions, filter_editable) = parse_filter_state(&document);
+        let filter_state = parse_filter_state(&document);
         let filter_property_catalog = build_filter_property_catalog(&document);
         Self {
             document,
+            embedded: false,
             panel: None,
             panel_input: None,
             panel_draft: String::new(),
@@ -1036,9 +1230,11 @@ impl BaseView {
             row_height: RowHeight::default(),
             default_view: None,
             search: String::new(),
-            filter_conditions,
-            filter_combinator,
-            filter_editable,
+            filter_tree: filter_state.tree,
+            filter_conditions: filter_state.conditions,
+            filter_condition_paths: filter_state.paths,
+            filter_combinator: filter_state.combinator,
+            filter_editable: filter_state.editable,
             filter_property_catalog,
             filter_property_picker: None,
             filter_property_search: String::new(),
@@ -1055,6 +1251,7 @@ impl BaseView {
             group_collapse: GroupCollapse::new(),
             column_menu: ColumnMenuState::default(),
             column_menu_position: None,
+            group_property_picker: false,
         }
     }
 
@@ -1083,10 +1280,12 @@ impl BaseView {
         if self.panel == Some(BasePanel::View) {
             self.rebuild_view_search_input(cx);
         }
-        let (combinator, conditions, editable) = parse_filter_state(&self.document);
-        self.filter_combinator = combinator;
-        self.filter_conditions = conditions;
-        self.filter_editable = editable;
+        let filter_state = parse_filter_state(&self.document);
+        self.filter_tree = filter_state.tree;
+        self.filter_combinator = filter_state.combinator;
+        self.filter_conditions = filter_state.conditions;
+        self.filter_condition_paths = filter_state.paths;
+        self.filter_editable = filter_state.editable;
         self.filter_property_catalog = build_filter_property_catalog(&self.document);
         if self
             .filter_property_picker
@@ -1211,6 +1410,8 @@ impl BaseView {
                 .unwrap_or_default(),
             panel: self.panel,
             filter_conditions: self.filter_conditions.clone(),
+            filter_condition_paths: self.filter_condition_paths.clone(),
+            filter_tree: self.filter_node(),
             filter_combinator: self.filter_combinator,
             filter_value_choices: self
                 .filter_value_picker
@@ -1366,10 +1567,8 @@ impl BaseView {
             }
             index += 1;
         };
-        let group_by = (view_type == ViewType::Kanban).then(|| GroupBy {
-            property: "note.status".to_owned(),
-            direction: SortDirection::Asc,
-        });
+        // 新看板先不设 groupBy：空态提示用户选择分组属性，选完才出列。
+        let group_by = None;
         self.view_add_menu = false;
         self.emit_doc_change(
             ViewDocChange::Add {
@@ -1421,18 +1620,6 @@ impl BaseView {
             .map_or(ViewType::Table, |position| {
                 ViewTypeOption::ALL[(position + 1) % ViewTypeOption::ALL.len()].clone()
             });
-        if next == ViewType::Kanban && self.group_by().is_none() {
-            self.emit_doc_change(
-                ViewDocChange::SetGroupBy {
-                    index,
-                    group_by: Some(GroupBy {
-                        property: "note.status".to_owned(),
-                        direction: SortDirection::Asc,
-                    }),
-                },
-                cx,
-            );
-        }
         self.emit_doc_change(
             ViewDocChange::SetType {
                 index,
@@ -1863,21 +2050,99 @@ impl BaseView {
         self.filter_property_catalog.clone()
     }
 
-    /// 「＋ 添加筛选器」：追加一条默认条件（`file.name` / 是 / 空值）并展开属性弹层。
+    /// 「＋ 添加筛选器」：在**根组**末尾追加一条默认条件（`file.name` / 是 / 空值）
+    /// 并展开属性弹层。
     ///
     /// 只读形态（现有筛选不可解析）不发事件。
     pub fn add_filter_condition(&mut self, cx: &mut Context<Self>) {
+        let _ = self.add_filter_condition_in_group(&[], cx);
+    }
+
+    /// 在指定组（`group_path`，`[]` = 根组）末尾追加一条默认条件并展开属性弹层。
+    ///
+    /// 返回新条件在扁平缓存里的下标（调用方/测试可直接打开该行的选择器）。
+    pub fn add_filter_condition_in_group(
+        &mut self,
+        group_path: &[usize],
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         if !self.filter_editable {
-            return;
+            return None;
         }
-        self.filter_conditions.push(FilterCondition {
-            property: DEFAULT_FILTER_PROPERTY.to_owned(),
-            operator: FilterOperator::Is,
-            value: String::new(),
-        });
-        let index = self.filter_conditions.len() - 1;
+        let source = default_filter_condition().expression();
+        let path = self.filter_tree.add_condition(group_path, &source).ok()?;
+        self.rebuild_filter_caches();
+        let index = self
+            .filter_condition_paths
+            .iter()
+            .position(|candidate| *candidate == path)?;
         self.open_filter_property_picker(index, cx);
         self.emit_filters(cx);
+        Some(index)
+    }
+
+    /// 在指定组（`group_path`，`[]` = 根组）末尾追加一个 `and` 子组，并预置一条默认
+    /// 条件（模型不允许空子组序列化），返回新条件下标。
+    ///
+    /// 超过模型深度上限时拒绝（不发事件）。
+    pub fn add_filter_group(
+        &mut self,
+        group_path: &[usize],
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if !self.filter_editable {
+            return None;
+        }
+        let group_path = self
+            .filter_tree
+            .add_group(group_path, TreeCombinator::All)
+            .ok()?;
+        let source = default_filter_condition().expression();
+        let Ok(condition_path) = self.filter_tree.add_condition(&group_path, &source) else {
+            // 兜底：条件加不进去时回滚空组，保持树可序列化。
+            let _ = self.filter_tree.remove(&group_path);
+            return None;
+        };
+        self.rebuild_filter_caches();
+        let index = self
+            .filter_condition_paths
+            .iter()
+            .position(|candidate| *candidate == condition_path)?;
+        self.open_filter_property_picker(index, cx);
+        self.emit_filters(cx);
+        Some(index)
+    }
+
+    /// 删除路径所指的子组（含其下所有条件）→ 发 `WriteBack(Filters)`。
+    ///
+    /// 删除后若父组变空，一并剔除空组（模型不允许空子组）；根组不可删。
+    pub fn remove_filter_group(&mut self, path: &[usize], cx: &mut Context<Self>) {
+        if !self.filter_editable || path.is_empty() {
+            return;
+        }
+        if self.filter_tree.remove(path).is_err() {
+            return;
+        }
+        self.prune_empty_filter_groups();
+        self.rebuild_filter_caches();
+        self.close_filter_overlays();
+        self.emit_filters(cx);
+    }
+
+    /// 子组组合器点击：`All → Any → None → All` 循环 → 发 `WriteBack(Filters)`。
+    ///
+    /// 根组组合器走 [`Self::cycle_filter_combinator`]（顶层组合器，不是树根）。
+    pub fn cycle_filter_group_combinator(&mut self, path: &[usize], cx: &mut Context<Self>) {
+        if !self.filter_editable || path.is_empty() {
+            return;
+        }
+        let Ok(previous) = self.filter_tree.group_combinator(path) else {
+            return;
+        };
+        let next = FilterCombinator::from_tree(previous).next().to_tree();
+        if self.filter_tree.set_combinator(path, next).is_ok() {
+            self.emit_filters(cx);
+        }
     }
 
     /// 属性弹层选中：设置该条件行的属性表达式 → 发 `WriteBack(Filters)`。
@@ -1886,10 +2151,9 @@ impl BaseView {
         if expr.is_empty() {
             return;
         }
-        let Some(condition) = self.filter_conditions.get_mut(index) else {
+        if !self.update_filter_condition(index, |condition| condition.property = expr) {
             return;
-        };
-        condition.property = expr;
+        }
         self.close_filter_property_picker();
         // 属性变了，值候选整体换一套：旧选择器/编辑框一律收起。
         self.close_filter_value_picker();
@@ -1904,10 +2168,9 @@ impl BaseView {
         operator: FilterOperator,
         cx: &mut Context<Self>,
     ) {
-        let Some(condition) = self.filter_conditions.get_mut(index) else {
+        if !self.update_filter_condition(index, |condition| condition.operator = operator) {
             return;
-        };
-        condition.operator = operator;
+        }
         self.filter_operator_picker = None;
         // 操作符可能不再需要值（为空 / 不为空）：值选择器/编辑框收起。
         self.close_filter_value_picker();
@@ -1917,20 +2180,52 @@ impl BaseView {
 
     /// 值输入提交：设置该条件行的值 → 发 `WriteBack(Filters)`。
     pub fn set_filter_value(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
-        let Some(condition) = self.filter_conditions.get_mut(index) else {
+        let Some(property) = self
+            .filter_conditions
+            .get(index)
+            .map(|condition| condition.property.clone())
+        else {
             return;
         };
-        condition.value = value.trim().to_owned();
+        let kind = self.filter_value_kind(&property);
+        let normalized =
+            normalize_value(kind, value.trim()).unwrap_or_else(|_| value.trim().to_owned());
+        if !self.update_filter_condition(index, |condition| condition.value = normalized) {
+            return;
+        }
         self.close_filter_value_editor();
         self.emit_filters(cx);
     }
 
+    /// 按全库已有值推断 `note.*` 属性的值类型（`file.*` / 无值 → 文本）。
+    fn filter_value_kind(&self, property: &str) -> PropertyValueKind {
+        let Some(key) = property.strip_prefix("note.") else {
+            return PropertyValueKind::Text;
+        };
+        let values: Vec<Value> = self
+            .document
+            .notes()
+            .iter()
+            .filter_map(|note| note.properties.get(key).cloned())
+            .collect();
+        PropertyValueKind::from_values(&values)
+    }
+
     /// 条件行「×」：删除该条件 → 发 `WriteBack(Filters)`；删空时 `Filters(None)`。
+    ///
+    /// 条件在嵌套组内且删到该组为空时，一并剔除空组（模型不允许空子组）。
     pub fn remove_filter_condition(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.filter_editable || index >= self.filter_conditions.len() {
+        if !self.filter_editable {
             return;
         }
-        self.filter_conditions.remove(index);
+        let Some(path) = self.filter_condition_paths.get(index).cloned() else {
+            return;
+        };
+        if self.filter_tree.remove(&path).is_err() {
+            return;
+        }
+        self.prune_empty_filter_groups();
+        self.rebuild_filter_caches();
         self.close_filter_overlays();
         self.emit_filters(cx);
     }
@@ -1943,7 +2238,7 @@ impl BaseView {
             return;
         }
         self.filter_combinator = self.filter_combinator.next();
-        if self.filter_conditions.is_empty() {
+        if self.filter_tree.is_empty() {
             cx.notify();
             return;
         }
@@ -2035,6 +2330,9 @@ impl BaseView {
                 .iter()
                 .flat_map(|note| note.backlinks.iter().map(|link| link.target.clone()))
                 .collect(),
+            property if property.starts_with("note.") => {
+                super::property_values::note_property_candidates(property, notes.iter())
+            }
             _ => Vec::new(),
         };
         values.sort();
@@ -2089,34 +2387,99 @@ impl BaseView {
         &self.filter_property_search
     }
 
-    /// 条件列表 + 组合器 → `FilterNode`（空列表 → `None` = 删除 `filters` 字段）。
+    /// 筛选树 + 顶层组合器 → `FilterNode`（空树 → `None` = 删除 `filters` 字段）。
     fn filter_node(&self) -> Option<FilterNode> {
-        if self.filter_conditions.is_empty() {
-            return None;
+        self.filter_node_result().ok().flatten()
+    }
+
+    /// [`Self::filter_node`] 的可失败版本：树暂时不可序列化（如刚建的空子组）时返回
+    /// 错误，调用方不得把「错误」当成「删除 filters」发给写回层。
+    fn filter_node_result(&self) -> Result<Option<FilterNode>, FilterTreeError> {
+        let Some(node) = self.filter_tree.to_filter_node()? else {
+            return Ok(None);
+        };
+        let FilterNode::And { items, .. } = node else {
+            // 根组恒 and（模型构造保证）；防御性忽略非 and 形态。
+            return Ok(None);
+        };
+        if items.is_empty() {
+            return Ok(None);
         }
-        let items: Vec<FilterNode> = self
-            .filter_conditions
-            .iter()
-            .map(|condition| FilterNode::Stmt {
-                source: condition.expression(),
-                span: ByteSpan::default(),
-            })
-            .collect();
         let span = ByteSpan::default();
-        Some(match self.filter_combinator {
+        Ok(Some(match self.filter_combinator {
             FilterCombinator::All => FilterNode::And { items, span },
             FilterCombinator::Any => FilterNode::Or { items, span },
             FilterCombinator::None => FilterNode::Not { items, span },
-        })
+        }))
     }
 
-    /// 发 `WriteBack(Filters)`（空列表 = `Filters(None)`）。
+    /// 发 `WriteBack(Filters)`（空树 = `Filters(None)`）。
+    ///
+    /// 树暂时不可序列化时不发事件，避免把「不能写」误当成「删除 filters」。
     fn emit_filters(&mut self, cx: &mut Context<Self>) {
-        let node = self.filter_node();
-        cx.emit(BaseEvent::WriteBack {
-            change: ViewChange::Filters(node),
-        });
+        if let Ok(node) = self.filter_node_result() {
+            cx.emit(BaseEvent::WriteBack {
+                change: ViewChange::Filters(node),
+            });
+        }
         cx.notify();
+    }
+
+    /// 按树重建扁平条件缓存与路径表；返回是否全部可解析。
+    fn rebuild_filter_caches(&mut self) -> bool {
+        let mut conditions = Vec::new();
+        let mut paths = Vec::new();
+        let mut prefix = Vec::new();
+        let ok = collect_filter_conditions(
+            self.filter_tree.root().children.as_slice(),
+            &mut prefix,
+            &mut conditions,
+            &mut paths,
+        );
+        self.filter_conditions = conditions;
+        self.filter_condition_paths = paths;
+        if !ok {
+            self.filter_editable = false;
+        }
+        ok
+    }
+
+    /// 用新值更新第 `index` 条条件的树节点（重新生成写回表达式），返回是否成功。
+    fn update_filter_condition(
+        &mut self,
+        index: usize,
+        update: impl FnOnce(&mut FilterCondition),
+    ) -> bool {
+        let Some(path) = self.filter_condition_paths.get(index).cloned() else {
+            return false;
+        };
+        let Some(condition) = self.filter_conditions.get(index).cloned() else {
+            return false;
+        };
+        let mut updated = condition;
+        update(&mut updated);
+        let source = updated.expression();
+        if self
+            .filter_tree
+            .set_condition_source(&path, &source)
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(cached) = self.filter_conditions.get_mut(index) {
+            *cached = updated;
+        }
+        true
+    }
+
+    /// 剔除树里的空子组（删除条件/子组后可能出现）；根组为空合法，不处理。
+    fn prune_empty_filter_groups(&mut self) {
+        while let Some(path) = find_empty_filter_group(self.filter_tree.root().children.as_slice())
+        {
+            if self.filter_tree.remove(&path).is_err() {
+                break;
+            }
+        }
     }
 
     /// 展开属性弹层（重建搜索输入框并清空搜索词）。
@@ -2722,6 +3085,14 @@ impl BaseView {
                 cx,
                 |view, _window, cx| view.click_new_note(cx),
             ));
+        if self.embedded {
+            row = row.child(Self::panel_text_button(
+                "base-action-edit-source",
+                "</>".to_owned(),
+                cx,
+                |_view, _window, cx| cx.emit(BaseEvent::EditSourceRequested),
+            ));
+        }
 
         let mut toolbar = div()
             .id("base-toolbar")
@@ -2758,17 +3129,14 @@ impl BaseView {
             .when(active, |this| this.bg(theme.hover_bg))
             .hover(|style| style.bg(theme.hover_bg))
             .child(SharedString::from(self.view_selector_label()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, window, cx| {
-                    view.toggle_panel(BasePanel::View, cx);
-                    // 打开下拉即聚焦搜索框：键入直接过滤视图名（IME 走 RenameInput）。
-                    if view.panel == Some(BasePanel::View) && !view.view_config_open {
-                        view.focus_view_search_input(window, cx);
-                    }
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(|view, _event: &ClickEvent, window, cx| {
+                view.toggle_panel(BasePanel::View, cx);
+                // 打开下拉即聚焦搜索框：键入直接过滤视图名（IME 走 RenameInput）。
+                if view.panel == Some(BasePanel::View) && !view.view_config_open {
+                    view.focus_view_search_input(window, cx);
+                }
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -2819,8 +3187,7 @@ impl BaseView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = crate::theme::current_theme();
-        let active =
-            self.panel == Some(panel) || (panel == BasePanel::Search && !self.search.is_empty());
+        let active = self.panel_action_active(panel);
         div()
             .id(selector)
             .debug_selector(move || selector.to_string())
@@ -2835,15 +3202,33 @@ impl BaseView {
             .when(active, |this| this.bg(theme.hover_bg))
             .hover(|style| style.bg(theme.hover_bg))
             .child(SharedString::from(label))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
-                    view.toggle_panel(panel, cx);
-                    view.focus_panel_input(window, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                view.toggle_panel(panel, cx);
+                view.focus_panel_input(window, cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
+    }
+
+    /// 工具条动作是否处于「已启用」高亮态。
+    ///
+    /// 除了面板展开，已配置的排序/分组/筛选/搜索也要高亮（对齐 Obsidian：功能
+    /// 开启后文字变强调色）；属性/视图没有独立的“已配置”语义，只在面板展开时高亮。
+    fn panel_action_active(&self, panel: BasePanel) -> bool {
+        if self.panel == Some(panel) {
+            return true;
+        }
+        match panel {
+            BasePanel::Sort => !self.document.sort_specs().is_empty(),
+            BasePanel::Group => self.group_by().is_some(),
+            BasePanel::Filter => self
+                .document
+                .view()
+                .and_then(|view| view.filters.as_ref())
+                .is_some(),
+            BasePanel::Search => !self.search.is_empty(),
+            BasePanel::View | BasePanel::Properties => false,
+        }
     }
 
     /// 内联面板（工具条下方；同一时间只渲染一个）。
@@ -2918,13 +3303,10 @@ impl BaseView {
             .cursor_pointer()
             .hover(|style| style.bg(theme.hover_bg))
             .child(SharedString::from(label))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
-                    on_click(view, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                on_click(view, window, cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -2950,13 +3332,10 @@ impl BaseView {
             .cursor_pointer()
             .hover(|style| style.bg(theme.hover_bg).text_color(theme.text))
             .child(SharedString::from(label))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
-                    on_click(view, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                on_click(view, window, cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -3023,13 +3402,10 @@ impl BaseView {
                 .hover(|style| style.bg(theme.hover_bg))
                 .child(SharedString::from(icon))
                 .child(SharedString::from(label))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                        view.click_view_tab(index, cx);
-                        cx.stop_propagation();
-                    }),
-                );
+                .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                    view.click_view_tab(index, cx);
+                    cx.stop_propagation();
+                }));
             let mut row = div().flex().flex_row().items_center().gap_1().child(tab);
             // 当前视图右侧 `›` 进入「配置视图」（切换视图会关闭面板，所以只给当前项）。
             if active {
@@ -3286,13 +3662,10 @@ impl BaseView {
             delete = delete
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.hover_bg));
-            delete = delete.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                    view.menu_delete_view(cx);
-                    cx.stop_propagation();
-                }),
-            );
+            delete = delete.on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                view.menu_delete_view(cx);
+                cx.stop_propagation();
+            }));
         }
         menu = menu.child(delete);
         menu.into_any_element()
@@ -3448,13 +3821,22 @@ impl BaseView {
                 .into_any_element();
         }
         panel = panel.child(self.render_filter_combinator(cx));
-        if self.filter_conditions.is_empty() {
+        if self.filter_tree.is_empty() {
             panel = panel.child(Self::panel_hint(t(msg::bases::FILTER_EMPTY)));
         }
-        for index in 0..self.filter_conditions.len() {
-            panel = panel.child(self.render_filter_condition(index, cx));
+        let mut flat_index = 0;
+        for (index, child) in self.filter_tree.root().children.iter().enumerate() {
+            let mut prefix = Vec::new();
+            panel = panel.child(self.render_filter_entry(
+                &mut prefix,
+                index,
+                child,
+                &mut flat_index,
+                cx,
+            ));
         }
-        panel = panel.child(Self::panel_text_button(
+        let mut actions = div().flex().flex_row().gap_2();
+        actions = actions.child(Self::panel_text_button(
             "base-filter-add",
             t(msg::bases::ADD_FILTER),
             cx,
@@ -3463,6 +3845,16 @@ impl BaseView {
                 view.focus_filter_property_input(window, cx);
             },
         ));
+        actions = actions.child(Self::panel_text_button(
+            "base-filter-add-group",
+            t(msg::bases::ADD_FILTER_GROUP),
+            cx,
+            |view, window, cx| {
+                let _ = view.add_filter_group(&[], cx);
+                view.focus_filter_property_input(window, cx);
+            },
+        ));
+        panel = panel.child(actions);
         if let Some(index) = self.filter_property_picker {
             panel = panel.child(self.render_filter_property_picker(index, cx));
         }
@@ -3470,6 +3862,115 @@ impl BaseView {
             panel = panel.child(self.render_filter_operator_picker(index, cx));
         }
         panel.into_any_element()
+    }
+
+    /// 渲染树中的一个节点（条件行或子组）；`prefix` 是父节点路径。
+    ///
+    /// `flat_index` 与 [`Self::filter_conditions`] 的 DFS 顺序一致，选择器/编辑按它
+    /// 定位；子组递归渲染并缩进。
+    fn render_filter_entry(
+        &self,
+        prefix: &mut Vec<usize>,
+        index: usize,
+        node: &FilterNode,
+        flat_index: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        prefix.push(index);
+        let element = match node {
+            FilterNode::Stmt { .. } => {
+                let row = self.render_filter_condition(*flat_index, cx);
+                *flat_index += 1;
+                row
+            }
+            _ => {
+                let path = prefix.clone();
+                self.render_filter_group(&path, node, prefix, flat_index, cx)
+            }
+        };
+        prefix.pop();
+        element
+    }
+
+    /// 渲染一个嵌套子组：组合器行（可点循环）+ 子节点 + 组内添加按钮 + 删除。
+    fn render_filter_group(
+        &self,
+        group_path: &[usize],
+        node: &FilterNode,
+        prefix: &mut Vec<usize>,
+        flat_index: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let path_key = filter_path_key(group_path);
+        let group_selector = format!("base-filter-group-{path_key}");
+        let combinator_selector = format!("base-filter-group-combinator-{path_key}");
+        let remove_selector = format!("base-filter-group-remove-{path_key}");
+        let add_condition_selector = format!("base-filter-group-add-condition-{path_key}");
+        let add_group_selector = format!("base-filter-group-add-group-{path_key}");
+        let combinator = FilterCombinator::from_filter_node(node).unwrap_or(FilterCombinator::All);
+        let cycle_path = group_path.to_vec();
+        let remove_path = group_path.to_vec();
+        let add_condition_path = group_path.to_vec();
+        let add_group_path = group_path.to_vec();
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(Self::panel_text_button(
+                combinator_selector,
+                combinator.label(),
+                cx,
+                move |view, _window, cx| {
+                    view.cycle_filter_group_combinator(&cycle_path, cx);
+                },
+            ))
+            .child(div().flex_1())
+            .child(Self::panel_icon_button(
+                remove_selector,
+                "×".to_owned(),
+                cx,
+                move |view, _window, cx| view.remove_filter_group(&remove_path, cx),
+            ));
+        let mut container = div()
+            .id(group_selector.clone())
+            .debug_selector(move || group_selector.clone())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .ml_3()
+            .pl_2()
+            .border_l(px(1.0))
+            .border_color(theme.border)
+            .child(header);
+        for (index, child) in filter_node_items(node).iter().enumerate() {
+            container =
+                container.child(self.render_filter_entry(prefix, index, child, flat_index, cx));
+        }
+        let actions = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(Self::panel_text_button(
+                add_condition_selector,
+                t(msg::bases::ADD_FILTER),
+                cx,
+                move |view, window, cx| {
+                    let _ = view.add_filter_condition_in_group(&add_condition_path, cx);
+                    view.focus_filter_property_input(window, cx);
+                },
+            ))
+            .child(Self::panel_text_button(
+                add_group_selector,
+                t(msg::bases::ADD_FILTER_GROUP),
+                cx,
+                move |view, window, cx| {
+                    let _ = view.add_filter_group(&add_group_path, cx);
+                    view.focus_filter_property_input(window, cx);
+                },
+            ));
+        container.child(actions).into_any_element()
     }
 
     /// 组合器行（`base-filter-combinator`）：点击在「所有 / 任一 / 均不成立」间循环。
@@ -3495,13 +3996,10 @@ impl BaseView {
                     .text_color(theme.text_muted)
                     .child(SharedString::from("⌄")),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                    view.cycle_filter_combinator(cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                view.cycle_filter_combinator(cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -3677,13 +4175,10 @@ impl BaseView {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.hover_bg))
                     .child(SharedString::from(option_label))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.choose_filter_value(index, option_value.clone(), cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.choose_filter_value(index, option_value.clone(), cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         picker
@@ -3788,13 +4283,10 @@ impl BaseView {
                             .text_color(theme.text_muted)
                             .child(SharedString::from(option_expr_label)),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.set_filter_property(index, option_expr.clone(), cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.set_filter_property(index, option_expr.clone(), cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         picker.child(list).into_any_element()
@@ -3840,13 +4332,10 @@ impl BaseView {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.hover_bg))
                     .child(SharedString::from(operator.label()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.set_filter_operator(index, operator, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.set_filter_operator(index, operator, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         picker.child(list).into_any_element()
@@ -3877,13 +4366,10 @@ impl BaseView {
             .cursor_pointer()
             .hover(|style| style.border_color(theme.accent))
             .child(SharedString::from(label))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
-                    on_click(view, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                on_click(view, window, cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -4002,13 +4488,10 @@ impl BaseView {
                     .text_color(theme.text_muted)
                     .hover(|style| style.text_color(theme.danger))
                     .child(SharedString::from("×"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.remove_filter(index, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.remove_filter(index, cx);
+                        cx.stop_propagation();
+                    })),
             )
             .into_any_element()
     }
@@ -4154,17 +4637,173 @@ impl BaseView {
         }
     }
 
+    /// 看板空态：提示「添加列 / 选择用于分组的属性 / 选择属性」。
+    ///
+    /// 新建看板默认没有 `groupBy`；这里只负责选属性，选完写回 `groupBy` 后由
+    /// [`Self::render_kanban`] 正常出列。
+    fn render_kanban_setup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::current_theme();
+        let properties = self.groupable_kanban_properties();
+        let mut card = div()
+            .id("base-kanban-setup")
+            .debug_selector(|| "base-kanban-setup".to_string())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .w(px(420.0))
+            .h_full()
+            .mx_auto()
+            .p_4()
+            .rounded_md()
+            .border(px(1.0))
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from(t(msg::bases::KANBAN_ADD_GROUP_TITLE))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(t(msg::bases::KANBAN_ADD_GROUP_HINT))),
+            )
+            .child(
+                div()
+                    .id("base-kanban-add-group")
+                    .debug_selector(|| "base-kanban-add-group".to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(28.0))
+                    .px_3()
+                    .rounded_full()
+                    .border(px(1.0))
+                    .border_color(theme.border)
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .child(SharedString::from("☰"))
+                    .child(SharedString::from(t(msg::bases::KANBAN_CHOOSE_PROPERTY)))
+                    .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                        view.group_property_picker = !view.group_property_picker;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            );
+        if self.group_property_picker {
+            let mut options = div()
+                .id("base-kanban-group-options")
+                .debug_selector(|| "base-kanban-group-options".to_string())
+                .flex()
+                .flex_col()
+                .gap_px()
+                .w_full()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .rounded_sm()
+                .border(px(1.0))
+                .border_color(theme.border)
+                .bg(theme.surface)
+                .p_1();
+            if properties.is_empty() {
+                options = options.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(t(msg::bases::KANBAN_NO_GROUPABLE))),
+                );
+            }
+            for (index, (expr, label)) in properties.into_iter().enumerate() {
+                let selector = format!("base-kanban-group-option-{index}");
+                options = options.child(
+                    div()
+                        .id(selector.clone())
+                        .debug_selector(move || selector)
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .rounded_sm()
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.hover_bg))
+                        .child(SharedString::from(label))
+                        .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                            view.set_group_by_property(&expr, cx);
+                            cx.stop_propagation();
+                        })),
+                );
+            }
+            card = card.child(options);
+        }
+        card.into_any_element()
+    }
+
+    /// 看板可选的笔记属性（`note.<key>`；只接受可写回 frontmatter 的简单 key）。
+    fn groupable_kanban_properties(&self) -> Vec<(String, String)> {
+        self.filter_property_catalog
+            .iter()
+            .filter(|(expr, _)| {
+                expr.strip_prefix("note.").is_some_and(|key| {
+                    !key.is_empty()
+                        && !key.contains('.')
+                        && !key.contains('(')
+                        && !key.contains(')')
+                        && !key.chars().any(char::is_whitespace)
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 选择看板分组属性（写回 `groupBy`，方向默认升序）。
+    fn set_group_by_property(&mut self, property: &str, cx: &mut Context<Self>) {
+        let index = self.document.view_index();
+        self.group_property_picker = false;
+        self.emit_doc_change(
+            ViewDocChange::SetGroupBy {
+                index,
+                group_by: Some(GroupBy {
+                    property: property.to_owned(),
+                    direction: SortDirection::Asc,
+                }),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// kanban 主体：按 `groupBy` 的列 + 卡片（横向滚动；卡片可拖到别的列）。
     fn render_kanban(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current_theme();
         let Some(table) = self.document.table() else {
             return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
         };
+        // 新看板 / 分组属性不可写回：先显示「添加列」空态，选完属性才出列。
+        if self
+            .document
+            .view()
+            .and_then(|view| view.group_by.as_ref())
+            .is_none()
+            || self.kanban_group_key().is_none()
+        {
+            return self.render_kanban_setup(cx);
+        }
         if table.rows.is_empty() {
             return Self::empty_state(t(msg::bases::EMPTY_NO_ROWS));
         }
-        if self.kanban_group_key().is_none() || table.groups.is_empty() {
-            return Self::empty_state(t(msg::bases::EMPTY_KANBAN));
+        if table.groups.is_empty() {
+            return Self::empty_state(t(msg::bases::EMPTY_KANBAN_NO_GROUPS));
         }
         let visible = self.visible_row_indices();
         if visible.is_empty() {
@@ -4827,13 +5466,10 @@ impl BaseView {
                     .hover(|style| style.bg(theme.hover_bg))
                     .child(SharedString::from(if checked { "✓" } else { " " }))
                     .child(SharedString::from(label))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.apply_column_menu_item(item, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.apply_column_menu_item(item, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         if self.column_menu.is_summary_submenu_open() {
@@ -4873,21 +5509,18 @@ impl BaseView {
                         .hover(|style| style.bg(theme.hover_bg))
                         .child(SharedString::from(if checked { "✓" } else { " " }))
                         .child(SharedString::from(label))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                                view.set_summary(
-                                    &expr_for_choice,
-                                    if choice == SummaryChoice::None {
-                                        None
-                                    } else {
-                                        Some(choice)
-                                    },
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }),
-                        ),
+                        .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                            view.set_summary(
+                                &expr_for_choice,
+                                if choice == SummaryChoice::None {
+                                    None
+                                } else {
+                                    Some(choice)
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        })),
                 );
             }
             menu = menu.child(submenu);
@@ -4918,13 +5551,10 @@ impl BaseView {
             .border_color(theme.border)
             .cursor_pointer()
             .hover(|style| style.bg(theme.hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                    view.click_row(index, cx);
-                    cx.stop_propagation();
-                }),
-            );
+            .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                view.click_row(index, cx);
+                cx.stop_propagation();
+            }));
         for (column_index, cell) in row.cells.iter().enumerate() {
             // 第一列是文件名（Obsidian 风格：强调色链接）。
             let color = if column_index == 0 {
@@ -4980,13 +5610,10 @@ impl BaseView {
             .hover(|style| style.bg(theme.hover_bg))
             .child(SharedString::from(if collapsed { "▸" } else { "▾" }))
             .child(SharedString::from(key.to_owned()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                    view.toggle_group_collapse(&key_for_click, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                view.toggle_group_collapse(&key_for_click, cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -5065,15 +5692,19 @@ impl Render for BaseView {
             let menu = self.render_header_menu(&expr, cx);
             root = root.child(
                 div()
+                    .id("bases-column-menu-backdrop")
                     .absolute()
                     .inset_0()
                     .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                            view.close_column_menu(cx);
+                        cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
                         }),
                     )
+                    .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                        view.close_column_menu(cx);
+                    }))
                     .child(
                         anchored()
                             .position(position)
@@ -5174,9 +5805,7 @@ mod tests {
 
     use gpui::{px, Context, Entity, Modifiers, TestAppContext, VisualTestContext};
     use menghunote_bases_core::context::{FixedClock, FixedRng};
-    use menghunote_bases_query::{
-        FilterNode, GroupBy, NotesView, SortDirection, SortSpec, ViewChange,
-    };
+    use menghunote_bases_query::{FilterNode, NotesView, SortDirection, SortSpec, ViewChange};
     use menghunote_storage::{
         LinkKindView, LinkRefView, NoteRecordRaw, RawProperty, TagRef, TagSourceView,
     };
@@ -6412,6 +7041,270 @@ views:
     }
 
     #[gpui::test]
+    fn nested_filter_groups_render_hierarchy(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"Alpha\"'
+        - or:
+            - 'note.price > 2'
+            - 'file.tags.contains(\"a\")'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        cx.run_until_parked();
+        // 组层级：根组合器 + 子组容器 + 子组组合器行 + 组内条件行。
+        assert!(cx.debug_bounds("base-filter-combinator").is_some());
+        assert!(cx.debug_bounds("base-filter-group-1").is_some());
+        assert!(cx.debug_bounds("base-filter-group-combinator-1").is_some());
+        assert!(cx.debug_bounds("base-filter-group-remove-1").is_some());
+        assert!(
+            cx.debug_bounds("base-filter-group-add-condition-1")
+                .is_some(),
+            "子组内可加条件"
+        );
+        assert!(cx.debug_bounds("base-filter-group-add-group-1").is_some());
+        assert!(cx.debug_bounds("base-filter-condition-0").is_some());
+        assert!(cx.debug_bounds("base-filter-condition-1").is_some());
+        assert!(cx.debug_bounds("base-filter-condition-2").is_some());
+        assert!(cx.debug_bounds("base-filter-add").is_some());
+        assert!(cx.debug_bounds("base-filter-add-group").is_some());
+        assert!(cx.debug_bounds("base-filters-read-only").is_none());
+
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.filter_combinator, FilterCombinator::All);
+        assert_eq!(
+            snapshot.filter_condition_paths,
+            vec![vec![0], vec![1, 0], vec![1, 1]],
+            "根条件 + 组内两条条件按 DFS 文档序"
+        );
+        assert_eq!(snapshot.filter_conditions.len(), 3);
+        match snapshot.filter_tree.as_ref().expect("嵌套筛选树") {
+            FilterNode::And { items, .. } => {
+                assert_eq!(items.len(), 2);
+                assert!(
+                    matches!(&items[1], FilterNode::Or { items, .. } if items.len() == 2),
+                    "第二项是 or 子组"
+                );
+            }
+            other => panic!("期望根 and，实际 {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn cycle_nested_group_combinator_emits_tree(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"Alpha\"'
+        - or:
+            - 'file.name == \"Beta\"'
+            - 'file.name == \"Gamma\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.cycle_filter_group_combinator(&[1], cx)
+        });
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+            } => {
+                assert_eq!(items.len(), 2);
+                match &items[0] {
+                    FilterNode::Stmt { source, .. } => assert_eq!(source, "file.name == \"Alpha\""),
+                    other => panic!("期望根条件，实际 {other:?}"),
+                }
+                match &items[1] {
+                    FilterNode::Not { items, .. } => {
+                        assert_eq!(items.len(), 2, "ANY → NOT 保留组内条件");
+                    }
+                    other => panic!("期望 not 子组，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        // 条件路径不变，选择器仍按扁平下标定位。
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(
+            snapshot.filter_condition_paths,
+            vec![vec![0], vec![1, 0], vec![1, 1]]
+        );
+        assert_eq!(snapshot.filter_combinator, FilterCombinator::All);
+    }
+
+    #[gpui::test]
+    fn top_level_combinator_cycles_around_nested_groups(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"Alpha\"'
+        - or:
+            - 'file.name == \"Beta\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.cycle_filter_combinator(cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::Or { items, .. })),
+            } => {
+                assert_eq!(items.len(), 2, "顶层组合器包住根组全部子节点");
+                assert!(matches!(&items[1], FilterNode::Or { .. }));
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        assert_eq!(
+            view_snapshot(cx, &view).filter_combinator,
+            FilterCombinator::Any
+        );
+    }
+
+    #[gpui::test]
+    fn add_filter_group_and_condition_emits_nested_tree(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        let (events, _subscription) = subscribe(cx, &view);
+        // 新建子组：预置一条默认条件（模型不允许空子组序列化）。
+        update_view(cx, &view, |view, cx| {
+            let _ = view.add_filter_group(&[], cx);
+        });
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+            } => match items.as_slice() {
+                [FilterNode::And { items, .. }] => match items.as_slice() {
+                    [FilterNode::Stmt { source, .. }] => {
+                        assert_eq!(source, "file.name == \"\"")
+                    }
+                    other => panic!("期望默认条件，实际 {other:?}"),
+                },
+                other => panic!("期望单子组，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        // 组内再加一条条件 → 仍是单子组、组内两条。
+        update_view(cx, &view, |view, cx| {
+            let _ = view.add_filter_condition_in_group(&[0], cx);
+        });
+        match &events.borrow()[1] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+            } => match items.as_slice() {
+                [FilterNode::And { items, .. }] => assert_eq!(items.len(), 2),
+                other => panic!("期望单子组，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        // 删组 → 根组为空 → Filters(None)（删除整个字段）。
+        update_view(cx, &view, |view, cx| view.remove_filter_group(&[0], cx));
+        assert_eq!(
+            events.borrow()[2],
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(None),
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn remove_last_nested_condition_prunes_empty_group(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"Alpha\"'
+        - or:
+            - 'file.name == \"Beta\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| view.remove_filter_condition(1, cx));
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+            } => {
+                assert_eq!(items.len(), 1, "空子组被剔除");
+                assert!(matches!(&items[0], FilterNode::Stmt { .. }));
+            }
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        }
+        assert_eq!(
+            view_snapshot(cx, &view).filter_condition_paths,
+            vec![vec![0]]
+        );
+    }
+
+    #[gpui::test]
+    fn nested_condition_edit_keeps_tree_shape(cx: &mut TestAppContext) {
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"Alpha\"'
+        - or:
+            - 'file.name == \"Beta\"'
+";
+        let (view, cx) = mount(cx, source);
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value(1, "Gamma".to_owned(), cx)
+        });
+        match &events.borrow()[0] {
+            BaseEvent::WriteBack {
+                change: ViewChange::Filters(Some(FilterNode::And { items, .. })),
+            } => match &items[1] {
+                FilterNode::Or { items, .. } => match &items[0] {
+                    FilterNode::Stmt { source, .. } => assert_eq!(source, "file.name == \"Gamma\""),
+                    other => panic!("期望组内条件，实际 {other:?}"),
+                },
+                other => panic!("期望 or 子组，实际 {other:?}"),
+            },
+            other => panic!("期望 WriteBack(Filters)，实际 {other:?}"),
+        };
+    }
+
+    #[gpui::test]
+    fn unsupported_nested_group_stays_read_only(cx: &mut TestAppContext) {
+        // 组内语句不可解析（`hasTag` 不是 12 种操作符之一）→ 整体只读。
+        let source = "\
+views:
+  - type: table
+    filters:
+      and:
+        - 'file.name == \"Alpha\"'
+        - or:
+            - 'file.hasTag(\"book\")'
+";
+        let (view, cx) = mount(cx, source);
+        update_view(cx, &view, |view, cx| {
+            view.toggle_panel(BasePanel::Filter, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("base-filters-read-only").is_some());
+        assert!(cx.debug_bounds("base-filter-group-1").is_none());
+        assert!(cx.debug_bounds("base-filter-add").is_none());
+        let snapshot = view_snapshot(cx, &view);
+        assert!(snapshot.filter_conditions.is_empty());
+        assert!(snapshot.filter_tree.is_none());
+        let (events, _subscription) = subscribe(cx, &view);
+        update_view(cx, &view, |view, cx| {
+            view.add_filter_group(&[], cx);
+            view.cycle_filter_group_combinator(&[0], cx);
+            view.remove_filter_condition(0, cx);
+        });
+        assert!(events.borrow().is_empty(), "只读形态不发写回");
+    }
+
+    #[gpui::test]
     fn unparsable_and_filters_render_read_only_chips(cx: &mut TestAppContext) {
         // `file.hasTag(...)` 不是 12 种操作符之一 → 只读 chips + 提示，不丢用户内容。
         let source = "\
@@ -6715,34 +7608,91 @@ views:
     }
 
     #[gpui::test]
-    fn switching_to_kanban_defaults_group_by(cx: &mut TestAppContext) {
+    fn switching_to_kanban_does_not_default_group_by(cx: &mut TestAppContext) {
         let (view, cx) = mount(cx, "views:\n  - type: list\n");
         let (events, _subscription) = subscribe(cx, &view);
         update_view(cx, &view, |view, cx| view.cycle_view_type(cx)); // list -> kanban
 
         let events_ref = events.borrow();
-        let mut iter = events_ref.iter();
+        assert_eq!(events_ref.len(), 1, "只发 SetType，不再自动设 groupBy");
+        assert!(matches!(
+            &events_ref[0],
+            BaseEvent::WriteBackDoc {
+                change: ViewDocChange::SetType {
+                    view_type: ViewType::Kanban,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[gpui::test]
+    fn toolbar_action_highlights_enabled_features(cx: &mut TestAppContext) {
+        let source = "views:\n  - type: table\n    sort:\n      - property: file.name\n        direction: ASC\n    groupBy:\n      property: note.status\n    filters:\n      and:\n        - 'file.name == \"x\"'\n";
+        let (view, cx) = mount(cx, source);
         assert!(
-            matches!(
-                iter.next(),
-                Some(BaseEvent::WriteBackDoc {
-                    change: ViewDocChange::SetGroupBy {
-                        group_by: Some(_),
-                        ..
-                    }
-                })
-            ),
-            "实际事件：{events_ref:?}"
+            cx.read(|app| view.read(app).panel_action_active(BasePanel::Sort)),
+            "有排序时排序高亮"
         );
         assert!(
+            cx.read(|app| view.read(app).panel_action_active(BasePanel::Group)),
+            "有 groupBy 时分组高亮"
+        );
+        assert!(
+            cx.read(|app| view.read(app).panel_action_active(BasePanel::Filter)),
+            "有 filters 时筛选高亮"
+        );
+        assert!(
+            !cx.read(|app| view.read(app).panel_action_active(BasePanel::Search)),
+            "未搜索时不高亮"
+        );
+        assert!(
+            !cx.read(|app| view.read(app).panel_action_active(BasePanel::Properties)),
+            "属性面板未展开时不高亮"
+        );
+        update_view(cx, &view, |view, cx| {
+            view.set_search("Alpha".to_owned(), cx)
+        });
+        assert!(
+            cx.read(|app| view.read(app).panel_action_active(BasePanel::Search)),
+            "有搜索词时搜索高亮"
+        );
+    }
+
+    #[gpui::test]
+    fn kanban_without_group_shows_setup_and_picks_property(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, "views:\n  - type: kanban\n");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-kanban-setup").is_some(),
+            "新看板先显示添加列空态"
+        );
+        assert!(cx.debug_bounds("base-kanban-add-group").is_some());
+        let (events, _subscription) = subscribe(cx, &view);
+        let button = cx
+            .debug_bounds("base-kanban-add-group")
+            .expect("选择属性按钮");
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("base-kanban-group-options").is_some(),
+            "点按钮展开属性列表"
+        );
+        let option = cx
+            .debug_bounds("base-kanban-group-option-0")
+            .expect("至少一个可分组的笔记属性");
+        cx.simulate_click(option.center(), Modifiers::default());
+        cx.run_until_parked();
+        let events_ref = events.borrow();
+        assert!(
             matches!(
-                iter.next(),
-                Some(BaseEvent::WriteBackDoc {
-                    change: ViewDocChange::SetType {
-                        view_type: ViewType::Kanban,
+                &events_ref[0],
+                BaseEvent::WriteBackDoc {
+                    change: ViewDocChange::SetGroupBy {
+                        group_by: Some(group),
                         ..
                     }
-                })
+                } if group.property.starts_with("note.")
             ),
             "实际事件：{events_ref:?}"
         );
@@ -6836,12 +7786,8 @@ views:
             header.center()
         );
 
-        // 点菜单外：浮层关闭。
-        cx.simulate_mouse_down(
-            gpui::point(px(320.0), px(240.0)),
-            MouseButton::Left,
-            Modifiers::default(),
-        );
+        // 点菜单外：浮层关闭（关闭动作在 mouse-up 的 click 上）。
+        cx.simulate_click(gpui::point(px(320.0), px(240.0)), Modifiers::default());
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("base-column-menu").is_none(),
@@ -6979,10 +7925,7 @@ views:
                 change: ViewDocChange::Add {
                     name: Some("看板 2".to_owned()),
                     view_type: ViewType::Kanban,
-                    group_by: Some(GroupBy {
-                        property: "note.status".to_owned(),
-                        direction: SortDirection::Asc,
-                    }),
+                    group_by: None,
                 },
             }]
         );
@@ -7027,9 +7970,9 @@ views:
                 ("表格 2".to_owned(), ViewType::Table, false),
                 ("卡片 2".to_owned(), ViewType::Cards, false),
                 ("列表 2".to_owned(), ViewType::List, false),
-                ("看板 2".to_owned(), ViewType::Kanban, true),
+                ("看板 2".to_owned(), ViewType::Kanban, false),
             ],
-            "4 种布局各发一次 Add；看板带 groupBy"
+            "4 种布局各发一次 Add；新看板先不设 groupBy"
         );
     }
 
@@ -8425,6 +9368,29 @@ views:
             view_snapshot(cx, &view).filter_conditions[0].value,
             "手写值"
         );
+    }
+
+    #[gpui::test]
+    fn note_filter_candidates_and_typed_value_normalization(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx, TABLE);
+        update_view(cx, &view, |view, cx| view.add_filter_condition(cx));
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_property(0, "note.status".to_owned(), cx)
+        });
+        assert_eq!(
+            cx.read(|app| view.read(app).filter_value_choices(0)),
+            vec!["Done".to_owned(), "Todo".to_owned()],
+            "note.* 也应有全库候选"
+        );
+
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_property(0, "note.price".to_owned(), cx)
+        });
+        update_view(cx, &view, |view, cx| {
+            view.set_filter_value(0, "12.50".to_owned(), cx)
+        });
+        let snapshot = view_snapshot(cx, &view);
+        assert_eq!(snapshot.filter_conditions[0].value, "12.5", "数字归一化");
     }
 
     #[gpui::test]

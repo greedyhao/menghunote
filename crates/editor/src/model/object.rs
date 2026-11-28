@@ -39,6 +39,8 @@ pub enum ObjectKind {
     Table,
     /// 整块 fenced `mermaid`（普通段落上下文，ADR 0019 M2）。
     Mermaid,
+    /// 普通笔记里的 fenced `base` 配置块（内嵌数据库）。
+    Base,
     /// 整行独占的内嵌画布笔记（`![[目标.excalidraw]]`，ADR 0025 后续切片）。
     ///
     /// 与图片一样是“整行源码 ↔ 一个图片式占位”；点击不是选中，而是打开目标
@@ -71,6 +73,12 @@ impl ObjectKind {
         matches!(self, Self::Drawing)
     }
 
+    /// 是否 fenced `base` 内嵌数据库对象。
+    #[must_use]
+    pub const fn is_base(self) -> bool {
+        matches!(self, Self::Base)
+    }
+
     /// 日志/诊断用的中文名（不带尺寸等渲染信息）。
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -79,6 +87,7 @@ impl ObjectKind {
             Self::Table => "表格",
             Self::Mermaid => "Mermaid",
             Self::Drawing => "画布",
+            Self::Base => "数据库",
         }
     }
 }

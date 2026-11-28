@@ -42,7 +42,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::bases::embed::is_base_embed_target;
+use crate::bases::view::BaseView;
 use gpui::prelude::*;
+use gpui::ClickEvent;
 use gpui::{
     div, img, point, px, size, svg, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem,
     ClipboardString, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, Image,
@@ -227,6 +230,9 @@ const CONTEXT_MENU_PAD: f32 = 4.0;
 /// 右键菜单行间距。
 const CONTEXT_MENU_GAP: f32 = 2.0;
 
+/// 正文里 `.base` 嵌入的固定内容高度（表头 + 约 7 行 + 底部提示）。
+const BASE_EMBED_HEIGHT: f32 = 360.0;
+
 /// 链接右键菜单的三个动作（与菜单项一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkMenuAction {
@@ -289,6 +295,10 @@ pub enum EditorEvent {
     },
     /// 点击普通 Markdown 链接：宿主负责校验 scheme 并打开外链。
     ExternalLinkRequested(String),
+    /// 正文里出现 `![[X.base]]`，编辑器需要宿主创建嵌入视图。
+    BaseEmbedRequested { target: String, line: usize },
+    /// 正文里出现 fenced ```base，编辑器需要宿主按内联 YAML 创建嵌入视图。
+    InlineBaseRequested { source: String, line: usize },
 }
 
 /// 图片对象的状态（只读快照，测试/诊断用；不参与绘制决策）。
@@ -888,6 +898,9 @@ pub struct EditorView {
     /// 本次 Enter 已由 key_down 落成编辑：平台随后送来的同一个 `\n` 文本输入要消费掉，
     /// 否则一次按键会变成两个 EditRequest（结构编辑 + 普通换行）。
     pending_enter_text_input: bool,
+    /// 本次 Tab / Shift+Tab 已由 key_down 处理：平台若补发同一个 `\t` 文本输入要消费掉，
+    /// 否则列表缩进后会再把一个字面制表符插进正文。
+    pending_tab_text_input: bool,
     /// 下一次绘制选区时是否把几何明细打到 stderr（拖拽/点击时置位，task-19 诊断用）。
     dump_selection: bool,
     /// 上一次观察到的「外部提交闸门持有中」状态（ADR 0009 切片 3b）。
@@ -899,6 +912,14 @@ pub struct EditorView {
     images: ImageService,
     /// Mermaid 预览：后台渲染/光栅化 + LRU 缓存（ADR 0019 M2）。
     mermaid: MermaidService,
+    /// 正文里 `.base` / fenced ```base 的完整视图实体（宿主创建并注入）。
+    embedded_bases: std::collections::HashMap<String, Entity<BaseView>>,
+    /// 嵌入 key → 对象源码行（`</>` 编辑源码用）。
+    embedded_base_lines: std::collections::HashMap<String, usize>,
+    /// 上一帧对象绘制时记录的嵌入矩形（元素局部坐标；本帧 render 摆子实体用）。
+    embedded_rects: std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>,
+    /// 已发过请求、等待宿主回填的 key（防每帧重复 emit）。
+    base_embed_loading: std::collections::HashSet<String>,
     /// 粘贴/拖放的资产导入实现（ADR 0019 S2b）：编辑器只认能力面，不依赖 storage。
     import_writer: SharedImportWriter,
     /// 上一次对账时正文里有没有 `asset://` 链接。
@@ -999,11 +1020,16 @@ impl EditorView {
             composition: Composition::default(),
             request_seq: 0,
             pending_enter_text_input: false,
+            pending_tab_text_input: false,
             dump_selection: false,
             held: false,
             images: ImageService::new(asset_provider),
             // SvgRenderer 只在 worker 线程内构造；这里只传 GPUI 的资产源（bundled fonts）。
             mermaid: MermaidService::new(cx.asset_source().clone()),
+            embedded_bases: std::collections::HashMap::new(),
+            embedded_base_lines: std::collections::HashMap::new(),
+            embedded_rects: std::cell::RefCell::new(std::collections::HashMap::new()),
+            base_embed_loading: std::collections::HashSet::new(),
             import_writer,
             had_asset_links: false,
             unresolved_wiki_targets: HashSet::new(),
@@ -1304,6 +1330,128 @@ impl EditorView {
             ImageState::Failed(_) => "图片无法预览".to_owned(),
             ImageState::Ready(_) => String::new(),
         }
+    }
+
+    // ---- 内嵌数据库 `.base` Object Block ----
+
+    /// 宿主注入一个嵌入视图实体（`.base` 文件或 fenced ```base）。
+    pub fn set_embedded_base(
+        &mut self,
+        key: &str,
+        line: usize,
+        view: Entity<BaseView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.base_embed_loading.remove(key);
+        self.embedded_bases.insert(key.to_owned(), view);
+        self.embedded_base_lines.insert(key.to_owned(), line);
+        cx.notify();
+    }
+
+    /// fenced ```base 的内容区间（按当前 YAML 源码查找；写回定位用）。
+    #[must_use]
+    pub fn inline_base_content_range(&self, source: &str) -> Option<(usize, usize)> {
+        let text = self.controller.source_text();
+        self.controller.base_blocks().iter().find_map(|block| {
+            let content = block.content();
+            (text.get(content.start().get()..content.end().get()) == Some(source))
+                .then_some((content.start().get(), content.end().get()))
+        })
+    }
+
+    /// 当前已注入的嵌入视图（测试/诊断用）。
+    #[must_use]
+    pub fn embedded_base(&self, key: &str) -> Option<&Entity<BaseView>> {
+        self.embedded_bases.get(key)
+    }
+
+    /// 当前正在编辑源码的对象行（测试/诊断用）。
+    #[must_use]
+    pub fn object_source_edit_line(&self) -> Option<usize> {
+        self.controller.object_source_edit_line()
+    }
+
+    /// 已注入的嵌入 key（测试/诊断用；`HashMap` 顺序不稳定）。
+    #[must_use]
+    pub fn embedded_base_keys(&self) -> Vec<String> {
+        self.embedded_bases.keys().cloned().collect()
+    }
+
+    /// `</>`：把对应对象切到源码模式（编辑 Markdown 源码）。
+    pub fn edit_embedded_base_source(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(line) = self.embedded_base_lines.get(key).copied() {
+            self.enter_object_source_edit(line, cx);
+        }
+    }
+
+    /// 为正文里尚未注入的嵌入登记请求；宿主创建实体前画占位。
+    fn request_base_embeds(&mut self, cx: &mut Context<Self>) {
+        let text = self.controller.source_text();
+        for object in self.controller.objects() {
+            let (key, line) = match object.kind() {
+                menghunote_editor::ObjectKind::Drawing => {
+                    let Some(drawing) = self.controller.drawing_of(object) else {
+                        continue;
+                    };
+                    if !is_base_embed_target(drawing.target()) {
+                        continue;
+                    }
+                    (drawing.target().to_owned(), drawing.line())
+                }
+                menghunote_editor::ObjectKind::Base => {
+                    let Some(block) = self.controller.base_block_of(object) else {
+                        continue;
+                    };
+                    let content = block.content();
+                    let Some(source) = text.get(content.start().get()..content.end().get()) else {
+                        continue;
+                    };
+                    (source.to_owned(), block.line())
+                }
+                _ => continue,
+            };
+            if self.embedded_bases.contains_key(&key) || self.base_embed_loading.contains(&key) {
+                continue;
+            }
+            self.base_embed_loading.insert(key.clone());
+            if object.kind() == menghunote_editor::ObjectKind::Drawing {
+                cx.emit(EditorEvent::BaseEmbedRequested { target: key, line });
+            } else {
+                cx.emit(EditorEvent::InlineBaseRequested { source: key, line });
+            }
+        }
+    }
+
+    /// 嵌入实体未就绪时的占位（一行弱化文案；实体注入后由子实体覆盖）。
+    fn base_placeholder_paint(
+        &self,
+        rect: Bounds<Pixels>,
+        label: &str,
+        window: &Window,
+    ) -> super::geometry::BasePaint {
+        let mut rows = Vec::new();
+        if !label.is_empty() {
+            let spans = [(label.len(), StyleKind::Plain)];
+            rows.push(super::glyph::shape_row_styled_at_with_color(
+                window,
+                label,
+                &spans,
+                theme::TABLE_FONT_SIZE,
+                false,
+                theme::mermaid_placeholder_text(),
+            ));
+        }
+        super::geometry::BasePaint {
+            rect,
+            rows,
+            header_count: 0,
+            row_height: 24.0,
+        }
+    }
+
+    /// `.base` 嵌入的行高（固定高度：表头 + 最多约 7 行 + 内边距）。
+    const fn base_embed_row_height() -> f32 {
+        BASE_EMBED_HEIGHT + theme::OBJECT_PADDING * 2.0
     }
 
     // ---- 内嵌画布 Object Block（ADR 0025 后续切片）----
@@ -1801,6 +1949,7 @@ impl EditorView {
         viewport_height: f32,
         visible: Range<usize>,
     ) -> Vec<ObjectPaint> {
+        self.embedded_rects.borrow_mut().clear();
         let projection = self.controller.projection();
         let highlighted = self.highlighted_object_lines();
         // IME 组合期间 `frame` 用的是临时 display 文本；对象区间若不跟着映射，
@@ -1955,58 +2104,106 @@ impl EditorView {
                     let Some(drawing) = self.controller.drawing_of(object) else {
                         continue;
                     };
-                    // 预览不在主线程解析/渲染：这里只读 `ImageService` 的状态，
-                    // 请求由 `request_object_images`（render 每帧，幂等）登记。
-                    let state = self.drawing_state(drawing);
-                    let (display_width, content_height) =
-                        self.drawing_size_for_state(&state, content_width);
+                    // `.base` 嵌入：画只读表格快照（宿主按 BaseEmbedRequested 回填）。
+                    if is_base_embed_target(drawing.target()) {
+                        let rect = Bounds::new(
+                            point(px(left), px(row_top + theme::OBJECT_PADDING)),
+                            size(px(content_width), px(BASE_EMBED_HEIGHT)),
+                        );
+                        let key = drawing.target().to_owned();
+                        self.embedded_rects.borrow_mut().insert(key.clone(), rect);
+                        let label = if self.embedded_bases.contains_key(&key) {
+                            ""
+                        } else {
+                            "数据库加载中…"
+                        };
+                        let paint = self.base_placeholder_paint(rect, label, window);
+                        (rect, ObjectPaintContent::Base(Box::new(paint)))
+                    } else {
+                        // 预览不在主线程解析/渲染：这里只读 `ImageService` 的状态，
+                        // 请求由 `request_object_images`（render 每帧，幂等）登记。
+                        let state = self.drawing_state(drawing);
+                        let (display_width, content_height) =
+                            self.drawing_size_for_state(&state, content_width);
+                        let rect = Bounds::new(
+                            point(px(left), px(row_top + theme::OBJECT_PADDING)),
+                            size(px(display_width), px(content_height)),
+                        );
+                        let (paint_image, paint_state, label) = match state {
+                            ImageState::Ready(decoded) => (
+                                Some(Arc::clone(&decoded.image)),
+                                ObjectPaintState::Ready,
+                                None,
+                            ),
+                            ImageState::Loading => (
+                                None,
+                                ObjectPaintState::Loading,
+                                Some(self.drawing_placeholder_label(drawing, ImageState::Loading)),
+                            ),
+                            ImageState::Missing => (
+                                None,
+                                ObjectPaintState::Missing,
+                                Some(self.drawing_placeholder_label(drawing, ImageState::Missing)),
+                            ),
+                            ImageState::Failed(error) => {
+                                (
+                                    None,
+                                    ObjectPaintState::Failed,
+                                    Some(self.drawing_placeholder_label(
+                                        drawing,
+                                        ImageState::Failed(error),
+                                    )),
+                                )
+                            }
+                        };
+                        let label = label.filter(|text| !text.is_empty()).map(|text| {
+                            let spans = [(text.len(), StyleKind::Plain)];
+                            super::glyph::shape_row_styled_at_with_color(
+                                window,
+                                &text,
+                                &spans,
+                                theme::OBJECT_LABEL_FONT_SIZE,
+                                false,
+                                theme::object_label_color(),
+                            )
+                        });
+                        // 与图片共用绘制载荷：都是“一张位图 + 可选占位文案”。
+                        (
+                            rect,
+                            ObjectPaintContent::Image(Box::new(super::geometry::ImagePaint {
+                                image: paint_image,
+                                label,
+                                state: paint_state,
+                            })),
+                        )
+                    }
+                }
+                menghunote_editor::ObjectKind::Base => {
+                    let Some(block) = self.controller.base_block_of(object) else {
+                        continue;
+                    };
+                    let text = self.controller.source_text();
+                    let content = block.content();
+                    let source = text
+                        .get(content.start().get()..content.end().get())
+                        .unwrap_or_default();
                     let rect = Bounds::new(
                         point(px(left), px(row_top + theme::OBJECT_PADDING)),
-                        size(px(display_width), px(content_height)),
+                        size(px(content_width), px(BASE_EMBED_HEIGHT)),
                     );
-                    let (paint_image, paint_state, label) = match state {
-                        ImageState::Ready(decoded) => (
-                            Some(Arc::clone(&decoded.image)),
-                            ObjectPaintState::Ready,
-                            None,
-                        ),
-                        ImageState::Loading => (
-                            None,
-                            ObjectPaintState::Loading,
-                            Some(self.drawing_placeholder_label(drawing, ImageState::Loading)),
-                        ),
-                        ImageState::Missing => (
-                            None,
-                            ObjectPaintState::Missing,
-                            Some(self.drawing_placeholder_label(drawing, ImageState::Missing)),
-                        ),
-                        ImageState::Failed(error) => (
-                            None,
-                            ObjectPaintState::Failed,
-                            Some(
-                                self.drawing_placeholder_label(drawing, ImageState::Failed(error)),
-                            ),
-                        ),
+                    self.embedded_rects
+                        .borrow_mut()
+                        .insert(source.to_owned(), rect);
+                    let label = if self.embedded_bases.contains_key(source) {
+                        ""
+                    } else {
+                        "数据库加载中…"
                     };
-                    let label = label.filter(|text| !text.is_empty()).map(|text| {
-                        let spans = [(text.len(), StyleKind::Plain)];
-                        super::glyph::shape_row_styled_at_with_color(
-                            window,
-                            &text,
-                            &spans,
-                            theme::OBJECT_LABEL_FONT_SIZE,
-                            false,
-                            theme::object_label_color(),
-                        )
-                    });
-                    // 与图片共用绘制载荷：都是“一张位图 + 可选占位文案”。
                     (
                         rect,
-                        ObjectPaintContent::Image(Box::new(super::geometry::ImagePaint {
-                            image: paint_image,
-                            label,
-                            state: paint_state,
-                        })),
+                        ObjectPaintContent::Base(Box::new(
+                            self.base_placeholder_paint(rect, label, window),
+                        )),
                     )
                 }
                 menghunote_editor::ObjectKind::Table => {
@@ -2054,6 +2251,10 @@ impl EditorView {
             let Some(drawing) = self.controller.drawing_of(object) else {
                 continue;
             };
+            // `.base` 嵌入由宿主回填只读快照，不走图片预览 provider。
+            if is_base_embed_target(drawing.target()) {
+                continue;
+            }
             self.images.request(&self.drawing_preview_key(drawing));
         }
     }
@@ -4204,6 +4405,20 @@ impl EditorView {
         self.commit_selection(menghunote_editor::Selection::caret(caret), cx);
     }
 
+    /// 恢复滚动位置（属性面板写回用）。
+    ///
+    /// 整篇替换会先让 caret 落到文末、再回到正文起点，两次 `ensure_caret_visible`
+    /// 都会改 `scroll_y`；属性面板在写回前保存、写回后恢复，用户已经滚下去的正文
+    /// 就不会被弹回顶部。夹取仍走 [`Self::clamp_scroll`]（旧几何也安全：下一帧
+    /// `prepaint` 会按新内容高度再夹一次）。
+    pub(crate) fn restore_scroll_y(&mut self, scroll_y: f32) {
+        if !scroll_y.is_finite() {
+            return;
+        }
+        self.scroll_y = scroll_y.max(0.0);
+        self.clamp_scroll();
+    }
+
     pub fn replace_source_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.frozen_by_external_commit() || self.is_composing() || self.is_editing_table_cell() {
             eprintln!("[menghunote] 画布保存被拒：持闸/IME 组合/单元格编辑中（正文零变化）");
@@ -4833,10 +5048,17 @@ impl EditorView {
                                     |mermaid| self.mermaid_row_height(mermaid, content_width),
                                 )
                             }
+                            menghunote_editor::ObjectKind::Base => Self::base_embed_row_height(),
                             menghunote_editor::ObjectKind::Drawing => {
                                 self.controller.drawing_of(object).map_or(
                                     theme::OBJECT_PLACEHOLDER_HEIGHT + theme::OBJECT_PADDING * 2.0,
-                                    |drawing| self.drawing_row_height(drawing, content_width),
+                                    |drawing| {
+                                        if is_base_embed_target(drawing.target()) {
+                                            Self::base_embed_row_height()
+                                        } else {
+                                            self.drawing_row_height(drawing, content_width)
+                                        }
+                                    },
                                 )
                             }
                         };
@@ -4846,7 +5068,9 @@ impl EditorView {
                         let mermaid_falls_back = object.kind()
                             == menghunote_editor::ObjectKind::Mermaid
                             && projection.object_display_range(object.span()).is_none();
-                        if !mermaid_falls_back {
+                        let base_falls_back = object.kind() == menghunote_editor::ObjectKind::Base
+                            && projection.object_display_range(object.span()).is_none();
+                        if !mermaid_falls_back && !base_falls_back {
                             return super::layout::LineMetric {
                                 font_size: theme::FONT_SIZE,
                                 line_height: object_line_height,
@@ -6146,6 +6370,10 @@ impl EditorView {
             // 平台没有补发 Enter 文本输入时，标记不能留到下一次普通输入。
             self.pending_enter_text_input = false;
         }
+        if event.keystroke.key.as_str() != "tab" {
+            // 同上：Tab 的 `\t` 回声不能留到下一次输入。
+            self.pending_tab_text_input = false;
+        }
         // 外部链接确认框是**模态**的：`Esc` 关闭，其它按键一律吞掉（不落到正文）。
         if self.link_confirm.is_some() {
             if event.keystroke.key.as_str() == "escape" {
@@ -6471,6 +6699,15 @@ impl EditorView {
                 }
                 window.prevent_default();
                 self.enter_newline(cx);
+            }
+            // Tab / Shift+Tab：列表 item 缩进 / 反缩进（一次按键一个 EditRequest）。
+            // 只有真的落在列表项上才 `prevent_default`：普通段落里的 Tab 保持平台
+            // 默认行为（v1 不在正文里插入制表符）。
+            "tab" => {
+                if self.controller.list_tab_applies() {
+                    window.prevent_default();
+                    self.indent_list_item(extend, cx);
+                }
             }
             // 退格 / Delete：删什么由编辑器按 grapheme 决定（app 不自己拼 ScalarEdit）。
             "backspace" => self.delete_grapheme(GraphemeStep::Backward, cx),
@@ -6847,6 +7084,44 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Tab / Shift+Tab：列表项缩进 / 反缩进（调用方已确认 `list_tab_applies`）。
+    ///
+    /// 与 Enter 同一套守卫：Held（外部提交）期间整段忽略；IME 组合期间先取消组合并
+    /// **丢弃本次结构动作**（ADR 0019 §1）；一次按键一个 `EditRequest`。
+    fn indent_list_item(&mut self, outdent: bool, cx: &mut Context<Self>) {
+        if self.frozen_by_external_commit() {
+            return;
+        }
+        if self.is_composing() {
+            self.cancel_composition(cx);
+            return;
+        }
+        match self.controller.list_indent(outdent) {
+            Ok(Some(request)) => {
+                eprintln!(
+                    "[menghunote] 列表 Tab（{}）：结构编辑 {}",
+                    if outdent { "Shift+Tab" } else { "Tab" },
+                    request.command_id
+                );
+                self.submit_request(Some(request));
+                self.ensure_caret_visible(self.controller.selection().head());
+            }
+            Ok(None) => {
+                // 首个 item / 顶级反缩进 / 空普通项无法打断段落：正文不动，但这次
+                // Tab 已经被列表接管，必须让平台别再插 `\t`。
+                eprintln!("[menghunote] 列表 Tab：当前层级没有可去的位置（no-op）");
+            }
+            Err(EditorError::PreeditActive) => {
+                eprintln!("[menghunote] 列表 Tab 被拒（组合中）：先取消组合，本次按键丢弃");
+                self.cancel_composition(cx);
+            }
+            Err(error) => eprintln!("[menghunote] 列表 Tab 失败：{error}"),
+        }
+        // 不论有没有产生请求，这次 Tab 都归列表处理；平台回声（若有）要吞掉。
+        self.pending_tab_text_input = true;
+        cx.notify();
+    }
+
     /// 普通文本输入（粘贴 / 内部换行）：**不**触发反引号自动补全。
     pub(crate) fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.insert_text_inner(text, false, cx);
@@ -6877,6 +7152,13 @@ impl EditorView {
             // Enter 已经由 key_down 处理（结构编辑或普通换行），这里只消费平台的回声。
             self.pending_enter_text_input = false;
             eprintln!("[menghunote] 已消费平台重复的 Enter 文本输入（避免双换行）");
+            return;
+        }
+        if text == "\t" && self.pending_tab_text_input {
+            // Tab 已经由 key_down 处理（列表缩进），这里只消费平台的回声：
+            // 否则刚缩进的行尾会被插进一个字面制表符。
+            self.pending_tab_text_input = false;
+            eprintln!("[menghunote] 已消费平台重复的 Tab 文本输入（避免插入字面制表符）");
             return;
         }
         // 单元格就地编辑期间打的是这一格：整表仍是当前对象（工具条/加行加列在提交后
@@ -8353,13 +8635,10 @@ impl EditorView {
                                 .child(SharedString::from(folder)),
                         )
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                            view.insert_wiki_suggestion(index, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                        view.insert_wiki_suggestion(index, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         popup = popup.child(
@@ -8445,12 +8724,11 @@ impl EditorView {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                    view.close_object_zoom(cx);
-                }),
-            )
+            // 遮罩关闭走 mouse-up；但**不拦按下**：这次按下要漏给正文，
+            // 让编辑器清掉图片块选中态（测试与真机都依赖“关遮罩后重新选中”）。
+            .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                view.close_object_zoom(cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
@@ -8790,6 +9068,8 @@ impl EditorView {
                             .flex_shrink_0()
                             .text_color(theme::status_bar_text()),
                     )
+                    // 浮动按钮仍用按下触发：它每帧重建，GPUI 的 mouse-up hover
+                    // 命中链在“按钮序号变化”时不稳定（真机表现为偶发不响应）。
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
@@ -8861,27 +9141,24 @@ impl EditorView {
         };
 
         let zoom = has_zoom.then(|| {
-            button("object-toolbar-zoom", "⊕").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+            button("object-toolbar-zoom", "⊕").on_click(cx.listener(
+                move |view, _event: &ClickEvent, _window, cx| {
                     view.open_object_zoom(target_line, cx);
-                }),
-            )
+                },
+            ))
         });
         let rerender = has_rerender.then(|| {
-            button("object-toolbar-rerender", "⟳").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+            button("object-toolbar-rerender", "⟳").on_click(cx.listener(
+                move |view, _event: &ClickEvent, _window, cx| {
                     view.retry_object_mermaid(target_line, cx);
-                }),
-            )
+                },
+            ))
         });
-        let edit = button("object-toolbar-edit", "</>").on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
+        let edit = button("object-toolbar-edit", "</>").on_click(cx.listener(
+            |view, _event: &ClickEvent, _window, cx| {
                 view.enter_selected_object_source_edit(cx);
-            }),
-        );
+            },
+        ));
 
         Some(
             div()
@@ -8893,6 +9170,14 @@ impl EditorView {
                 .flex()
                 .flex_row()
                 .items_center()
+                // 按下只拦截（不动作）：按钮的 click 在 mouse-up，正文监听不得抢走
+                // 这次手势的 hover/命中链。
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
                 .h(px(toolbar_height))
                 .p(px(4.0))
                 .gap(px(4.0))
@@ -9021,15 +9306,13 @@ impl EditorView {
         };
 
         let target_line = line;
-        let add_row = button("table-insert-row", "+ 行", true, button_width).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
+        let add_row = button("table-insert-row", "+ 行", true, button_width).on_click(cx.listener(
+            move |view, _event: &ClickEvent, window, cx| {
                 view.insert_table_row(target_line, Some(window), cx);
-            }),
-        );
-        let add_column = button("table-insert-column", "+ 列", true, button_width).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
+            },
+        ));
+        let add_column = button("table-insert-column", "+ 列", true, button_width).on_click(
+            cx.listener(move |view, _event: &ClickEvent, window, cx| {
                 view.insert_table_column(target_line, Some(window), cx);
             }),
         );
@@ -9051,6 +9334,13 @@ impl EditorView {
             .border_color(theme::table_actions_border())
             .rounded(px(8.0))
             .overflow_hidden()
+            // 同上：按下拦住正文，按钮动作等 mouse-up。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .child(add_row)
             .child(add_column);
 
@@ -9059,12 +9349,9 @@ impl EditorView {
         if let Some((_, row, column)) = delete_cell.filter(|_| delete_visible) {
             if delete_row_available {
                 let delete_row = button("table-delete-row", "删除行", true, delete_button_width)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
-                            view.delete_table_row(target_line, row, Some(window), cx);
-                        }),
-                    );
+                    .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                        view.delete_table_row(target_line, row, Some(window), cx);
+                    }));
                 bar = bar.child(delete_row);
             }
             // 「删除列」永远渲染（让用户知道有这个动作）；只剩 1 列时是禁用态，
@@ -9076,16 +9363,13 @@ impl EditorView {
                 column_enabled,
                 delete_button_width,
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _event: &MouseDownEvent, window, cx| {
-                    if !column_enabled {
-                        eprintln!("[menghunote] 表格只剩 1 列：已禁用「删除列」（至少保留 1 列）");
-                        return;
-                    }
-                    view.delete_table_column(target_line, column, Some(window), cx);
-                }),
-            );
+            .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+                if !column_enabled {
+                    eprintln!("[menghunote] 表格只剩 1 列：已禁用「删除列」（至少保留 1 列）");
+                    return;
+                }
+                view.delete_table_column(target_line, column, Some(window), cx);
+            }));
             bar = bar.child(delete_column);
         }
 
@@ -9160,12 +9444,9 @@ impl EditorView {
                             .text_color(theme::object_toolbar_text())
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
                             .child(SharedString::from(label))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                                    view.run_edit_menu_action(action, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                                view.run_edit_menu_action(action, cx);
+                            }))
                     };
                 let insert_item = div()
                     .id("editor-context-insert-table")
@@ -9179,12 +9460,9 @@ impl EditorView {
                     .text_color(theme::object_toolbar_text())
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(crate::ui_text::editor_menu_table()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _event: &MouseDownEvent, window, cx| {
-                            view.insert_table_from_context_menu(Some(window), cx);
-                        }),
-                    );
+                    .on_click(cx.listener(|view, _event: &ClickEvent, window, cx| {
+                        view.insert_table_from_context_menu(Some(window), cx);
+                    }));
                 // 模板插件启用时多一行「模板…」（选择器由宿主渲染；这里只发事件）。
                 let template_item = insert_template.then(|| {
                     div()
@@ -9199,12 +9477,9 @@ impl EditorView {
                         .text_color(theme::object_toolbar_text())
                         .hover(|style| style.bg(theme::sidebar_selected_bg()))
                         .child(SharedString::from(crate::ui_text::editor_menu_template()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                                view.request_template_picker(cx);
-                            }),
-                        )
+                        .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                            view.request_template_picker(cx);
+                        }))
                 });
                 // 分隔线：编辑区动作与「插入」菜单之间留一条细分隔 + 行间距。
                 let separator = div()
@@ -9268,12 +9543,9 @@ impl EditorView {
                         .text_color(theme::object_toolbar_text())
                         .hover(|style| style.bg(theme::sidebar_selected_bg()))
                         .child(SharedString::from(label))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
-                                view.run_link_menu_action(action, cx);
-                            }),
-                        )
+                        .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                            view.run_link_menu_action(action, cx);
+                        }))
                 };
 
                 div()
@@ -9349,13 +9621,10 @@ impl EditorView {
             .text_color(theme::object_toolbar_text())
             .hover(|style| style.bg(theme::sidebar_selected_bg()))
             .child(SharedString::from("取消"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                    cx.stop_propagation();
-                    view.close_link_confirm(cx);
-                }),
-            );
+            .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                view.close_link_confirm(cx);
+            }));
 
         let open = div()
             .id("editor-link-confirm-open")
@@ -9371,13 +9640,10 @@ impl EditorView {
             .bg(theme::link_confirm_primary_bg())
             .hover(|style| style.opacity(0.9))
             .child(SharedString::from("打开"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                    cx.stop_propagation();
-                    view.confirm_link_open(cx);
-                }),
-            );
+            .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                view.confirm_link_open(cx);
+            }));
 
         let mut panel = div()
             .id("editor-link-confirm-panel")
@@ -9418,16 +9684,13 @@ impl EditorView {
                     .items_center()
                     .gap(px(6.0))
                     .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                            if let Some(confirm) = view.link_confirm.as_mut() {
-                                confirm.remember = !confirm.remember;
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
+                    .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                        if let Some(confirm) = view.link_confirm.as_mut() {
+                            confirm.remember = !confirm.remember;
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .w(px(12.0))
@@ -9468,12 +9731,15 @@ impl EditorView {
                 .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|view, _event: &MouseDownEvent, _window, cx| {
-                        // 点遮罩 = 取消；吞掉这次点击，不落到正文。
+                    cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
-                        view.close_link_confirm(cx);
                     }),
                 )
+                .on_click(cx.listener(|view, _event: &ClickEvent, _window, cx| {
+                    // 点遮罩 = 取消；吞掉这次点击，不落到正文。
+                    cx.stop_propagation();
+                    view.close_link_confirm(cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
@@ -9681,6 +9947,7 @@ impl Render for EditorView {
 
         // 每帧请求加载当前文档的图片（幂等；解码完成由 pump 触发重绘）。
         self.request_object_images();
+        self.request_base_embeds(cx);
         // `[[` 补全依赖当前 caret/源码：每帧重建（只在未闭合的 `[[query` 里存在）。
         self.refresh_wiki_suggestions();
         // 工具条/表格边缘浮层/右键菜单/代码块复制按钮每帧重建：目标对象/几何变化时
@@ -9723,6 +9990,33 @@ impl Render for EditorView {
                 .child(panel.clone())
         });
 
+        // 嵌入的 BaseView 子实体：摆在上一次 object_paints 记录的矩形上。
+        // 坐标是元素局部坐标（与 `LayoutFrame` 行几何同源），直接用 absolute 定位。
+        let embedded_bases: Vec<_> = self
+            .embedded_bases
+            .iter()
+            .filter_map(|(key, view)| {
+                let rect = *self.embedded_rects.borrow().get(key)?;
+                Some(
+                    div()
+                        .absolute()
+                        .left(rect.origin.x)
+                        .top(rect.origin.y)
+                        .w(rect.size.width)
+                        .h(rect.size.height)
+                        .overflow_hidden()
+                        // 嵌入视图自己处理点击/滚动，不能冒泡成“正文按下”（否则
+                        // 宿主会提交编辑并重建编辑器，按钮的 mouse-up 就丢了）。
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_view, _event: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(view.clone()),
+                )
+            })
+            .collect();
         div()
             .size_full()
             .relative()
@@ -9757,6 +10051,7 @@ impl Render for EditorView {
                         }),
                     )
                     .child(element)
+                    .children(embedded_bases)
                     .when_some(properties, |this, panel| this.child(panel))
                     .children(code_copy_buttons)
                     .when_some(axis_selection, |this, selection| this.child(selection))

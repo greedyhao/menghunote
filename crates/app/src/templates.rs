@@ -70,6 +70,7 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::{Datelike, Timelike};
 use gpui::prelude::*;
+use gpui::MouseDownEvent;
 use gpui::{
     div, px, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render,
     SharedString, Subscription, Window,
@@ -1092,13 +1093,10 @@ impl Render for TemplatePicker {
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(path)),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |picker, _event, _window, cx| {
-                            picker.pick_row(row, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_click(cx.listener(move |picker, _event, _window, cx| {
+                        picker.pick_row(row, cx);
+                        cx.stop_propagation();
+                    }))
             })
             .collect();
 
@@ -1196,11 +1194,14 @@ impl Render for TemplatePicker {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_picker, _event, _window, cx| {
-                    cx.emit(TemplatePickerEvent::Closed);
+                cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener(|_picker, _event, _window, cx| {
+                cx.emit(TemplatePickerEvent::Closed);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|_picker, _event, _window, cx| {

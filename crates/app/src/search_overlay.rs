@@ -519,9 +519,8 @@ impl SearchOverlay {
                             .child(SharedString::from(fold_button_text(expanded))),
                     ),
             )
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
+            .on_click(
+                cx.listener(move |this, _event: &gpui::ClickEvent, _window, cx| {
                     if crate::shell::trace_mouse_enabled() {
                         eprintln!("[menghunote] 点分组标题 #{index}（切换折叠）");
                     }
@@ -557,9 +556,8 @@ impl SearchOverlay {
             .flex()
             .flex_col()
             .gap_1()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _event: &gpui::MouseDownEvent, window, cx| {
+            .on_click(
+                cx.listener(move |this, _event: &gpui::ClickEvent, window, cx| {
                     if crate::shell::trace_mouse_enabled() {
                         eprintln!("[menghunote] 点分组正文 #{index}（打开笔记）");
                     }
@@ -685,9 +683,8 @@ impl SearchOverlay {
                     .border_color(theme::input_border())
                     .text_color(theme::status_bar_text());
             }
-            row = row.child(button.on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
+            row = row.child(button.on_click(cx.listener(
+                move |this, _event: &gpui::ClickEvent, _window, cx| {
                     // 切开关 = 立即重查（request_id 递增，旧响应按 latest-wins 丢弃）。
                     {
                         let mut state = this.state.borrow_mut();
@@ -700,8 +697,8 @@ impl SearchOverlay {
                     this.request_query(cx);
                     cx.notify();
                     cx.stop_propagation();
-                }),
-            ));
+                },
+            )));
         }
         row.into_any_element()
     }
@@ -748,15 +745,19 @@ impl Render for SearchOverlay {
             .occlude()
             .track_focus(&self.focus_handle)
             // 点空白（遮罩）= 关闭浮层；面板内部自己拦冒泡。
+            // 按下只拦截（不动作），真正关闭在抬起后的 `on_click`。
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener({
-                    let on_close = Rc::clone(&self.on_close);
-                    move |_this, _event: &gpui::MouseDownEvent, window, cx| {
-                        on_close(window, cx);
-                    }
+                cx.listener(|_this, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener({
+                let on_close = Rc::clone(&self.on_close);
+                move |_this, _event: &gpui::ClickEvent, window, cx| {
+                    on_close(window, cx);
+                }
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(|_this, _event: &gpui::MouseDownEvent, _window, cx| {

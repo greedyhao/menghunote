@@ -441,6 +441,21 @@ impl EditorController {
         self.markdown.object_drawing(object)
     }
 
+    /// 全部 fenced `base` 块（可投影成 Object；按文档顺序）。
+    #[must_use]
+    pub fn base_blocks(&self) -> &[crate::model::markdown::MarkdownBaseBlock] {
+        self.markdown.base_blocks()
+    }
+
+    /// Object 对应的 fenced `base` 载荷（不是 base 对象时 `None`）。
+    #[must_use]
+    pub fn base_block_of(
+        &self,
+        object: &ObjectBlock,
+    ) -> Option<&crate::model::markdown::MarkdownBaseBlock> {
+        self.markdown.object_base_block(object)
+    }
+
     /// 全部整块 fenced mermaid（可投影成 Object 的块；后台渲染按 content 取源码）。
     #[must_use]
     pub fn mermaid_blocks(&self) -> &[MarkdownMermaid] {

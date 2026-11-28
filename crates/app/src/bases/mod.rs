@@ -10,7 +10,11 @@
 //! 这里只做状态编排（何时解析、何时重建 table、把哪个视图与 `this` 传给引擎）。
 
 pub mod column_menu;
+pub mod embed;
+pub mod filter_tree;
+pub mod import;
 pub mod model;
+pub mod property_values;
 pub mod summaries_ui;
 pub mod table_ui;
 pub mod view;

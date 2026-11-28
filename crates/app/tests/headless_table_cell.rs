@@ -555,6 +555,10 @@ async fn new_cells_from_added_row_and_column_are_editable(cx: &mut TestAppContex
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     click_selector(cx, "table-insert-row");
+    // 加行会让表格变高，浮层跟着下移；先强制重排一帧再读新的按钮位置
+    // （mouse-up 语义下按钮必须在按下与抬起时处于同一位置）。
+    cx.update(|window, _cx| window.refresh());
+    cx.run_until_parked();
     click_selector(cx, "table-insert-column");
     assert_eq!(
         source_of(&view, cx),

@@ -656,6 +656,38 @@ impl MarkdownMermaid {
 /// 按“整行独占 + 普通段落上下文 + 非空 `.excalidraw` 目标”判定；editor 只做坐标
 /// 换算，不重复一套平行规则。`block = false` 的嵌入不会出现在
 /// [`MarkdownDocument::drawings`] 里（继续按普通文本显示）。
+/// fenced `base` 块（普通笔记里内嵌的只读数据库配置）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownBaseBlock {
+    span: SourceRange,
+    content: SourceRange,
+    line: usize,
+    end_line: usize,
+}
+
+impl MarkdownBaseBlock {
+    /// 整块源码区间。
+    #[must_use]
+    pub const fn span(&self) -> SourceRange {
+        self.span
+    }
+    /// 围栏之间的 YAML 内容区间。
+    #[must_use]
+    pub const fn content(&self) -> SourceRange {
+        self.content
+    }
+    /// 开围栏源码行号。
+    #[must_use]
+    pub const fn line(&self) -> usize {
+        self.line
+    }
+    /// 闭围栏源码行号。
+    #[must_use]
+    pub const fn end_line(&self) -> usize {
+        self.end_line
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownDrawing {
     span: SourceRange,
@@ -768,6 +800,8 @@ pub struct MarkdownDocument {
     mermaid: Vec<MarkdownMermaid>,
     /// 内嵌画布笔记（ADR 0025 后续切片）：object 投影、点击打开与预览 key 从这里取。
     drawings: Vec<MarkdownDrawing>,
+    /// fenced `base` 块（普通笔记内嵌数据库）。
+    base_blocks: Vec<MarkdownBaseBlock>,
     /// 全部整块 Object（图片 + 表格 + Mermaid + 画布嵌入，按 `span` 起点排序）：
     /// 投影/选中/源码切换共用。
     objects: Vec<ObjectBlock>,
@@ -790,7 +824,8 @@ impl MarkdownDocument {
         let tables = collect_tables(source, &semantic);
         let mermaid = collect_mermaid(source, &semantic);
         let drawings = collect_drawings(source, &semantic);
-        let objects = collect_objects(&images, &tables, &mermaid, &drawings);
+        let base_blocks = collect_base_blocks(source, &semantic);
+        let objects = collect_objects(&images, &tables, &mermaid, &drawings, &base_blocks);
         let wiki_links = collect_wiki_links(source, &semantic);
         let links = collect_links(source, &semantic);
         let legacy = legacy_constructs(source)?;
@@ -819,6 +854,7 @@ impl MarkdownDocument {
             tables,
             mermaid,
             drawings,
+            base_blocks,
             objects,
             wiki_links,
             links,
@@ -888,6 +924,12 @@ impl MarkdownDocument {
         &self.drawings
     }
 
+    /// fenced `base` 块（普通笔记内嵌数据库）。
+    #[must_use]
+    pub fn base_blocks(&self) -> &[MarkdownBaseBlock] {
+        &self.base_blocks
+    }
+
     /// 全部整块 Object（图片 + 表格 + Mermaid + 画布嵌入，按源码顺序）。
     ///
     /// 投影、选中、源码切换、删除**只走这一条路径**；不要再按种类各写一套。
@@ -929,6 +971,15 @@ impl MarkdownDocument {
             return None;
         }
         self.mermaid.get(object.index())
+    }
+
+    /// Object 对应的 fenced `base` 载荷；不是 base 对象时 `None`。
+    #[must_use]
+    pub fn object_base_block(&self, object: &ObjectBlock) -> Option<&MarkdownBaseBlock> {
+        if object.kind() != ObjectKind::Base {
+            return None;
+        }
+        self.base_blocks.get(object.index())
     }
 
     /// Object 对应的画布嵌入载荷；不是画布对象时 `None`。
@@ -1238,8 +1289,11 @@ impl MarkdownDocument {
                         .get(mermaid.content().start().get()..mermaid.content().end().get())
                         .is_none_or(|content| content.trim().is_empty())
                 });
-            if object.kind() == ObjectKind::Mermaid
-                && (empty_mermaid || caret_inside_span(selection_start, selection_end, span))
+            let base_falls_back = object.kind() == ObjectKind::Base
+                && caret_inside_span(selection_start, selection_end, span);
+            if (object.kind() == ObjectKind::Mermaid
+                && (empty_mermaid || caret_inside_span(selection_start, selection_end, span)))
+                || base_falls_back
             {
                 // 空 Mermaid / 折叠 caret 在 block 内：让源码原样显示（可编辑），
                 // 不请求渲染也不画占位；移出后下一次投影会重新产生 Object 片段。
@@ -1799,6 +1853,28 @@ fn collect_mermaid(source: &str, semantic: &ParsedMarkdown) -> Vec<MarkdownMerma
 /// 只收**可投影成 Object** 的整行独占写法（`block = true`）；坐标不合法（越界/
 /// 目标为空）的条目直接跳过（保守：源码原样显示）。目标/别名的 `String` 都从源码
 /// 切片得到（不重新序列化），区间已经是解析器 trim 过的。
+fn collect_base_blocks(source: &str, semantic: &ParsedMarkdown) -> Vec<MarkdownBaseBlock> {
+    let mut blocks = Vec::new();
+    for block in &semantic.base_blocks {
+        if !block.block {
+            continue;
+        }
+        let (Some(span), Some(content)) = (
+            convert_span(source, block.span),
+            convert_span(source, block.content),
+        ) else {
+            continue;
+        };
+        blocks.push(MarkdownBaseBlock {
+            span,
+            content,
+            line: block.first_line,
+            end_line: block.last_line,
+        });
+    }
+    blocks
+}
+
 fn collect_drawings(source: &str, semantic: &ParsedMarkdown) -> Vec<MarkdownDrawing> {
     let mut drawings = Vec::new();
     for drawing in &semantic.drawings {
@@ -1845,6 +1921,7 @@ fn collect_objects(
     tables: &[MarkdownTable],
     mermaid: &[MarkdownMermaid],
     drawings: &[MarkdownDrawing],
+    base_blocks: &[MarkdownBaseBlock],
 ) -> Vec<ObjectBlock> {
     let mut objects = Vec::new();
     for (index, image) in images.iter().enumerate() {
@@ -1892,6 +1969,15 @@ fn collect_objects(
             drawing.span(),
             drawing.line(),
             drawing.line(),
+            index,
+        ));
+    }
+    for (index, block) in base_blocks.iter().enumerate() {
+        objects.push(ObjectBlock::new(
+            ObjectKind::Base,
+            block.span(),
+            block.line(),
+            block.end_line(),
             index,
         ));
     }

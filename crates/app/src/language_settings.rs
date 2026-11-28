@@ -36,9 +36,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use gpui::StatefulInteractiveElement as _;
 use gpui::{
-    div, px, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Styled as _,
+    div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _,
 };
 use menghunote_i18n::{msg, t, t_with, Locale, LocaleMode, LocaleTestGuard};
 
@@ -336,7 +337,7 @@ fn mode_button(
             }
         })
         .child(SharedString::from(label))
-        .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+        .on_click(move |_event, _window, cx| {
             // 立即生效：只改全局语言 + 重绘，不触碰文档/选区/撤销栈。
             set_mode(button_mode, cx);
         })

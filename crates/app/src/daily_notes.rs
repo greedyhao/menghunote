@@ -71,6 +71,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use gpui::prelude::*;
+use gpui::MouseDownEvent;
 use gpui::{
     div, px, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render,
     SharedString, Subscription, Window,
@@ -813,13 +814,10 @@ impl Render for DailyTemplatePicker {
                                 ),
                         )
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |picker, _event, _window, cx| {
-                            picker.pick_row(row, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_click(cx.listener(move |picker, _event, _window, cx| {
+                        picker.pick_row(row, cx);
+                        cx.stop_propagation();
+                    }))
             })
             .collect();
 
@@ -922,11 +920,14 @@ impl Render for DailyTemplatePicker {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_picker, _event, _window, cx| {
-                    cx.emit(DailyTemplatePickerEvent::Closed);
+                cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener(|_picker, _event, _window, cx| {
+                cx.emit(DailyTemplatePickerEvent::Closed);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|_picker, _event, _window, cx| {
@@ -1245,13 +1246,10 @@ impl DailyNotesSettingsPanel {
             .cursor_pointer()
             .hover(|style| style.bg(theme::sidebar_selected_bg()))
             .child(SharedString::from(ui_text::daily_notes_pick_template()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_panel, _event, _window, cx| {
-                    cx.emit(DailyNotesSettingsEvent::PickTemplateRequested);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(|_panel, _event, _window, cx| {
+                cx.emit(DailyNotesSettingsEvent::PickTemplateRequested);
+                cx.stop_propagation();
+            }))
     }
 
     /// 日期格式预设行：小标题 + 三个按钮（横向排布、可换行），点击即保存。
@@ -1328,13 +1326,10 @@ impl DailyNotesSettingsPanel {
                         .child(SharedString::from(ui_text::daily_notes_preset_recommended())),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, _event, _window, cx| {
-                    panel.apply_date_preset(preset, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |panel, _event, _window, cx| {
+                panel.apply_date_preset(preset, cx);
+                cx.stop_propagation();
+            }))
     }
 }
 

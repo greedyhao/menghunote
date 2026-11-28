@@ -16,9 +16,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use gpui::StatefulInteractiveElement as _;
 use gpui::{
-    div, px, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Styled as _,
+    div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _,
 };
 
 use crate::editor::theme;
@@ -313,7 +314,7 @@ fn choice_button(choice: RetentionChoice, current: RetentionChoice) -> impl Into
             }
         })
         .child(SharedString::from(choice.label()))
-        .on_mouse_down(MouseButton::Left, move |_event, _window, cx: &mut App| {
+        .on_click(move |_event, _window, cx: &mut App| {
             if set_retention(choice) {
                 cx.refresh_windows();
             }

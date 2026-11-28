@@ -26,7 +26,7 @@ use gpui::{
 use menghunote_editor::{units, Bias, Selection};
 
 use super::geometry::{
-    EditorGeometry, ObjectPaintContent, TableCellPaint, TablePaint, TaskBoxPaint,
+    BasePaint, EditorGeometry, ObjectPaintContent, TableCellPaint, TablePaint, TaskBoxPaint,
 };
 use super::layout::VisualLine;
 use super::shared::EditorShared;
@@ -436,6 +436,9 @@ impl EditorElement {
                 ObjectPaintContent::Table(table) => {
                     Self::paint_table(table, window, cx);
                 }
+                ObjectPaintContent::Base(base) => {
+                    Self::paint_base(base, window, cx);
+                }
             }
             if object.selected {
                 // 选中态 = 整块描边（不展开源码、不显示文本 caret）。
@@ -449,6 +452,43 @@ impl EditorElement {
                 ));
             }
         }
+    }
+
+    /// 画内嵌 `.base` 的只读表格（表头 + 数据行；第一版不做列宽/网格）。
+    fn paint_base(base: &BasePaint, window: &mut Window, cx: &mut App) {
+        window.paint_quad(fill(base.rect, theme::table_bg()));
+        if base.header_count > 0 {
+            let header_height = base.row_height * base.header_count as f32;
+            window.paint_quad(fill(
+                Bounds::new(
+                    base.rect.origin,
+                    size(base.rect.size.width, px(header_height)),
+                ),
+                theme::table_header_bg(),
+            ));
+        }
+        for (index, line) in base.rows.iter().enumerate() {
+            let y = base.rect.origin.y + px(base.row_height * index as f32);
+            let origin = point(base.rect.origin.x + px(theme::TABLE_CELL_PAD_X), y);
+            if let Err(error) = line.paint(
+                origin,
+                px(base.row_height),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            ) {
+                eprintln!("[menghunote] 绘制 .base 嵌入行失败：{error}");
+            }
+        }
+        window.paint_quad(quad(
+            base.rect,
+            Corners::default(),
+            transparent_black(),
+            Edges::all(px(1.0)),
+            theme::table_border(),
+            BorderStyle::default(),
+        ));
     }
 
     /// 画只读表格（ADR 0019 S3a）：外框底色 → 表头底色 → 单元格文字 → 网格线。

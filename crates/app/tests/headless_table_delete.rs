@@ -472,6 +472,10 @@ async fn deleted_rows_and_columns_survive_reopen(cx: &mut TestAppContext) {
     click_cell(TABLE_LINE, 1, 1, &view, cx);
     click_selector(cx, "table-delete-row");
     // 删行后选中格修正到 row 1 / col 1，浮层按钮仍在（选中态保留），直接删列。
+    // 删行会让表格变矮、浮层上移：先强制重排一帧再读按钮位置（mouse-up 语义下
+    // 按下与抬起必须落在同一个元素上）。
+    cx.update(|window, _cx| window.refresh());
+    cx.run_until_parked();
     click_selector(cx, "table-delete-column");
     assert_eq!(
         source_of(&view, cx),

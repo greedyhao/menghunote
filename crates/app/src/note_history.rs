@@ -35,6 +35,7 @@
 
 use chrono::{Local, TimeZone};
 use gpui::prelude::*;
+use gpui::MouseDownEvent;
 use gpui::{
     div, px, relative, AnyElement, Context, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, Render, SharedString, Window,
@@ -277,11 +278,14 @@ impl NoteHistoryPanel {
             .child(SharedString::from(CLOSE_LABEL))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_panel, _event, _window, cx| {
-                    cx.emit(NoteHistoryEvent::Closed);
+                cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener(|_panel, _event, _window, cx| {
+                cx.emit(NoteHistoryEvent::Closed);
+                cx.stop_propagation();
+            }))
     }
 
     fn render_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -343,13 +347,10 @@ impl NoteHistoryPanel {
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(title)),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, _event, _window, cx| {
-                            panel.select_row(row, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_click(cx.listener(move |panel, _event, _window, cx| {
+                        panel.select_row(row, cx);
+                        cx.stop_propagation();
+                    }))
                     .into_any_element()
             })
             .collect()
@@ -436,13 +437,10 @@ impl NoteHistoryPanel {
                             .when(can_restore, |this| this.cursor_pointer())
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
                             .child(SharedString::from(RESTORE_LABEL))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |panel, _event, _window, cx| {
-                                    panel.restore_selected(cx);
-                                    cx.stop_propagation();
-                                }),
-                            ),
+                            .on_click(cx.listener(move |panel, _event, _window, cx| {
+                                panel.restore_selected(cx);
+                                cx.stop_propagation();
+                            })),
                     ),
             )
     }
@@ -550,13 +548,10 @@ impl Render for NoteHistoryPanel {
             .occlude()
             .track_focus(&focused)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_panel, _event, _window, cx| {
-                    cx.emit(NoteHistoryEvent::Closed);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(|_panel, _event, _window, cx| {
+                cx.emit(NoteHistoryEvent::Closed);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|_panel, _event, _window, cx| {

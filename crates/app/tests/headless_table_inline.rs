@@ -508,6 +508,9 @@ async fn adding_rows_and_columns_keeps_inline_markdown_rendering(cx: &mut TestAp
     assert_eq!(render(&view, 3, 0, cx).display, "", "新行是空 cell");
 
     // 「+ 列」：表头/分隔行/所有数据行一起扩列，行内 Markdown 不受影响。
+    // 加行后浮层下移：先强制重排一帧再读按钮位置（mouse-up 语义）。
+    cx.update(|window, _cx| window.refresh());
+    cx.run_until_parked();
     hover_table(TABLE_LINE, &view, cx);
     click_selector(cx, "table-insert-column");
     let table = table_of(&view, cx);

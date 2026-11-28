@@ -61,8 +61,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, ClipboardItem, Context, Entity, IntoElement, MouseButton, Render, SharedString,
-    Window,
+    div, px, App, ClipboardItem, Context, Entity, IntoElement, Render, SharedString, Window,
 };
 
 use menghunote_storage::Vault;
@@ -1164,9 +1163,8 @@ impl ManagementPanel {
             .text_color(color)
             .cursor_pointer()
             .child(SharedString::from(label))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, _event: &gpui::MouseDownEvent, _window, cx| {
+            .on_click(
+                cx.listener(move |panel, _event: &gpui::ClickEvent, _window, cx| {
                     on_click(panel, cx);
                     cx.notify();
                     cx.stop_propagation();

@@ -23,7 +23,7 @@ use gpui::{
 use menghunote_app::bases::view::{BasePanel, BaseSnapshot, FilterOperator, KanbanDrag};
 use menghunote_app::bases::BaseMode;
 use menghunote_app::shell::AppShell;
-use menghunote_bases_query::parse_base_config;
+use menghunote_bases_query::{parse_base_config, FilterNode};
 use menghunote_storage::{append_updates, load_body_doc, StructureWriter, UpdateRecord, Vault};
 use tempfile::{Builder as TempDirBuilder, TempDir};
 
@@ -175,6 +175,12 @@ fn cycle_base_view_type(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
     cx.run_until_parked();
 }
 
+/// 新看板空态：点「选择属性」→ 选 `note.status`（headless 夹具唯一笔记属性）。
+fn choose_kanban_status(cx: &mut VisualTestContext) {
+    click_selector(cx, "base-kanban-add-group");
+    click_selector(cx, "base-kanban-group-option-0");
+}
+
 fn click_base_add_kanban_view(cx: &mut VisualTestContext, shell: &Entity<AppShell>) {
     let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
     cx.update(|_window, app| {
@@ -224,6 +230,20 @@ fn click_base_tab(cx: &mut VisualTestContext, shell: &Entity<AppShell>, index: u
 }
 
 const TABLE_YAML: &str = "views:\n  - type: table\n    name: Books\n    order:\n      - file.name\n    summaries:\n      file.name: Count\n";
+
+/// 带嵌套筛选组的 `.base`（根 and + or 子组）。
+const NESTED_FILTERS_YAML: &str = "\
+views:
+  - type: table
+    name: Nested
+    filters:
+      and:
+        - 'file.name != \"Beta\"'
+        - or:
+            - 'file.name == \"Alpha\"'
+    order:
+      - file.name
+";
 
 /// 两篇普通笔记 + 一篇 `.base`（按标题打开）。
 fn seed_books(vault: &Vault) -> (String, String) {
@@ -344,6 +364,89 @@ fn filter_builder_condition_writes_back(cx: &mut TestAppContext) {
     assert!(
         source.contains("file.name == \"Alpha\""),
         "写回必须生成结构化条件表达式：{source}"
+    );
+}
+
+#[gpui::test]
+fn nested_filter_group_panel_writes_back_tree(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("nested-filter");
+    seed_books(&vault);
+    seed_note(&vault, "Nested.base", NESTED_FILTERS_YAML);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Nested.base");
+
+    let base = cx.update(|_window, app| shell.read(app).active_base_view().expect("BaseView"));
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.toggle_panel(BasePanel::Filter, cx));
+    });
+    cx.run_until_parked();
+
+    // 组层级渲染：根 and 的第二个子节点是 or 子组，组内条件用扁平下标定位。
+    assert!(cx.debug_bounds("base-filter-group-1").is_some(), "子组容器");
+    assert!(cx.debug_bounds("base-filter-group-combinator-1").is_some());
+    assert!(cx.debug_bounds("base-filter-group-remove-1").is_some());
+    assert!(cx.debug_bounds("base-filter-condition-0").is_some());
+    assert!(cx.debug_bounds("base-filter-condition-1").is_some());
+    assert!(cx
+        .debug_bounds("base-filter-group-add-condition-1")
+        .is_some());
+    assert!(cx.debug_bounds("base-filters-read-only").is_none());
+
+    // 切组组合器 ANY → NOT：写回树结构，其它字段原样保留。
+    click_selector(cx, "base-filter-group-combinator-1");
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    let filters = parsed.config.views[0]
+        .filters
+        .as_ref()
+        .expect("filters 保留");
+    match filters {
+        FilterNode::And { items, .. } => {
+            assert_eq!(items.len(), 2, "根组两个子节点：{filters:?}");
+            assert!(
+                matches!(&items[1], FilterNode::Not { .. }),
+                "组组合器切到 not：{filters:?}"
+            );
+        }
+        other => panic!("期望根 and，实际 {other:?}"),
+    }
+    assert_eq!(parsed.config.views[0].name.as_deref(), Some("Nested"));
+    assert_eq!(parsed.config.views[0].order, vec!["file.name".to_owned()]);
+    assert!(
+        source.contains("name: Nested"),
+        "其它字段必须原样保留：{source}"
+    );
+    assert!(
+        source.contains("order:\n      - file.name"),
+        "order 字段必须原样保留：{source}"
+    );
+
+    // 组内加条件（默认 file.name == ""）：仍写进 not 子组。
+    click_selector(cx, "base-filter-group-add-condition-1");
+    assert!(
+        cx.debug_bounds("base-filter-property-picker").is_some(),
+        "组内新条件必须展开属性弹层"
+    );
+    click_selector(cx, "base-filter-property-option-file.name");
+    let source = editor_text(cx, &shell);
+    let parsed = parse_base_config(&source).expect("写回后必须仍是合法 YAML");
+    let filters = parsed.config.views[0]
+        .filters
+        .as_ref()
+        .expect("filters 保留");
+    match filters {
+        FilterNode::And { items, .. } => match &items[1] {
+            FilterNode::Not { items, .. } => {
+                assert_eq!(items.len(), 2, "组内新增一条条件：{filters:?}");
+            }
+            other => panic!("期望 not 子组，实际 {other:?}"),
+        },
+        other => panic!("期望根 and，实际 {other:?}"),
+    }
+    assert!(
+        source.contains("file.name == \"\""),
+        "新条件必须写回组内：{source}"
     );
 }
 
@@ -546,6 +649,18 @@ fn new_view_switch_to_kanban_renders_columns(cx: &mut TestAppContext) {
     cycle_base_view_type(cx, &shell);
 
     let snapshot = base_snapshot(cx, &shell);
+    assert_eq!(snapshot.group_by, None, "新看板不自动设分组属性");
+    assert!(
+        cx.debug_bounds("base-kanban-setup").is_some(),
+        "切到看板后先显示添加列空态"
+    );
+    assert!(
+        cx.debug_bounds("base-kanban").is_none(),
+        "未选分组属性前不出列"
+    );
+
+    choose_kanban_status(cx);
+    let snapshot = base_snapshot(cx, &shell);
     assert_eq!(
         snapshot
             .kanban_columns
@@ -553,7 +668,7 @@ fn new_view_switch_to_kanban_renders_columns(cx: &mut TestAppContext) {
             .map(|column| (column.key.as_str(), column.card_count))
             .collect::<Vec<_>>(),
         vec![("Done", 1), ("Todo", 1)],
-        "切到看板后按默认分组属性出列"
+        "选分组属性后出列"
     );
     assert!(
         cx.debug_bounds("base-kanban").is_some(),
@@ -566,7 +681,7 @@ fn new_view_switch_to_kanban_renders_columns(cx: &mut TestAppContext) {
     );
     assert!(
         source.contains("groupBy:"),
-        "源码应写回默认 groupBy：{source}"
+        "源码应写回所选 groupBy：{source}"
     );
 }
 
@@ -584,6 +699,11 @@ fn add_kanban_view_button_opens_board(cx: &mut TestAppContext) {
     let snapshot = base_snapshot(cx, &shell);
     assert_eq!(snapshot.view_tabs.len(), 2, "新增看板视图");
     assert_eq!(snapshot.active_view, 1, "新增后直接选中看板");
+    assert_eq!(snapshot.group_by, None, "新看板先不设分组");
+    assert!(cx.debug_bounds("base-kanban-setup").is_some());
+
+    choose_kanban_status(cx);
+    let snapshot = base_snapshot(cx, &shell);
     assert_eq!(
         snapshot
             .kanban_columns
@@ -1140,15 +1260,26 @@ fn view_dropdown_search_and_add_kanban(cx: &mut TestAppContext) {
     let snapshot = base_snapshot(cx, &shell);
     assert_eq!(snapshot.view_tabs.len(), 2, "新增看板视图");
     assert_eq!(snapshot.active_view, 1, "新增后选中看板");
-    assert!(cx.debug_bounds("base-kanban").is_some(), "看板必须可见");
+    assert!(
+        cx.debug_bounds("base-kanban-setup").is_some(),
+        "新看板先显示选择分组属性空态"
+    );
     let source = editor_text(cx, &shell);
     assert!(
         source.contains("type: kanban"),
         "源码必须写回 kanban：\n{source}"
     );
     assert!(
+        !source.contains("groupBy:"),
+        "未选分组属性前不写 groupBy：\n{source}"
+    );
+
+    choose_kanban_status(cx);
+    assert!(cx.debug_bounds("base-kanban").is_some(), "选完属性出列");
+    let source = editor_text(cx, &shell);
+    assert!(
         source.contains("groupBy:"),
-        "看板必须带默认 groupBy：\n{source}"
+        "选完属性写回 groupBy：\n{source}"
     );
 }
 
@@ -1221,4 +1352,221 @@ fn view_config_rename_layout_and_row_height(cx: &mut TestAppContext) {
         source.contains("type: cards"),
         "布局必须写回 cards：\n{source}"
     );
+}
+
+#[gpui::test]
+fn embedded_base_renders_snapshot_and_click_opens_base(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("base-embed");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    seed_note(&vault, "Home", "前言\n\n![[Books.base]]\n\n后文\n");
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+
+    let editor = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("普通笔记必须有 EditorView")
+    });
+    let base = cx
+        .read(|app| editor.read(app).embedded_base("Books.base").cloned())
+        .expect("嵌入的 .base 视图必须注入");
+    let drawings = cx.read(|app| editor.read(app).drawing_snapshots());
+    assert!(
+        drawings
+            .iter()
+            .any(|drawing| drawing.target == "Books.base"),
+        "整行嵌入必须投影成 Object：{drawings:?}"
+    );
+    let names: Vec<String> = cx.read(|app| {
+        let base = base.read(app);
+        let table = base.document().table().expect("嵌入视图必须有表格");
+        table
+            .rows
+            .iter()
+            .map(|row| row.cells[0].display.clone())
+            .collect()
+    });
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        vec!["Alpha", "Beta", "Home"],
+        "嵌入表格行 = 笔记集合（不含 .base 自身）"
+    );
+
+    // 点击嵌入块（源码第 2 行）→ 打开目标 `.base` 笔记。
+    cx.update(|_window, app| {
+        editor.update(app, |view, cx| view.select_object_at(2, None, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| shell.read(app).active_base_view().is_some()),
+        "点击嵌入块必须打开目标 .base"
+    );
+}
+
+#[gpui::test]
+fn inline_base_filter_writeback_updates_parent_note(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("inline-base-writeback");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(
+        &vault,
+        "Home",
+        "```base\nviews:\n  - type: table\n    order:\n      - file.name\n```\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+
+    let editor = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("普通笔记必须有 EditorView")
+    });
+    let key = cx
+        .read(|app| editor.read(app).embedded_base_keys())
+        .into_iter()
+        .next()
+        .expect("fenced base 视图必须注入");
+    let base = cx
+        .read(|app| editor.read(app).embedded_base(&key).cloned())
+        .expect("嵌入视图实体存在");
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.add_filter("file.name == \"Alpha\"".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+
+    let text = editor_text(cx, &shell);
+    assert!(text.contains("filters:"), "筛选必须写回父笔记围栏：{text}");
+    let names: Vec<String> = cx.read(|app| {
+        let base = base.read(app);
+        let table = base.document().table().expect("嵌入视图必须有表格");
+        table
+            .rows
+            .iter()
+            .map(|row| row.cells[0].display.clone())
+            .collect()
+    });
+    assert_eq!(names, vec!["Alpha"]);
+}
+
+#[gpui::test]
+fn embedded_base_edit_source_button_reveals_markdown(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("base-edit-source");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    seed_note(&vault, "Home", "前言\n\n![[Books.base]]\n");
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+
+    let editor = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("普通笔记必须有 EditorView")
+    });
+    click_selector(cx, "base-action-edit-source");
+    cx.run_until_parked();
+    let line = cx.read(|app| editor.read(app).object_source_edit_line());
+    assert_eq!(line, Some(2), "</> 必须把 `![[Books.base]]` 切到源码模式");
+}
+
+#[gpui::test]
+fn embedded_base_filter_writeback_updates_target_file(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("base-filter-writeback");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    seed_note(&vault, "Home", "\n![[Books.base]]\n");
+    let (host, cx) = open_shell(cx, vault.clone());
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+
+    let editor = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("普通笔记必须有 EditorView")
+    });
+    let base = cx
+        .read(|app| editor.read(app).embedded_base("Books.base").cloned())
+        .expect("嵌入视图必须注入");
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.add_filter("file.name == \"Alpha\"".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+
+    let body_doc_id = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .note_body_doc_id("Books.base")
+            .expect("目标 .base 必须有正文文档")
+    });
+    let (doc, _) = load_body_doc(&vault, &body_doc_id, 1, None).expect("读取目标正文");
+    let text = doc.text();
+    assert!(text.contains("filters:"), "筛选必须写回目标 .base：{text}");
+    let base = cx.read(|app| editor.read(app).embedded_base("Books.base").cloned());
+    let names: Vec<String> = cx.read(|app| {
+        let base = base.expect("嵌入视图仍在");
+        let base = base.read(app);
+        let table = base.document().table().expect("嵌入视图必须有表格");
+        table
+            .rows
+            .iter()
+            .map(|row| row.cells[0].display.clone())
+            .collect()
+    });
+    assert_eq!(names, vec!["Alpha"], "嵌入视图必须立即重新筛选");
+}
+
+#[gpui::test]
+fn inline_fenced_base_renders_snapshot(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("inline-base");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(
+        &vault,
+        "Home",
+        "```base\nviews:\n  - type: table\n    order:\n      - file.name\n```\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+
+    let editor = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("普通笔记必须有 EditorView")
+    });
+    let keys = cx.read(|app| editor.read(app).embedded_base_keys());
+    let key = keys.first().expect("fenced ```base 视图必须注入");
+    let base = cx
+        .read(|app| editor.read(app).embedded_base(key).cloned())
+        .expect("嵌入视图实体存在");
+    let names: Vec<String> = cx.read(|app| {
+        let base = base.read(app);
+        let table = base.document().table().expect("嵌入视图必须有表格");
+        table
+            .rows
+            .iter()
+            .map(|row| row.cells[0].display.clone())
+            .collect()
+    });
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(names, vec!["Alpha", "Beta", "Home"]);
 }

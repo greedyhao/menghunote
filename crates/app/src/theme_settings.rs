@@ -12,9 +12,9 @@
 //! | `settings-theme-light` / `settings-theme-dark` / `settings-theme-system` | 三个模式按钮 |
 //! | `settings-theme-current` | 当前模式 + 解析后的主题 id |
 
+use gpui::StatefulInteractiveElement as _;
 use gpui::{
-    div, px, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
-    Styled as _,
+    div, px, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
 };
 
 use menghunote_i18n::{msg, t, t_with};
@@ -117,7 +117,7 @@ fn mode_button(
             }
         })
         .child(SharedString::from(label))
-        .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+        .on_click(move |_event, window, cx| {
             // 立即生效：只改全局主题 + 重绘，不触碰文档/选区/撤销栈。
             set_mode(button_mode, window.appearance(), cx);
         })

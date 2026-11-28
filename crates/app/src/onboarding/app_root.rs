@@ -117,6 +117,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use gpui::prelude::*;
+use gpui::MouseDownEvent;
 use gpui::{
     div, px, App, ClipboardItem, Context, Entity, FocusHandle, IntoElement, MouseButton,
     PathPromptOptions, Render, SharedString, Window,
@@ -5765,13 +5766,10 @@ impl Render for AppRoot {
                             .child(SharedString::from(vault_name)),
                     )
                     .child(div().flex_shrink_0().child("▾"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
-                            root.toggle_vault_menu(cx);
-                            cx.stop_propagation();
-                        }),
-                    );
+                    .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
+                        root.toggle_vault_menu(cx);
+                        cx.stop_propagation();
+                    }));
                 // 唯一的「设置」入口：仍是左侧栏底部，但和切换器**同一行**，且缩短成
                 // 紧凑按钮（56–64px），不再单独占一行。覆盖在 `AppShell` 侧栏底部；
                 // 点在按钮上不会漏给编辑器。
@@ -5836,16 +5834,22 @@ impl Render for AppRoot {
                 if self.vault_menu_open {
                     main = main.child(
                         div()
+                            .id("app-root-vault-menu-backdrop")
                             .debug_selector(|| "app-root-vault-menu-backdrop".to_string())
                             .absolute()
                             .inset_0()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
-                                    root.close_vault_menu(cx);
+                                cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                                     cx.stop_propagation();
                                 }),
                             )
+                            .on_click(cx.listener(
+                                |root, _event: &gpui::ClickEvent, _window, cx| {
+                                    root.close_vault_menu(cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
                             .on_scroll(cx.listener(
                                 |_root, _event: &gpui::ScrollEvent, _window, cx| {
                                     cx.stop_propagation();
@@ -6067,9 +6071,8 @@ fn settings_nav_item(
         })
         .hover(|style| style.bg(theme::sidebar_selected_bg()))
         .child(SharedString::from(section.label()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+        .on_click(
+            cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                 root.settings_select_section(section, cx);
                 cx.stop_propagation();
             }),
@@ -6159,13 +6162,10 @@ fn plugin_switch_row(
                         .bg(knob_bg)
                         .when(enabled, |this| this.ml_auto()),
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |root, _event, _window, cx| {
-                        root.settings_toggle_plugin(section, cx);
-                        cx.stop_propagation();
-                    }),
-                ),
+                .on_click(cx.listener(move |root, _event, _window, cx| {
+                    root.settings_toggle_plugin(section, cx);
+                    cx.stop_propagation();
+                })),
         )
         .into_any_element()
 }
@@ -6222,9 +6222,8 @@ where
         .text_color(color)
         .cursor_pointer()
         .child(label.into())
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+        .on_click(
+            cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                 on_click(root, cx);
                 cx.notify();
                 cx.stop_propagation();
@@ -6327,9 +6326,8 @@ fn welcome_action_card(
                 .text_color(theme::status_bar_text())
                 .child(SharedString::from(hint)),
         )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+        .on_click(
+            cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                 root.welcome_toggle_action(action, cx);
                 cx.stop_propagation();
             }),
@@ -6374,9 +6372,8 @@ fn checkbox_row(
                 .text_color(theme::text_color())
                 .child(label),
         )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+        .on_click(
+            cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                 on_click(root, cx);
                 cx.notify();
                 cx.stop_propagation();
@@ -6697,9 +6694,8 @@ fn vault_list_row(
                 .child(SharedString::from(meta)),
         );
     }
-    row.on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+    row.on_click(
+        cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
             on_click(root, cx);
             cx.stop_propagation();
         }),
@@ -7152,6 +7148,7 @@ impl AppRoot {
 
         Some(
             div()
+                .id("app-root-vault-manager-backdrop")
                 .debug_selector(|| "app-root-vault-manager-backdrop".to_string())
                 .absolute()
                 .inset_0()
@@ -7170,11 +7167,14 @@ impl AppRoot {
                 // 点空白 = 关闭管理仓库（未保存的重命名一并丢弃，磁盘不变）。
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
-                        root.close_vault_manager(cx);
+                    cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
                     }),
                 )
+                .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
+                    root.close_vault_manager(cx);
+                    cx.stop_propagation();
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
@@ -7594,10 +7594,13 @@ impl AppRoot {
                 // 点空白 = 关闭（不保存）；面板内部拦冒泡。
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
-                        root.close_settings(cx);
+                    cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
                     }),
                 )
+                .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
+                    root.close_settings(cx);
+                }))
                 // 右键也必须停在覆盖层，不能落到下面的编辑器/侧栏。
                 .on_mouse_down(
                     MouseButton::Right,
@@ -7882,9 +7885,8 @@ impl AppRoot {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(crate::shortcuts::modify_label()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |root, _event: &gpui::MouseDownEvent, window, cx| {
+                    .on_click(
+                        cx.listener(move |root, _event: &gpui::ClickEvent, window, cx| {
                             root.shortcut_begin_capture(command, window, cx);
                             cx.stop_propagation();
                         }),
@@ -7908,9 +7910,8 @@ impl AppRoot {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(crate::shortcuts::reset_label()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    .on_click(
+                        cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                             root.shortcut_reset(command, cx);
                             cx.stop_propagation();
                         }),
@@ -8212,9 +8213,8 @@ impl AppRoot {
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(path)),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    .on_click(
+                        cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                             root.open_saved_instance(&instance_id, cx);
                             cx.stop_propagation();
                         }),
@@ -8291,9 +8291,8 @@ impl AppRoot {
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(path_text)),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    .on_click(
+                        cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
                             // 左栏点击 = 直接打开该库（不要求先「设为默认」、不经过管理页）。
                             root.open_local_only_vault_at(path.clone(), cx);
                             cx.stop_propagation();

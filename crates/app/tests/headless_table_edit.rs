@@ -296,6 +296,9 @@ async fn corner_buttons_add_a_row_then_a_column(cx: &mut TestAppContext) {
     );
 
     // ---- 点「+ 列」：表头 / 分隔行 / 所有数据行都多一列 ----
+    // 加行后浮层下移，先强制重排一帧再读按钮位置。
+    cx.update(|window, _cx| window.refresh());
+    cx.run_until_parked();
     click_selector(cx, "table-insert-column");
     assert_eq!(
         source_of(&view, cx),
@@ -415,7 +418,9 @@ async fn inserted_rows_and_columns_survive_reopen(cx: &mut TestAppContext) {
     let view = active_view(&host, cx);
     select_table(TABLE_LINE, &view, cx);
     click_selector(cx, "table-insert-row");
-    // 浮层几何在加行后变了，重新取一次再点「+ 列」。
+    // 浮层几何在加行后变了：先强制重排一帧，再重新取按钮位置点「+ 列」。
+    cx.update(|window, _cx| window.refresh());
+    cx.run_until_parked();
     click_selector(cx, "table-insert-column");
     assert_eq!(source_of(&view, cx), TABLE_ROW_AND_COLUMN_ADDED);
     close_shell(&host, cx);

@@ -46,6 +46,7 @@ use std::collections::HashMap;
 
 use chrono::{Local, TimeZone};
 use gpui::prelude::*;
+use gpui::MouseDownEvent;
 use gpui::{
     div, px, relative, AnyElement, Context, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, Render, SharedString, Window,
@@ -277,11 +278,14 @@ impl TrashPanel {
             .child(SharedString::from(CLOSE_LABEL))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_panel, _event, _window, cx| {
-                    cx.emit(TrashEvent::Closed);
+                cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener(|_panel, _event, _window, cx| {
+                cx.emit(TrashEvent::Closed);
+                cx.stop_propagation();
+            }))
     }
 
     fn render_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -352,12 +356,9 @@ impl TrashPanel {
                             .text_color(theme::text_color())
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
                             .child(SharedString::from(RESTORE_LABEL))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |panel, _event, _window, cx| {
-                                    panel.request_restore(index, cx);
-                                }),
-                            ),
+                            .on_click(cx.listener(move |panel, _event, _window, cx| {
+                                panel.request_restore(index, cx);
+                            })),
                     )
                     .child(
                         div()
@@ -385,12 +386,9 @@ impl TrashPanel {
                             } else {
                                 PURGE_LABEL
                             }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |panel, _event, _window, cx| {
-                                    panel.request_purge(index, cx);
-                                }),
-                            ),
+                            .on_click(cx.listener(move |panel, _event, _window, cx| {
+                                panel.request_purge(index, cx);
+                            })),
                     )
                     .into_any_element()
             })
@@ -502,13 +500,10 @@ impl Render for TrashPanel {
             .occlude()
             .track_focus(&focused)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_panel, _event, _window, cx| {
-                    cx.emit(TrashEvent::Closed);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(|_panel, _event, _window, cx| {
+                cx.emit(TrashEvent::Closed);
+                cx.stop_propagation();
+            }))
             // 右键同样属于覆盖层：不能穿透到下面的正文（真机反馈：右键会点到底层笔记）。
             .on_mouse_down(
                 MouseButton::Right,

@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use gpui::prelude::*;
+use gpui::ClickEvent;
 use gpui::{
-    canvas, div, point, px, svg, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    canvas, div, point, px, svg, AnyElement, App, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, FontWeight, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     NavigationDirection, Pixels, Point, Render, ScrollDelta, SharedString, Size, Window,
 };
 use menghunote_bases_core::context::NoteLookup;
@@ -75,6 +76,16 @@ use crate::templates::{self, TemplatePicker, TemplatePickerEvent, TemplatePicker
 pub mod trash;
 
 use self::trash::{TrashEvent, TrashPanel};
+
+// 外部 `.base` 文件导入（ADR 0027 M5 互操作）。
+//
+// 与上面的 `trash` 同理用 `#[path]` 指到 `src/bases/import.rs`：文件按职责放在
+// `bases/` 目录，但**模块声明挂在 `shell` 下**——本切片的写作用域不含
+// `bases/mod.rs`（并行任务在改它）。集成时把它挪到 `bases/mod.rs` 的
+// 模块声明在 `crate::bases::import`，这里只做引用。
+
+use crate::bases::embed::base_embed_lookup_keys;
+use crate::bases::import::{decode_base_import, is_base_file_name};
 
 /// 新建笔记的默认标题（与现有标题重名时自动加序号）。
 const DEFAULT_NOTE_TITLE: &str = "未命名笔记";
@@ -275,13 +286,10 @@ where
             cx.new(|_| RibbonTooltip { label }).into()
         })
         .child(icon(icon_bytes, RIBBON_ICON_SIZE, theme::status_bar_text()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |shell, _event: &MouseDownEvent, window, cx| {
-                on_click(shell, window, cx);
-                cx.stop_propagation();
-            }),
-        );
+        .on_click(cx.listener(move |shell, _event: &ClickEvent, window, cx| {
+            on_click(shell, window, cx);
+            cx.stop_propagation();
+        }));
     match legacy_selector {
         Some(legacy) => div()
             .id(SharedString::from(legacy))
@@ -584,6 +592,104 @@ struct OpenNote {
     _base_events: Option<gpui::Subscription>,
 }
 
+/// 普通笔记里嵌入视图的目标（写回路由）。
+#[derive(Clone)]
+enum EmbeddedBaseTarget {
+    /// `![[X.base]]`：写回目标 `.base` 笔记的正文。
+    File {
+        /// 目标 `.base` 笔记 ID。
+        note_id: String,
+        /// 目标 `.base` 的正文文档 ID。
+        body_doc_id: String,
+    },
+    /// fenced ```base：写回当前笔记里的围栏内容。
+    Inline,
+}
+
+/// 一个嵌入的 BaseView 实体（宿主持有订阅，写回后重建文档）。
+struct EmbeddedBaseEntry {
+    /// 嵌入视图。
+    view: Entity<BaseView>,
+    /// 写回目标。
+    target: EmbeddedBaseTarget,
+    /// 当前配置源码（fenced base 用它定位父笔记里的块）。
+    source: String,
+    /// BaseView 事件订阅。
+    _events: gpui::Subscription,
+}
+
+/// 外部 `.base` 文件导入的**应用层**错误（读文件 / 建结构节点 / 写正文）。
+///
+/// 纯解码错误（扩展名 / UTF-8 / YAML）见 [`crate::bases::import::ImportError`]，这里用
+/// [`Self::Decode`] 透传并保留它的 `Display`；UI 只需展示 `Display` 文案。
+#[derive(Debug)]
+pub enum BaseImportError {
+    /// 路径没有文件名（例如以 `..` 结尾）。
+    InvalidPath(String),
+    /// 读文件失败（不存在 / 无权限 / 是目录）。
+    Read {
+        /// 出错路径（展示用）。
+        path: String,
+        /// 底层 IO 错误。
+        source: std::io::Error,
+    },
+    /// 纯解码/校验失败（**尚未**写 vault）。
+    Decode(crate::bases::import::ImportError),
+    /// 建结构节点失败（`write_structure` 已把具体原因写进 notice/stderr）。
+    CreateNote {
+        /// 期望的笔记标题。
+        title: String,
+    },
+    /// 新建的节点缺少 note/body 文档 ID（结构投影异常）。
+    MissingBodyDoc {
+        /// 结构节点 ID。
+        node_id: String,
+    },
+    /// 正文 A 事务 / 物化失败（笔记已创建，可能留下空笔记）。
+    Storage(menghunote_storage::StorageError),
+}
+
+impl std::fmt::Display for BaseImportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPath(path) => write!(formatter, "「{path}」没有文件名"),
+            Self::Read { path, source } => write!(formatter, "读取「{path}」失败：{source}"),
+            Self::Decode(error) => write!(formatter, "{error}"),
+            Self::CreateNote { title } => {
+                write!(formatter, "新建导入笔记「{title}」失败")
+            }
+            Self::MissingBodyDoc { node_id } => write!(
+                formatter,
+                "新建的节点 {node_id} 缺少正文文档 ID（结构投影异常）"
+            ),
+            Self::Storage(error) => write!(formatter, "写入正文失败：{error}"),
+        }
+    }
+}
+
+impl std::error::Error for BaseImportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Decode(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::InvalidPath(_) | Self::CreateNote { .. } | Self::MissingBodyDoc { .. } => None,
+        }
+    }
+}
+
+impl From<crate::bases::import::ImportError> for BaseImportError {
+    fn from(error: crate::bases::import::ImportError) -> Self {
+        Self::Decode(error)
+    }
+}
+
+impl From<menghunote_storage::StorageError> for BaseImportError {
+    fn from(error: menghunote_storage::StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 /// 侧栏拖拽载荷里的一项（结构节点 ID + 展示用的标题/种类）。
 #[derive(Clone)]
 struct SidebarDragNode {
@@ -726,6 +832,8 @@ pub struct AppShell {
     wiki_notes: crate::wiki_suggest::SharedWikiIndex,
     /// 当前打开的笔记；`None` 表示库里还没有可打开的笔记。
     active: Option<OpenNote>,
+    /// 正文里嵌入的 BaseView（key = 文件目标 / fenced YAML 源码）。
+    embedded_bases: std::collections::HashMap<String, EmbeddedBaseEntry>,
     /// 浏览器式笔记历史（只存 node_id；打开失败不入栈）。
     history: Vec<HistoryEntry>,
     /// 当前历史位置（`history[history_index]` 是正在看的笔记）。
@@ -1995,6 +2103,15 @@ impl AppShell {
         }
     }
 
+    /// 按标题取正文文档 ID（headless 测试读目标 `.base` 用）。
+    #[must_use]
+    pub fn note_body_doc_id(&self, title: &str) -> Option<String> {
+        self.tree
+            .iter()
+            .find(|entry| entry.title == title)
+            .and_then(|entry| entry.body_doc_id.clone())
+    }
+
     /// 侧栏当前展示顺序的标题（先序 DFS；headless 断言"文件夹优先 + 排序键"用）。
     ///
     /// 只读投影，不触发任何 IO；`tree-row-<i>` 的下标就是这里的下标。
@@ -2094,6 +2211,7 @@ impl AppShell {
             tree: Vec::new(),
             wiki_notes,
             active: None,
+            embedded_bases: std::collections::HashMap::new(),
             history: Vec::new(),
             history_index: 0,
             title_edit: None,
@@ -2526,6 +2644,168 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 导入外部 `.base` 文件（拖放/命令入口；ADR 0027 M5 互操作）。
+    ///
+    /// 流程：读文件 → 纯函数解码校验（[`crate::bases::import::decode_base_import`]：扩展名 /
+    /// UTF-8 / YAML）→ 建 `.base` 笔记（同名**不覆盖**，` 2`/` 3` 加在扩展名之前）
+    /// → 正文**逐字节**落库 → 打开新笔记。
+    ///
+    /// 为什么正文直写 storage 而不走编辑器：导入是"一次性写入已有字节"，不经过 IME /
+    /// 投影 / debounce，返回时正文已经 durable（`append_updates` + `materialize_body`
+    /// 与编辑器 flush 同一条 A 事务路径），「导入 → 导出」才能保证逐字节一致。
+    ///
+    /// 失败语义：解码/读文件失败**不创建任何笔记**；结构或正文写入失败会返回错误并
+    /// 打日志（极端情况下可能留下空笔记，重试即可）。
+    ///
+    /// # Errors
+    /// 见 [`BaseImportError`]：读文件 / 非 `.base` / 非法 UTF-8 / 非法 YAML / 写库失败。
+    pub fn import_base_file(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<String, BaseImportError> {
+        match self.import_base_file_inner(path, cx) {
+            Ok(title) => {
+                eprintln!("[menghunote] 导入 .base「{}」→「{title}」", path.display());
+                self.notice = Some(format!("已导入「{title}」"));
+                cx.notify();
+                Ok(title)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[menghunote] 导入 .base 失败（{}）：{error}",
+                    path.display()
+                );
+                // `write_structure` 已经把「同步中/结构写入失败」写进 notice：不要用
+                // 更模糊的文案覆盖它；其它失败（读文件/校验/正文）用本层具体消息。
+                if !matches!(error, BaseImportError::CreateNote { .. }) {
+                    self.notice = Some(format!("导入 .base 失败：{error}"));
+                }
+                cx.notify();
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Self::import_base_file`] 的主体（成功/失败后的 notice 由调用方统一处理）。
+    fn import_base_file_inner(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<String, BaseImportError> {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| BaseImportError::InvalidPath(path.display().to_string()))?;
+        let bytes = std::fs::read(path).map_err(|source| BaseImportError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        // 1) 纯校验（失败不建笔记）：扩展名 / UTF-8 / YAML。
+        let imported = decode_base_import(&file_name, &bytes)?;
+        // 2) 标题 = 规范化 stem + `.base`；同名不覆盖（后缀在扩展名之前）。
+        let title = unique_base_title(&imported.stem, &self.tree);
+        let Some(node_id) = self.write_structure("导入 .base", |writer| {
+            let seed = writer.doc().create_note(&title, now_millis())?;
+            Ok(seed.node_id)
+        }) else {
+            return Err(BaseImportError::CreateNote { title });
+        };
+        self.refresh_tree();
+        // 3) 从刚刷新过的树里取 note/body 文档 ID（不依赖局部变量，与落库值一致）。
+        let entry = self
+            .tree
+            .iter()
+            .find(|entry| entry.node_id == node_id)
+            .cloned()
+            .ok_or_else(|| BaseImportError::MissingBodyDoc {
+                node_id: node_id.clone(),
+            })?;
+        let note_id = entry
+            .note_id
+            .clone()
+            .ok_or_else(|| BaseImportError::MissingBodyDoc {
+                node_id: node_id.clone(),
+            })?;
+        let body_doc_id =
+            entry
+                .body_doc_id
+                .clone()
+                .ok_or_else(|| BaseImportError::MissingBodyDoc {
+                    node_id: node_id.clone(),
+                })?;
+        self.write_imported_body(&note_id, &body_doc_id, &imported.source)?;
+        // 4) 打开新笔记：`.base` 标题会走 BaseView（表格视图），正文与刚写入的字节一致。
+        self.selected_node_id = Some(node_id.clone());
+        if !self.open_node_by_id(&node_id, cx) {
+            eprintln!("[menghunote] 导入的「{title}」已落库，但暂时打不开（结构投影滞后？）");
+        }
+        Ok(title)
+    }
+
+    /// 把导入的正文**逐字节**写进 body doc（A 事务 + 物化）。
+    ///
+    /// 与编辑器 flush 同一条落库路径（`append_updates` + `materialize_body`）：不经过
+    /// 编辑器，因此不受 IME/投影/debounce 影响，返回时正文已 durable。
+    fn write_imported_body(
+        &self,
+        note_id: &str,
+        body_doc_id: &str,
+        source: &str,
+    ) -> Result<(), BaseImportError> {
+        let (doc, head) = load_body_doc(&self.vault, body_doc_id, self.peer_id, None)?;
+        doc.insert_scalars(0, source)?;
+        let base = head.version_vector()?;
+        let update = doc.pending_update(&base)?;
+        let head = append_updates(
+            &self.vault,
+            body_doc_id,
+            head.head_seq,
+            &[UpdateRecord::new("import-base", update)],
+        )?;
+        materialize_body(
+            &self.vault,
+            note_id,
+            body_doc_id,
+            head.head_seq,
+            self.peer_id,
+        )?;
+        Ok(())
+    }
+
+    /// 侧栏拖放：只认 `.base`，其它扩展名**静默忽略**（正文区的附件拖放走编辑器
+    /// 自己的 `on_drop`，两条路径互不影响）。
+    fn on_base_files_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let candidates: Vec<PathBuf> = paths
+            .paths()
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| is_base_file_name(&name.to_string_lossy()))
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut imported = 0usize;
+        let mut failed = 0usize;
+        for path in &candidates {
+            match self.import_base_file(path, cx) {
+                Ok(_) => imported += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        if candidates.len() > 1 {
+            self.notice = Some(if failed == 0 {
+                format!("已导入 {imported} 个 .base 文件")
+            } else {
+                format!("导入完成：成功 {imported} 个，失败 {failed} 个")
+            });
+        }
+        cx.notify();
+    }
+
     fn create_note(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let title = unique_title(DEFAULT_NOTE_TITLE, &self.tree);
         // `parent = None` → 根级；`Some(目录)` → 右键菜单指定的目录内。
@@ -2818,9 +3098,8 @@ impl AppShell {
                     .bg(theme::selection_bg())
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(crate::ui_text::drawing_open()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                    .on_click(
+                        cx.listener(|shell, _event: &gpui::ClickEvent, _window, cx| {
                             shell.open_active_drawing(cx);
                         }),
                     ),
@@ -4355,13 +4634,10 @@ impl AppShell {
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .child(SharedString::from(if selected { "✓" } else { " " }))
                     .child(SharedString::from(label))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _event: &MouseDownEvent, _window, cx| {
-                            shell.set_sidebar_sort(sort, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_click(cx.listener(move |shell, _event: &ClickEvent, _window, cx| {
+                        shell.set_sidebar_sort(sort, cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         Some(
@@ -4404,11 +4680,14 @@ impl AppShell {
                 )
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
-                        shell.close_sort_menu(cx);
+                    cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
                     }),
                 )
+                .on_click(cx.listener(|shell, _event: &ClickEvent, _window, cx| {
+                    shell.close_sort_menu(cx);
+                    cx.stop_propagation();
+                }))
                 .into_any_element(),
         )
     }
@@ -4789,7 +5068,249 @@ impl AppShell {
                 cx.notify();
             }
             BaseEvent::Refresh => self.reload_base_view(cx),
+            // 普通 `.base` 页面没有嵌入工具条；事件只由嵌入视图发出，由嵌入订阅处理。
+            BaseEvent::EditSourceRequested => {}
         }
+    }
+
+    /// 嵌入 BaseView 的事件入口（写回目标与普通 `.base` 页面不同）。
+    fn on_embedded_base_event(&mut self, key: String, event: BaseEvent, cx: &mut Context<Self>) {
+        match event {
+            BaseEvent::WriteBack { change } => {
+                self.apply_embedded_writeback(&key, change, cx);
+            }
+            BaseEvent::WriteBackDoc { change } => {
+                self.apply_embedded_doc_writeback(&key, change, cx);
+            }
+            BaseEvent::SwitchView(index) => self.reload_embedded_base(&key, Some(index), cx),
+            BaseEvent::Refresh => self.reload_embedded_base(&key, None, cx),
+            BaseEvent::OpenNote { note_id } => {
+                if let Some(index) = self
+                    .tree
+                    .iter()
+                    .position(|entry| entry.note_id.as_deref() == Some(note_id.as_str()))
+                {
+                    self.open_entry_with_history(index, true, cx);
+                }
+            }
+            BaseEvent::NewNote => {
+                self.pending_create_note = true;
+                cx.notify();
+            }
+            BaseEvent::EditSourceRequested => {
+                if let Some(editor) = self.active_editor_view() {
+                    let key = key.clone();
+                    editor.update(cx, |view, cx| {
+                        view.edit_embedded_base_source(&key, cx);
+                    });
+                }
+            }
+            BaseEvent::SetMode(BaseMode::Source) => {
+                if let Some(editor) = self.active_editor_view() {
+                    let key = key.clone();
+                    editor.update(cx, |view, cx| {
+                        view.edit_embedded_base_source(&key, cx);
+                    });
+                }
+            }
+            BaseEvent::SetMode(BaseMode::Table) => {
+                if let Some(editor) = self.active_editor_view() {
+                    editor.update(cx, |view, cx| view.exit_object_source_edit(cx));
+                }
+            }
+            // kanban 拖拽暂不写回（消息在嵌入里只影响内存视图）。
+            BaseEvent::MoveCard { .. } => {}
+        }
+    }
+
+    /// 重新读取嵌入目标并替换 BaseView 文档（切换视图 / 刷新 / 写回后）。
+    fn reload_embedded_base(
+        &mut self,
+        key: &str,
+        view_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((view, target, inline_source)) = self.embedded_bases.get(key).map(|entry| {
+            (
+                entry.view.clone(),
+                entry.target.clone(),
+                entry.source.clone(),
+            )
+        }) else {
+            return;
+        };
+        let current_index = view.read(cx).document().view_index();
+        let new_index = view_index.unwrap_or(current_index);
+        let source = match target {
+            EmbeddedBaseTarget::File { body_doc_id, .. } => {
+                match load_body_doc(&self.vault, &body_doc_id, self.peer_id, None) {
+                    Ok((doc, _)) => doc.text(),
+                    Err(error) => {
+                        self.notice = Some(format!("读取嵌入目标失败：{error}"));
+                        return;
+                    }
+                }
+            }
+            EmbeddedBaseTarget::Inline => inline_source,
+        };
+        let notes = match load_notes_view(&self.vault) {
+            Ok(notes) => notes,
+            Err(error) => {
+                self.notice = Some(format!("读取行源失败：{error}"));
+                return;
+            }
+        };
+        let document = embedded_base_document(source.clone(), notes, new_index);
+        view.update(cx, |view, cx| view.replace_document(document, cx));
+        if let Some(entry) = self.embedded_bases.get_mut(key) {
+            entry.source = source;
+        }
+        cx.notify();
+    }
+
+    /// 嵌入视图的排序/筛选/列写回：文件写回目标 `.base`，内联写回父笔记围栏。
+    fn apply_embedded_writeback(&mut self, key: &str, change: ViewChange, cx: &mut Context<Self>) {
+        let Some((view, target, old_source)) = self.embedded_bases.get(key).map(|entry| {
+            (
+                entry.view.clone(),
+                entry.target.clone(),
+                entry.source.clone(),
+            )
+        }) else {
+            return;
+        };
+        let prepared = {
+            let document = view.read(cx).document();
+            let plan = match &change {
+                ViewChange::Sort(sort) => document.plan_sort(sort.clone()),
+                ViewChange::Filters(filters) => document.plan_filters(filters.clone()),
+                ViewChange::Order(order) => document.plan_order(order.clone()),
+            };
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            let new_source = match document.preview_writeback(&plan, &change) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            (new_source, document.view_index())
+        };
+        self.commit_embedded_source(key, &target, &old_source, prepared.0, prepared.1, cx);
+    }
+
+    /// 嵌入视图的视图管理写回（新增/删除/重命名/类型/分组/汇总/limit）。
+    fn apply_embedded_doc_writeback(
+        &mut self,
+        key: &str,
+        change: ViewDocChange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((view, target, old_source)) = self.embedded_bases.get(key).map(|entry| {
+            (
+                entry.view.clone(),
+                entry.target.clone(),
+                entry.source.clone(),
+            )
+        }) else {
+            return;
+        };
+        let prepared = {
+            let document = view.read(cx).document();
+            let plan = match document.plan_view_doc(&change) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            let new_source = match document.preview_view_doc_writeback(&plan, &change) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.notice = Some(format!("写回失败：{}", error.message));
+                    return;
+                }
+            };
+            let old_len = document.views().len();
+            let target_index = match &change {
+                ViewDocChange::Add { .. } => old_len,
+                ViewDocChange::Duplicate { index } => index.saturating_add(1),
+                ViewDocChange::Remove { index } => {
+                    index.saturating_sub(1).min(old_len.saturating_sub(2))
+                }
+                ViewDocChange::Rename { index, .. }
+                | ViewDocChange::SetType { index, .. }
+                | ViewDocChange::SetGroupBy { index, .. }
+                | ViewDocChange::SetSummaries { index, .. }
+                | ViewDocChange::SetLimit { index, .. } => *index,
+            };
+            (new_source, target_index)
+        };
+        self.commit_embedded_source(key, &target, &old_source, prepared.0, prepared.1, cx);
+    }
+
+    /// 把新源码写回目标并替换嵌入视图文档。
+    fn commit_embedded_source(
+        &mut self,
+        key: &str,
+        target: &EmbeddedBaseTarget,
+        old_source: &str,
+        new_source: String,
+        view_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            EmbeddedBaseTarget::File {
+                note_id,
+                body_doc_id,
+            } => {
+                if let Err(error) = self.write_imported_body(note_id, body_doc_id, &new_source) {
+                    self.notice = Some(format!("写回失败：{error}"));
+                    return;
+                }
+            }
+            EmbeddedBaseTarget::Inline => {
+                let Some(editor) = self.active_editor_view() else {
+                    self.notice = Some("写回失败：当前没有打开笔记".to_owned());
+                    return;
+                };
+                let current = editor.read(cx).source_text();
+                let Some((start, end)) = editor.read(cx).inline_base_content_range(old_source)
+                else {
+                    self.notice = Some("写回失败：找不到内联 base 块".to_owned());
+                    return;
+                };
+                let new_note = format!("{}{}{}", &current[..start], new_source, &current[end..]);
+                if !editor.update(cx, |view, cx| view.replace_source_text(&new_note, cx)) {
+                    self.notice = Some("写回被拒绝（输入法组合中）".to_owned());
+                    return;
+                }
+            }
+        }
+        let notes = match load_notes_view(&self.vault) {
+            Ok(notes) => notes,
+            Err(error) => {
+                self.notice = Some(format!("写回后读取行源失败：{error}"));
+                return;
+            }
+        };
+        let document = embedded_base_document(new_source.clone(), notes, view_index);
+        if let Some(entry) = self.embedded_bases.get(key) {
+            entry
+                .view
+                .update(cx, |view, cx| view.replace_document(document, cx));
+        }
+        if let Some(entry) = self.embedded_bases.get_mut(key) {
+            entry.source = new_source;
+        }
+        self.notice = Some("视图已保存".to_owned());
+        cx.notify();
     }
 
     /// 切换 `.base` 视图（视图 tabs）；只重建表格，不重开文档。
@@ -5244,6 +5765,12 @@ impl AppShell {
                 shell.open_wiki_link(target.clone(), heading.clone(), cx);
             }
             EditorEvent::ExternalLinkRequested(url) => shell.open_external_link(url.clone(), cx),
+            EditorEvent::BaseEmbedRequested { target, line } => {
+                ensure_embedded_base_file(shell, target, *line, cx);
+            }
+            EditorEvent::InlineBaseRequested { source, line } => {
+                ensure_embedded_base_inline(shell, source, *line, cx);
+            }
             EditorEvent::SearchRequested => {
                 // 编辑器只发事件；窗口在宿主手里（事件回调拿不到 `&mut Window`），
                 // 因此置一个待打开标记，下一帧 render 里真正创建浮层。
@@ -5914,9 +6441,8 @@ impl AppShell {
                         .truncate()
                         .child(SharedString::from(format!("[[{}]]", link.target))),
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                .on_click(
+                    cx.listener(move |shell, _event: &gpui::ClickEvent, _window, cx| {
                         shell.open_backlink_note(index, cx);
                     }),
                 )
@@ -5958,13 +6484,12 @@ impl AppShell {
                             .text_size(px(12.0))
                             .text_color(theme::status_bar_text())
                             .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, _window, cx| {
                                     shell.backlinks_open = false;
                                     cx.notify();
-                                }),
-                            ),
+                                },
+                            )),
                     ),
             )
             .child(
@@ -6295,6 +6820,12 @@ impl AppShell {
             })
             // 测试元数据（只读断言用）：侧栏容器。
             .debug_selector(|| "sidebar".to_string())
+            // 外部 `.base` 拖入（ADR 0027 M5 互操作）：只处理 `.base`，其它扩展名
+            // 静默忽略。拖放载荷按类型分发（`ExternalPaths` vs 行重排的 `SidebarDrag`），
+            // 不会抢侧栏行自己的 drop；正文区的附件拖放走编辑器自己的处理器。
+            .on_drop(cx.listener(|shell, paths: &ExternalPaths, _window, cx| {
+                shell.on_base_files_dropped(paths, cx);
+            }))
             .bg(theme::sidebar_bg())
             .border_r(px(1.0))
             .border_color(theme::sidebar_border())
@@ -6337,15 +6868,12 @@ impl AppShell {
                                     })
                                     .child(icon(icons::SORT, 12.0, theme::status_bar_text()))
                                     .child(SharedString::from(crate::ui_text::sidebar_sort_title()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(
-                                            |shell, _event: &MouseDownEvent, _window, cx| {
-                                                shell.toggle_sort_menu(cx);
-                                                cx.stop_propagation();
-                                            },
-                                        ),
-                                    ),
+                                    .on_click(cx.listener(
+                                        |shell, _event: &ClickEvent, _window, cx| {
+                                            shell.toggle_sort_menu(cx);
+                                            cx.stop_propagation();
+                                        },
+                                    )),
                             ),
                     ),
             )
@@ -6372,12 +6900,11 @@ impl AppShell {
                             .text_size(px(12.0))
                             .text_color(theme::text_color())
                             .child(SharedString::from(crate::ui_text::sidebar_new_note()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, window, cx| {
                                     shell.create_note(None, window, cx);
-                                }),
-                            ),
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -6391,12 +6918,11 @@ impl AppShell {
                             .text_size(px(12.0))
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(crate::ui_text::sidebar_new_folder()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, _window, cx| {
                                     shell.create_folder(None, cx);
-                                }),
-                            ),
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -6411,12 +6937,11 @@ impl AppShell {
                             .text_size(px(12.0))
                             .text_color(theme::status_bar_text())
                             .child(SharedString::from(crate::ui_text::sidebar_new_base()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, window, cx| {
                                     shell.create_base_note(window, cx);
-                                }),
-                            ),
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -6433,12 +6958,11 @@ impl AppShell {
                             } else {
                                 crate::ui_text::sidebar_export()
                             }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, _window, cx| {
                                     shell.export_all(cx);
-                                }),
-                            ),
+                                },
+                            )),
                     ),
             )
             .child(
@@ -6601,42 +7125,42 @@ impl AppShell {
                         .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                                // 命中菜单项 → 执行动作（不依赖元素级 hover 命中链）
-                                let panel = Size {
-                                    width: px(MENU_WIDTH),
-                                    height: px(shell
-                                        .menu
-                                        .as_ref()
-                                        .map_or(0.0, |menu| menu_height(menu.is_folder))),
-                                };
-                                let hit = shell.menu.as_ref().and_then(|menu| {
-                                    let origin = clamp_menu_position(
-                                        menu.position,
-                                        window.bounds().size,
-                                        panel,
-                                    );
-                                    menu_hit(event.position, origin, menu.is_folder)
-                                        .map(|action| (action, menu.node_id.clone()))
-                                });
-                                if let Some((action, node_id)) = hit {
-                                    shell.run_menu_action(action, node_id, window, cx);
-                                    return;
-                                }
-                                // 刚打开的那一下（<100ms）不当作"点外部"，避免"开了立刻被关"。
-                                let elapsed = shell
-                                    .menu_opened_at
-                                    .map_or(std::time::Duration::MAX, |opened| opened.elapsed());
-                                if overlay_click_closes(elapsed) {
-                                    shell.close_menu("遮罩点击", window, cx);
-                                } else {
-                                    trace_menu!(
-                                        "[menghunote] 遮罩点击过快（{:.1}ms），忽略",
-                                        elapsed.as_secs_f64() * 1000.0
-                                    );
-                                }
+                            cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
                             }),
-                        ),
+                        )
+                        .on_click(cx.listener(|shell, event: &gpui::ClickEvent, window, cx| {
+                            // 命中菜单项 → 执行动作（不依赖元素级 hover 命中链）
+                            let panel = Size {
+                                width: px(MENU_WIDTH),
+                                height: px(shell
+                                    .menu
+                                    .as_ref()
+                                    .map_or(0.0, |menu| menu_height(menu.is_folder))),
+                            };
+                            let hit = shell.menu.as_ref().and_then(|menu| {
+                                let origin =
+                                    clamp_menu_position(menu.position, window.bounds().size, panel);
+                                menu_hit(event.position(), origin, menu.is_folder)
+                                    .map(|action| (action, menu.node_id.clone()))
+                            });
+                            if let Some((action, node_id)) = hit {
+                                shell.run_menu_action(action, node_id, window, cx);
+                                return;
+                            }
+                            // 刚打开的那一下（<100ms）不当作"点外部"，避免"开了立刻被关"。
+                            let elapsed = shell
+                                .menu_opened_at
+                                .map_or(std::time::Duration::MAX, |opened| opened.elapsed());
+                            if overlay_click_closes(elapsed) {
+                                shell.close_menu("遮罩点击", window, cx);
+                            } else {
+                                trace_menu!(
+                                    "[menghunote] 遮罩点击过快（{:.1}ms），忽略",
+                                    elapsed.as_secs_f64() * 1000.0
+                                );
+                            }
+                        })),
                 )
                 .child(
                     div()
@@ -7095,13 +7619,12 @@ impl AppShell {
                         "局部".to_owned(),
                         scope.is_local(),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                    .on_click(cx.listener(
+                        |shell, _event: &ClickEvent, _window, cx| {
                             shell.graph_set_scope(true, cx);
                             cx.stop_propagation();
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .child(
                     graph_chip(
@@ -7109,13 +7632,12 @@ impl AppShell {
                         "全库".to_owned(),
                         !scope.is_local(),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                    .on_click(cx.listener(
+                        |shell, _event: &ClickEvent, _window, cx| {
                             shell.graph_set_scope(false, cx);
                             cx.stop_propagation();
-                        }),
-                    ),
+                        },
+                    )),
                 ),
         );
         // 深度 1–3（只在局部图下显示；全库图没有"深度"概念）。
@@ -7133,13 +7655,12 @@ impl AppShell {
                         depth.to_string(),
                         scope.clamped_depth() == depth,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _event: &MouseDownEvent, _window, cx| {
+                    .on_click(cx.listener(
+                        move |shell, _event: &ClickEvent, _window, cx| {
                             shell.graph_set_depth(depth, cx);
                             cx.stop_propagation();
-                        }),
-                    ),
+                        },
+                    )),
                 );
             }
             header = header.child(depth_group);
@@ -7168,20 +7689,22 @@ impl AppShell {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(graph_button("graph-reset", "复位", false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
-                            shell.graph_reset(cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(graph_button("graph-close", "关闭", true).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &MouseDownEvent, window, cx| {
-                            shell.close_graph(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )),
+                    .child(
+                        graph_button("graph-reset", "复位", false).on_click(cx.listener(
+                            |shell, _event: &ClickEvent, _window, cx| {
+                                shell.graph_reset(cx);
+                                cx.stop_propagation();
+                            },
+                        )),
+                    )
+                    .child(
+                        graph_button("graph-close", "关闭", true).on_click(cx.listener(
+                            |shell, _event: &ClickEvent, window, cx| {
+                                shell.close_graph(window, cx);
+                                cx.stop_propagation();
+                            },
+                        )),
+                    ),
             );
 
         // ---- 过滤条：文件夹 / 标签 / 未解析 / 方向 ----
@@ -7227,26 +7750,23 @@ impl AppShell {
                     "全部".to_owned(),
                     options.folder.is_none(),
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                .on_click(cx.listener(
+                    |shell, _event: &ClickEvent, _window, cx| {
                         shell.graph_set_folder(None, cx);
                         cx.stop_propagation();
-                    }),
-                ),
+                    },
+                )),
             );
         for (index, folder) in folders.iter().take(MAX_FOLDER_CHIPS).enumerate() {
             let selected = options.folder.as_deref() == Some(folder.as_str());
             let value = folder.clone();
             filter_bar = filter_bar.child(
-                graph_chip(format!("graph-folder-{index}"), folder.clone(), selected)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _event: &MouseDownEvent, _window, cx| {
-                            shell.graph_set_folder(Some(value.clone()), cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                graph_chip(format!("graph-folder-{index}"), folder.clone(), selected).on_click(
+                    cx.listener(move |shell, _event: &ClickEvent, _window, cx| {
+                        shell.graph_set_folder(Some(value.clone()), cx);
+                        cx.stop_propagation();
+                    }),
+                ),
             );
         }
         if folders.len() > MAX_FOLDER_CHIPS {
@@ -7293,21 +7813,19 @@ impl AppShell {
                     "全部".to_owned(),
                     options.tag.is_none(),
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                .on_click(cx.listener(
+                    |shell, _event: &ClickEvent, _window, cx| {
                         shell.graph_set_tag(None, cx);
                         cx.stop_propagation();
-                    }),
-                ),
+                    },
+                )),
             );
             for (index, tag) in tags.iter().take(MAX_TAG_CHIPS).enumerate() {
                 let selected = options.tag.as_deref() == Some(tag.as_str());
                 let value = tag.clone();
                 filter_bar = filter_bar.child(
-                    graph_chip(format!("graph-tag-{index}"), tag.clone(), selected).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _event: &MouseDownEvent, _window, cx| {
+                    graph_chip(format!("graph-tag-{index}"), tag.clone(), selected).on_click(
+                        cx.listener(move |shell, _event: &ClickEvent, _window, cx| {
                             shell.graph_set_tag(Some(value.clone()), cx);
                             cx.stop_propagation();
                         }),
@@ -7329,13 +7847,12 @@ impl AppShell {
                     "未解析".to_owned(),
                     options.show_unresolved,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                .on_click(cx.listener(
+                    |shell, _event: &ClickEvent, _window, cx| {
                         shell.graph_toggle_unresolved(cx);
                         cx.stop_propagation();
-                    }),
-                ),
+                    },
+                )),
             )
             .child(
                 graph_chip(
@@ -7343,13 +7860,12 @@ impl AppShell {
                     "方向".to_owned(),
                     options.show_arrows,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                .on_click(cx.listener(
+                    |shell, _event: &ClickEvent, _window, cx| {
                         shell.graph_toggle_arrows(cx);
                         cx.stop_propagation();
-                    }),
-                ),
+                    },
+                )),
             );
 
         let empty_state = div()
@@ -7446,9 +7962,8 @@ impl AppShell {
                         .text_color(theme::text_color())
                         .hover(|style| style.bg(theme::sidebar_selected_bg()))
                         .child(SharedString::from(crate::ui_text::drawing_save()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                        .on_click(
+                            cx.listener(|shell, _event: &gpui::ClickEvent, _window, cx| {
                                 if let Some(overlay) = shell.drawing.clone() {
                                     shell.save_drawing_overlay(overlay, cx);
                                 }
@@ -7468,9 +7983,8 @@ impl AppShell {
                         .text_color(theme::status_bar_text())
                         .hover(|style| style.bg(theme::sidebar_selected_bg()))
                         .child(SharedString::from(crate::ui_text::drawing_close()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                        .on_click(
+                            cx.listener(|shell, _event: &gpui::ClickEvent, _window, cx| {
                                 shell.close_drawing_overlay(cx);
                             }),
                         ),
@@ -7495,9 +8009,8 @@ impl AppShell {
                     .child(SharedString::from(crate::ui_text::status_backlinks(
                         self.backlinks.len(),
                     )))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                    .on_click(
+                        cx.listener(|shell, _event: &gpui::ClickEvent, _window, cx| {
                             shell.refresh_backlinks();
                             shell.backlinks_open = !shell.backlinks_open;
                             cx.notify();
@@ -7527,18 +8040,15 @@ impl AppShell {
                         } else {
                             crate::ui_text::status_sync(&line)
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _event: &gpui::MouseDownEvent, window, cx| {
-                                if shell.settings_host_managed {
-                                    // 生产 Main：宿主（AppRoot）统一打开设置页的「同步」分类，
-                                    // 不再打开 AppShell 的组合设置页（避免同步与外观/语言/模板混排）。
-                                    cx.emit(AppShellEvent::OpenSyncSettings);
-                                } else {
-                                    shell.open_settings(window, cx);
-                                }
-                            }),
-                        ),
+                        .on_click(cx.listener(|shell, _event: &gpui::ClickEvent, window, cx| {
+                            if shell.settings_host_managed {
+                                // 生产 Main：宿主（AppRoot）统一打开设置页的「同步」分类，
+                                // 不再打开 AppShell 的组合设置页（避免同步与外观/语言/模板混排）。
+                                cx.emit(AppShellEvent::OpenSyncSettings);
+                            } else {
+                                shell.open_settings(window, cx);
+                            }
+                        })),
                 )
             });
         }
@@ -7611,13 +8121,12 @@ impl AppShell {
                             .text_color(theme::text_color())
                             .cursor_pointer()
                             .child(SharedString::from(if open { "收起" } else { "展开" }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, _window, cx| {
                                     shell.toggle_management(cx);
                                     cx.stop_propagation();
-                                }),
-                            ),
+                                },
+                            )),
                     ),
             )
             .when(open, |this| this.child(div().w_full().child(panel)))
@@ -7696,12 +8205,11 @@ impl AppShell {
                             .rounded_sm()
                             .hover(|style| style.bg(theme::sidebar_selected_bg()))
                             .child(SharedString::from(crate::ui_text::settings_close()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                            .on_click(cx.listener(
+                                |shell, _event: &gpui::ClickEvent, _window, cx| {
                                     shell.close_settings(cx);
-                                }),
-                            ),
+                                },
+                            )),
                     ),
             )
             .child(div().p_2().child(panel))
@@ -7751,7 +8259,12 @@ impl AppShell {
                 .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.listener(|_x, _event: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(
+                    cx.listener(|shell, _event: &gpui::ClickEvent, _window, cx| {
                         shell.close_settings(cx);
                     }),
                 )
@@ -7809,13 +8322,10 @@ impl AppShell {
                 button = button
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _event: &MouseDownEvent, _window, cx| {
-                            shell.navigate_history(delta, cx);
-                            cx.stop_propagation();
-                        }),
-                    );
+                    .on_click(cx.listener(move |shell, _event: &ClickEvent, _window, cx| {
+                        shell.navigate_history(delta, cx);
+                        cx.stop_propagation();
+                    }));
             }
             button
         };
@@ -7843,13 +8353,10 @@ impl AppShell {
                 .text_color(theme::text_color())
                 .cursor_text()
                 .child(SharedString::from(title))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, event: &MouseDownEvent, window, cx| {
-                        shell.begin_title_edit(event.position, window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
+                .on_click(cx.listener(|shell, event: &ClickEvent, window, cx| {
+                    shell.begin_title_edit(event.position(), window, cx);
+                    cx.stop_propagation();
+                }))
                 .into_any_element()
         };
         Some(
@@ -11083,6 +11590,180 @@ fn plan_frontmatter_set(
     }
     let at = source[..frontmatter.closing_start].chars().count();
     Some((at, 0, format!("{key}: {value_yaml}\n")))
+}
+
+/// 创建嵌入用的 BaseDocument（错误配置也返回可渲染的文档，由 BaseView 画错误条）。
+fn embedded_base_document(
+    source: String,
+    notes: menghunote_bases_query::NotesView,
+    view_index: usize,
+) -> BaseDocument {
+    BaseDocument::load(
+        source,
+        notes,
+        None,
+        0,
+        view_index,
+        &SystemClock,
+        &mut fresh_rng(BASE_TABLE_RNG_SEED),
+    )
+}
+
+/// 空行源 + 无法解析的配置：用于「找不到目标 .base」等错误的可渲染占位。
+fn embedded_base_error_document() -> BaseDocument {
+    embedded_base_document(
+        "views: [".to_owned(),
+        menghunote_bases_query::NotesView::from_raw(Vec::new()),
+        0,
+    )
+}
+
+/// 正文里 `![[X.base]]`：按标题/文件名找 `.base` 笔记，创建完整可交互的 BaseView。
+fn ensure_embedded_base_file(
+    shell: &mut AppShell,
+    target: &str,
+    line: usize,
+    cx: &mut Context<AppShell>,
+) {
+    if shell.embedded_bases.contains_key(target) {
+        if let Some(editor) = shell.active_editor_view() {
+            let view = shell.embedded_bases[target].view.clone();
+            editor.update(cx, |view_editor, cx| {
+                view_editor.set_embedded_base(target, line, view, cx)
+            });
+        }
+        return;
+    }
+    let keys = base_embed_lookup_keys(target);
+    let found = shell.tree.iter().find_map(|entry| {
+        let body_doc_id = entry.body_doc_id.clone()?;
+        let note_id = entry.note_id.clone()?;
+        (entry.is_note()
+            && entry.title.to_ascii_lowercase().ends_with(".base")
+            && keys.contains(&entry.title))
+        .then_some((note_id, body_doc_id))
+    });
+    let Some((note_id, body_doc_id)) = found else {
+        shell.notice = Some(format!("找不到「{target}」对应的 .base 笔记"));
+        let view = cx.new(|cx| {
+            let mut view = BaseView::new(embedded_base_error_document(), cx);
+            view.set_embedded(true, cx);
+            view
+        });
+        let key = target.to_owned();
+        let event_key = key.clone();
+        let events = cx.subscribe(&view, move |shell, _view, event: &BaseEvent, cx| {
+            shell.on_embedded_base_event(event_key.clone(), event.clone(), cx);
+        });
+        shell.embedded_bases.insert(
+            key.clone(),
+            EmbeddedBaseEntry {
+                view: view.clone(),
+                target: EmbeddedBaseTarget::Inline,
+                source: String::new(),
+                _events: events,
+            },
+        );
+        if let Some(editor) = shell.active_editor_view() {
+            editor.update(cx, |editor, cx| {
+                editor.set_embedded_base(&key, line, view, cx)
+            });
+        }
+        return;
+    };
+    let (doc, _) = match load_body_doc(&shell.vault, &body_doc_id, shell.peer_id, None) {
+        Ok(value) => value,
+        Err(error) => {
+            shell.notice = Some(format!("读取「{target}」失败：{error}"));
+            return;
+        }
+    };
+    let source = doc.text();
+    let notes = match load_notes_view(&shell.vault) {
+        Ok(notes) => notes,
+        Err(error) => {
+            shell.notice = Some(format!("读取行源失败：{error}"));
+            return;
+        }
+    };
+    let document = embedded_base_document(source.clone(), notes, 0);
+    let view = cx.new(|cx| {
+        let mut view = BaseView::new(document, cx);
+        view.set_embedded(true, cx);
+        view
+    });
+    let key = target.to_owned();
+    let event_key = key.clone();
+    let events = cx.subscribe(&view, move |shell, _view, event: &BaseEvent, cx| {
+        shell.on_embedded_base_event(event_key.clone(), event.clone(), cx);
+    });
+    shell.embedded_bases.insert(
+        key.clone(),
+        EmbeddedBaseEntry {
+            view: view.clone(),
+            target: EmbeddedBaseTarget::File {
+                note_id,
+                body_doc_id,
+            },
+            source,
+            _events: events,
+        },
+    );
+    if let Some(editor) = shell.active_editor_view() {
+        editor.update(cx, |editor, cx| {
+            editor.set_embedded_base(&key, line, view, cx)
+        });
+    }
+}
+
+/// 正文里 fenced ```base：按内联 YAML 创建完整可交互的 BaseView。
+fn ensure_embedded_base_inline(
+    shell: &mut AppShell,
+    source: &str,
+    line: usize,
+    cx: &mut Context<AppShell>,
+) {
+    if shell.embedded_bases.contains_key(source) {
+        if let Some(editor) = shell.active_editor_view() {
+            let view = shell.embedded_bases[source].view.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_embedded_base(source, line, view, cx)
+            });
+        }
+        return;
+    }
+    let notes = match load_notes_view(&shell.vault) {
+        Ok(notes) => notes,
+        Err(error) => {
+            shell.notice = Some(format!("读取行源失败：{error}"));
+            return;
+        }
+    };
+    let document = embedded_base_document(source.to_owned(), notes, 0);
+    let view = cx.new(|cx| {
+        let mut view = BaseView::new(document, cx);
+        view.set_embedded(true, cx);
+        view
+    });
+    let key = source.to_owned();
+    let event_key = key.clone();
+    let events = cx.subscribe(&view, move |shell, _view, event: &BaseEvent, cx| {
+        shell.on_embedded_base_event(event_key.clone(), event.clone(), cx);
+    });
+    shell.embedded_bases.insert(
+        key.clone(),
+        EmbeddedBaseEntry {
+            view: view.clone(),
+            target: EmbeddedBaseTarget::Inline,
+            source: source.to_owned(),
+            _events: events,
+        },
+    );
+    if let Some(editor) = shell.active_editor_view() {
+        editor.update(cx, |editor, cx| {
+            editor.set_embedded_base(&key, line, view, cx)
+        });
+    }
 }
 
 fn load_notes_view(vault: &Vault) -> Result<menghunote_bases_query::NotesView, StorageError> {

@@ -531,6 +531,37 @@ impl FencedMermaidBlock {
     }
 }
 
+/// 一个 fenced `base` 块（普通笔记里内嵌的数据库配置）。
+///
+/// 语法：以 `base` 为 info string 的 fenced 块，围栏之间是 YAML 配置
+/// （例如 `views:` 列表）。
+///
+/// 与 Mermaid 块同一套整块判定：普通段落上下文、整块 fenced；`content` 是围栏之间
+/// 的 YAML 源码。`block = false` 时（引用/列表/缩进里）继续按普通代码块显示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedBaseBlock {
+    /// 整块源码区间（开围栏行行首 .. 闭围栏行内容终点；不含末尾换行）。
+    pub span: Span,
+    /// 围栏之间的内容区间（不含开/闭围栏行）。
+    pub content: Span,
+    /// 开围栏源码行号（0 起）。
+    pub first_line: usize,
+    /// 闭围栏源码行号（0 起，含）。
+    pub last_line: usize,
+    /// info string（去掉首尾空白；本类型只出现在精确等于 `base` 时）。
+    pub info: String,
+    /// 是否可投影成 Object Block。
+    pub block: bool,
+}
+
+impl FencedBaseBlock {
+    /// 是否整块、普通段落上下文里的 fenced base（可投影成 Object Block）。
+    #[must_use]
+    pub const fn is_block(&self) -> bool {
+        self.block
+    }
+}
+
 /// 一个代码块（fenced / indented）的**读取用**源码元数据。
 ///
 /// 只记录“源码里这一段是代码块、语言是什么、内容在哪”，**不产生任何新文本**，
@@ -610,12 +641,13 @@ pub struct ImageSpan {
     pub dest: String,
 }
 
-/// 一整个**内嵌画布笔记**的源码元数据（ADR 0025 后续切片）。
+/// 一整个**内嵌笔记**的源码元数据（画布 `.excalidraw` / 数据库 `.base`）。
 ///
 /// 普通 Markdown 笔记里写一行
 ///
 /// ```md
 /// ![[流程图.excalidraw]]
+/// ![[书单.base]]
 /// ```
 ///
 /// 就得到一条本记录：整行源码投影成一个图片式 Object Block，预览图由 app 通过
@@ -626,19 +658,19 @@ pub struct ImageSpan {
 /// - [`Self::span`]：整行内容区间（行内容起点 .. 行内容终点），**不含**行尾
 ///   空白与换行；把它换成单行 Object 占位时，行尾换行仍留在正文里；
 /// - [`Self::target`]：`|` **之前**的源码区间（已去掉首尾空白），大小写不敏感地
-///   以 `.excalidraw` 结尾；目标原文从源码切片，不重新序列化；
+///   以 `.excalidraw` / `.base` 结尾（大小写不敏感）；目标原文从源码切片，不重新序列化；
 /// - [`Self::alias`]：`|` **之后**的源码区间（已去掉首尾空白）；`![[A|]]` 这类
 ///   空白别名与没有别名等价；
 /// - [`Self::line`]：源码行号（0 起）；
 /// - [`Self::block`]：是否可投影成 Object Block（当前解析器只收录整行独占的行，
 ///   因此恒为 `true`；保留字段与其它 Object 块保持一致，便于将来扩展）；
-/// - 不满足整行独占 / 普通段落 / 非空 `.excalidraw` 目标时**不产生记录**：该行
+/// - 不满足整行独占 / 普通段落 / 非空 `.excalidraw` 或 `.base` 目标时**不产生记录**：该行
 ///   继续按普通文本显示，绝不吞掉半行内容（与图片 `block` 判定同一策略）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawingSpan {
     /// 整行内容区间（不含行尾空白与换行）。
     pub span: Span,
-    /// 目标笔记区间（`|` 前，已去首尾空白；大小写不敏感地以 `.excalidraw` 结尾）。
+    /// 目标笔记区间（`|` 前，已去首尾空白；大小写不敏感地以 `.excalidraw` / `.base` 结尾）。
     pub target: Span,
     /// 可选别名的源码区间（`|` 后，已去首尾空白）。
     pub alias: Option<Span>,
@@ -693,6 +725,8 @@ pub struct ParsedMarkdown {
     /// 内部行内构造一律不投影。引用前缀里的围栏不产生本类型（见
     /// [`FencedMermaidBlock`] 的说明）。
     pub mermaid_blocks: Vec<FencedMermaidBlock>,
+    /// fenced `base` 块（按 `span` 起点排序）。
+    pub base_blocks: Vec<FencedBaseBlock>,
     /// 全部代码块（fenced / indented；按 `span` 起点排序）。
     ///
     /// 与 [`Self::mermaid_blocks`] 不同，这里**不筛语言**：mermaid 块也在。给 app
@@ -852,6 +886,8 @@ struct Builder<'a> {
     tables: Vec<TableBlock>,
     /// 解析出的 fenced `mermaid` 块（`block` 在 finish 阶段按行语义计算）。
     mermaid_blocks: Vec<FencedMermaidBlock>,
+    /// 解析出的 fenced `base` 块（`block` 在 finish 阶段按行语义计算）。
+    base_blocks: Vec<FencedBaseBlock>,
     /// 解析出的全部代码块（性质见 [`CodeBlockSpan`]；mermaid 也在内）。
     code_blocks: Vec<CodeBlockSpan>,
     html_stack: Vec<Span>,
@@ -887,6 +923,7 @@ impl<'a> Builder<'a> {
             table_cell_start: None,
             tables: Vec::new(),
             mermaid_blocks: Vec::new(),
+            base_blocks: Vec::new(),
             code_blocks: Vec::new(),
             html_stack: Vec::new(),
             constructs: Vec::new(),
@@ -1521,6 +1558,16 @@ impl<'a> Builder<'a> {
                 block: false,
             });
         }
+        if is_base_info(&frame.info) {
+            self.base_blocks.push(FencedBaseBlock {
+                span: construct.span,
+                content: construct.content,
+                first_line: first,
+                last_line: last,
+                info: frame.info.trim().to_owned(),
+                block: false,
+            });
+        }
         self.constructs.push(construct);
     }
 
@@ -1711,6 +1758,7 @@ impl<'a> Builder<'a> {
             mut tables,
             table_spans,
             mut mermaid_blocks,
+            mut base_blocks,
             mut code_blocks,
             html_spans,
             rule_lines,
@@ -1785,7 +1833,17 @@ impl<'a> Builder<'a> {
         }
         mermaid_blocks.sort_by_key(|block| (block.span.start, block.span.end));
         mermaid_blocks.dedup();
+        for block in &mut base_blocks {
+            block.block = base_block_is_object(&line_infos, block);
+        }
+        base_blocks.sort_by_key(|block| (block.span.start, block.span.end));
+        base_blocks.dedup();
         let object_mermaid_spans: Vec<Span> = mermaid_blocks
+            .iter()
+            .filter(|block| block.block)
+            .map(|block| block.span)
+            .collect();
+        let object_base_spans: Vec<Span> = base_blocks
             .iter()
             .filter(|block| block.block)
             .map(|block| block.span)
@@ -1795,7 +1853,8 @@ impl<'a> Builder<'a> {
         let mut all = constructs;
         all.retain(|construct| {
             !(construct.kind == ConstructKind::FencedCode
-                && object_mermaid_spans.contains(&construct.span))
+                && (object_mermaid_spans.contains(&construct.span)
+                    || object_base_spans.contains(&construct.span)))
         });
         for item in &items {
             if item.marker.is_empty() {
@@ -1895,6 +1954,7 @@ impl<'a> Builder<'a> {
             links,
             wiki_links,
             mermaid_blocks,
+            base_blocks,
             code_blocks,
             constructs: all,
             code_spans,
@@ -2208,22 +2268,28 @@ fn scan_list_marker(source: &str, start: usize, end: usize) -> Option<MarkerScan
 /// 只接受**去掉首尾空白后精确等于 `mermaid`**（小写）：Mermaid CLI / GitHub /
 /// Obsidian 的 fenced mermaid 都是这个写法。`Mermaid`、`mermaid title="x"` 等
 /// 变体不识别（保守：不猜用户意图，按普通代码块处理）。
+fn is_base_info(info: &str) -> bool {
+    info.trim().eq_ignore_ascii_case("base")
+}
+
 fn is_mermaid_info(info: &str) -> bool {
     info.trim() == "mermaid"
 }
 
 /// fenced mermaid 是否可投影成 Object Block（普通段落上下文，见类型文档）。
-fn mermaid_block_is_object(line_infos: &[LineInfo], block: &FencedMermaidBlock) -> bool {
-    if block.last_line <= block.first_line {
+fn fenced_block_is_object(
+    line_infos: &[LineInfo],
+    first_line: usize,
+    last_line: usize,
+    opening_start: usize,
+    span_end: usize,
+) -> bool {
+    if last_line <= first_line {
         return false;
     }
-    let (Some(first), Some(last)) = (
-        line_infos.get(block.first_line),
-        line_infos.get(block.last_line),
-    ) else {
+    let (Some(first), Some(last)) = (line_infos.get(first_line), line_infos.get(last_line)) else {
         return false;
     };
-    // 开/闭围栏行都必须是围栏代码，且不在引用/列表项里。
     if first.kind != LineKind::FencedCode || last.kind != LineKind::FencedCode {
         return false;
     }
@@ -2233,11 +2299,31 @@ fn mermaid_block_is_object(line_infos: &[LineInfo], block: &FencedMermaidBlock) 
     if first.list.is_some() || last.list.is_some() {
         return false;
     }
-    // 行首缩进不投影（否则布局缩进与源码缩进会叠加）；块必须结束在闭围栏行内容终点。
-    block.opening.start == first.content.start && block.span.end == last.content.end
+    opening_start == first.content.start && span_end == last.content.end
 }
 
-/// 扫描整行独占的内嵌画布笔记 `![[目标.excalidraw]]`（ADR 0025 后续切片）。
+fn mermaid_block_is_object(line_infos: &[LineInfo], block: &FencedMermaidBlock) -> bool {
+    fenced_block_is_object(
+        line_infos,
+        block.first_line,
+        block.last_line,
+        block.opening.start,
+        block.span.end,
+    )
+}
+
+fn base_block_is_object(line_infos: &[LineInfo], block: &FencedBaseBlock) -> bool {
+    fenced_block_is_object(
+        line_infos,
+        block.first_line,
+        block.last_line,
+        block.span.start,
+        block.span.end,
+    )
+}
+
+/// 扫描整行独占的内嵌笔记 `![[目标.excalidraw]]` / `![[目标.base]]`
+/// （ADR 0025 后续切片 + Bases 嵌入）。
 ///
 /// # 判定（写死，测试钉住）
 ///
@@ -2245,16 +2331,16 @@ fn mermaid_block_is_object(line_infos: &[LineInfo], block: &FencedMermaidBlock) 
 ///    行首不允许缩进（与图片/表格/围栏一致：缩进留在源码里，该行按普通段落显示）；
 /// 2. **普通段落上下文**：该行是 [`LineKind::Paragraph`]，不是引用、不在列表项里，
 ///    也不在代码块/表格/未支持块（HTML）区间内；
-/// 3. **目标是画布笔记**：`|` 之前的 target 去首尾空白后非空，且**大小写不敏感**
-///    地以 `.excalidraw` 结尾；内层不允许再次出现 `[[` / `]]`（避免嵌套误判）；
+/// 3. **目标是可内嵌笔记**：`|` 之前的 target 去首尾空白后非空，且**大小写不敏感**
+///    地以 `.excalidraw` / `.base` 结尾；内层不允许再次出现 `[[` / `]]`（避免嵌套误判）；
 /// 4. **可选别名**：`|` 之后是别名（显示文本，去首尾空白）；空别名等价于没有别名。
 ///
 /// 任一条不满足就**不产生记录**：这一行继续按普通文本显示，绝不吞掉半行内容。
 /// `span` 只覆盖 trimmed 行内容（不含行尾空白/换行），因此 Object 占位不会吞掉
 /// 行尾换行；target/alias 区间同样已 trim，端点都在 UTF-8 char 边界上。
 fn scan_drawings(source: &str, line_infos: &[LineInfo], excluded: &[Span]) -> Vec<DrawingSpan> {
-    /// 画布笔记标题后缀（大小写不敏感；`is_drawing_title` 的解析侧副本）。
-    const DRAWING_SUFFIX: &[u8] = b".excalidraw";
+    /// 可内嵌笔记的后缀（大小写不敏感；画布 / 数据库）。
+    const EMBED_SUFFIXES: [&[u8]; 2] = [b".excalidraw", b".base"];
     let bytes = source.as_bytes();
     let mut drawings = Vec::new();
     for (line, info) in line_infos.iter().enumerate() {
@@ -2311,10 +2397,11 @@ fn scan_drawings(source: &str, line_infos: &[LineInfo], excluded: &[Span]) -> Ve
         let Some(target_text) = source.get(target.start..target.end) else {
             continue;
         };
-        if target_text.len() < DRAWING_SUFFIX.len()
-            || !target_text.as_bytes()[target_text.len() - DRAWING_SUFFIX.len()..]
-                .eq_ignore_ascii_case(DRAWING_SUFFIX)
-        {
+        if !EMBED_SUFFIXES.iter().any(|suffix| {
+            target_text.len() >= suffix.len()
+                && target_text.as_bytes()[target_text.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix)
+        }) {
             continue;
         }
         let alias = pipe.and_then(|pipe| {
@@ -2625,6 +2712,22 @@ mod drawing_tests {
     }
 
     #[test]
+    fn base_embeds_parse_like_drawings() {
+        let source = "前言\n\n![[书单.base]]\n\n后文\n";
+        let found = drawings(source);
+        assert_eq!(found.len(), 1, "整行独占的 base 嵌入必须解析");
+        assert_eq!(slice(source, found[0].target), "书单.base");
+        assert_eq!(found[0].line, 2);
+        assert!(found[0].alias.is_none());
+        for target in ["a.base", "a.BASE", "a.Base"] {
+            let source = format!("![[{target}]]\n");
+            assert_eq!(drawings(&source).len(), 1, "后缀大小写不敏感：{source:?}");
+        }
+        assert!(drawings("![[a.base.md]]\n").is_empty());
+        assert!(drawings("![[a.base]] 后\n").is_empty());
+    }
+
+    #[test]
     fn alias_is_recorded_and_target_is_before_pipe() {
         let source = "![[流程图.excalidraw|示意图]]\n";
         let found = drawings(source);
@@ -2814,6 +2917,20 @@ mod code_block_tests {
             parsed.mermaid_blocks[0].block,
             "整块 mermaid 仍投影成 Object"
         );
+    }
+
+    #[test]
+    fn fenced_base_blocks_are_recorded_as_objects() {
+        let source = "```base\nviews:\n  - type: table\n```\n";
+        let parsed = parse(source);
+        assert_eq!(parsed.base_blocks.len(), 1, "```base 必须被识别");
+        let block = &parsed.base_blocks[0];
+        assert!(block.block, "整块 base 投影成 Object");
+        assert_eq!(block.info, "base");
+        assert_eq!(slice(source, block.content), "views:\n  - type: table\n");
+        // 引用/列表里的 base 仍是普通代码块。
+        let quoted = parse("> ```base\n> views: []\n> ```\n");
+        assert!(quoted.base_blocks.iter().all(|block| !block.block));
     }
 
     #[test]

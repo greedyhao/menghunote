@@ -888,3 +888,36 @@ async fn value_editor_spans_the_row_instead_of_a_fixed_width_box(cx: &mut TestAp
     );
     close_shell(&host, cx);
 }
+
+/// 属性提交不能改变正文的滚动位置：整篇替换会先把 caret 放到文末、再放回正文
+/// 起点，两次 `ensure_caret_visible` 叠加会把用户已经滚下去的正文弹回顶部。
+#[gpui::test]
+async fn property_edit_keeps_the_body_scroll_position(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("property-scroll");
+    let mut text = String::from("---\ntype: 任务\nstatus: 进行中\n---\n");
+    for index in 0..120 {
+        text.push_str(&format!("第 {index} 行正文内容\n"));
+    }
+    seed_note(&vault, "长笔记", &text);
+    let (host, cx) = open_shell(cx, vault.clone());
+    let view = open_first_note(&host, cx);
+
+    // 模拟用户已经往下看了几行（属性面板仍可见）。
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.scroll_by(20.0, cx));
+    });
+    let before = cx.update(|_window, app| view.read(app).scroll_y());
+    assert!(before > 0.0, "测试前提：必须已经滚动");
+
+    click_selector(cx, "property-value-0");
+    cx.simulate_input("Done");
+    cx.run_until_parked();
+    click_editor(cx);
+
+    let after = cx.update(|_window, app| view.read(app).scroll_y());
+    assert_eq!(
+        after, before,
+        "属性提交后正文滚动位置必须保持不变（before={before}, after={after}）"
+    );
+    close_shell(&host, cx);
+}

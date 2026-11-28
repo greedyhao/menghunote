@@ -204,11 +204,17 @@ define_messages! {
         EDIT_SOURCE = "bases.edit_source";
         TABLE_VIEW = "bases.table_view";
         ADD_FILTER = "bases.add_filter";
+        ADD_FILTER_GROUP = "bases.add_filter_group";
         FILTERS_READ_ONLY = "bases.filters_read_only";
         ERROR_TITLE = "bases.error_title";
         WARNINGS_TITLE = "bases.warnings_title";
         EMPTY_NO_VIEWS = "bases.empty.no_views";
         EMPTY_KANBAN = "bases.empty.kanban";
+        EMPTY_KANBAN_NO_GROUPS = "bases.empty.kanban_no_groups";
+        KANBAN_ADD_GROUP_TITLE = "bases.kanban.add_group_title";
+        KANBAN_ADD_GROUP_HINT = "bases.kanban.add_group_hint";
+        KANBAN_CHOOSE_PROPERTY = "bases.kanban.choose_property";
+        KANBAN_NO_GROUPABLE = "bases.kanban.no_groupable";
         EMPTY_UNSUPPORTED = "bases.empty.unsupported";
         EMPTY_NO_ROWS = "bases.empty.no_rows";
         EMPTY_NO_SEARCH_MATCH = "bases.empty.no_search_match";
