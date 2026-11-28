@@ -74,6 +74,7 @@ pub mod rotation_slots;
 pub mod rotation_stage;
 pub mod slot;
 pub mod storage_view;
+pub mod trace;
 pub mod upload;
 pub mod wire;
 

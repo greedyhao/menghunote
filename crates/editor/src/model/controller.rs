@@ -79,6 +79,19 @@ use crate::model::table_edit;
 /// 本地编辑在 `EditRequest.origin` 里的标记（会话用于排除后台变更）。
 const LOCAL_ORIGIN: &str = "local";
 
+/// 一次列表缩进里单个 item 的平移计划（行号/位移都是**编辑前**的坐标）。
+#[derive(Debug, Clone, Copy)]
+struct ListShiftPlan {
+    /// 全局 item 下标（只用于缩进后的可解析性核对）。
+    item: usize,
+    /// 首行（含）。
+    first_line: usize,
+    /// 末行（含；含续行与子项）。
+    last_line: usize,
+    /// 正数 = 行首插入空格；负数 = 删除行首空白。
+    delta: i64,
+}
+
 /// 逐 grapheme 的移动方向。
 ///
 /// 这是**交互**概念：只在计算时使用，不进入任何持久化坐标（grapheme 不是
@@ -580,10 +593,14 @@ impl EditorController {
             .collect()
     }
 
-    /// 列表 Enter：同级新建 item；空项退出列表。返回 `None` 时调用方按普通换行处理。
+    /// 列表 Enter：同级新建 item；空项退到上一级 / 退出列表。返回 `None` 时调用方按普通换行处理。
     ///
     /// - 只在 item **首行**、caret 位于 marker 之后时接管；续行/子段落不猜测结构，
     ///   交回普通 `\n` 插入（S1 限制）；
+    /// - **空项**（内容为空，或任务项只剩未勾选/已勾选复选框与尾随空白）：
+    ///   - 嵌套层（`depth > 0`）→ 反缩进到父 item 的 marker 列（“去到上一级”）；
+    ///   - 顶级（`depth == 0`）→ 删掉整行列表标记（任务项连同 `[ ]`），留下空行；
+    ///   - 两种情况都**不再**无限续写空 item（复选框空项也是同一规则）；
     /// - 有非空选区时先按普通替换处理（不在这里猜结构）；
     /// - 编辑仍然走 [`Self::compose_edits`]：一次按键一个 `EditRequest`，
     ///   IME 组合期间由 `ensure_editable` 拒绝（app 必须先取消组合）。
@@ -611,13 +628,28 @@ impl EditorController {
             return Ok(None);
         }
         let source = text.as_str();
-        let empty = source
-            .get(item.content_start..line.content.end)
-            .is_some_and(|rest| rest.trim().is_empty());
+        let empty = list_item_content_is_empty(source, item, line);
+        if empty && item.depth > 0 {
+            // 空项在嵌套层：先反缩进到父级 marker 列（“去上一级”），而不是又建一个
+            // 空 item；继续回车会逐级上移，到顶级后再退出列表。
+            if let Some((first_line, last_line, delta)) =
+                self.list_shift_plan(item, list.item, true)
+            {
+                let edits = self.list_line_prefix_edits(source, first_line, last_line, delta)?;
+                if !edits.is_empty() {
+                    let selection =
+                        shift_selection_through_line_prefix_edits(self.selection, &edits);
+                    let request = self.compose_edits(edits)?;
+                    self.restore_clamped_selection(selection)?;
+                    return Ok(Some(request));
+                }
+            }
+        }
         let (start, end, replacement) = if empty {
-            // 空项退出：删除前导空白 + marker（保留引用前缀），光标落到行首内容区。
+            // 顶级空项退出列表：删除前导空白 + marker（任务项连同复选框/尾随空白，
+            // 保留引用前缀），光标落到行首内容区。
             let start = item.hidden_prefix.start;
-            let end = item.marker.end;
+            let end = line.content.end;
             (start, end, String::new())
         } else {
             let prefix = source
@@ -635,6 +667,338 @@ impl EditorController {
             replacement,
         };
         self.compose_edits(vec![edit]).map(Some)
+    }
+
+    /// Tab / Shift+Tab 是否该由编辑器接管：caret/选区落在**可缩进的列表项**上。
+    ///
+    /// app 用它决定是否 `prevent_default`：列表里按 Tab 不能落到平台默认行为，
+    /// 即使当前是首个 item（缩进本身是 no-op）也要吞掉这次按键。
+    ///
+    /// 代码块 / 缩进代码 / 表格 / HTML 行**不接管**（那些行里的 Tab 属于文本输入，
+    /// 不能把整个 item 平移）。
+    #[must_use]
+    pub fn list_tab_applies(&self) -> bool {
+        let text = self.mirror.to_string();
+        self.list_tab_items(&text)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 列表缩进 / 反缩进（Tab / Shift+Tab）。
+    ///
+    /// 契约（写死，测试钉住）：
+    ///
+    /// - **Tab**（`outdent = false`）：把 caret/选区覆盖的列表项整体缩进到**上一个
+    ///   同级 item 的内容列**（`- ` → 2 空格、`1. ` → 3 空格），从而成为它的子项；
+    ///   首个同级 item 没有可挂靠的父项 → `Ok(None)`（不产生请求）；
+    /// - **Shift+Tab**（`outdent = true`）：整体反缩进到**父 item 的 marker 列**；
+    ///   顶级 item 已经是最高层 → `Ok(None)`（退出列表请用空项上的 Enter）；
+    /// - 缩进作用于 item 的**整段源码行**（首行 + 续行 + 子项），子树的相对层级
+    ///   逐字节保持；空白行不加/不减前导空白；
+    /// - 一次按键**只产生一个** `EditRequest`（多行编辑按行首插入/删除，排序不重叠），
+    ///   由会话默认撤销组进 undo；caret/选区按行首位移映射（不跳走）；
+    /// - 代码块 / 表格 / HTML 行不接管（返回 `None`，交回平台默认）；
+    /// - IME 组合中由 [`Self::ensure_editable`] 拒绝。
+    pub fn list_indent(&mut self, outdent: bool) -> Result<Option<EditRequest>, EditorError> {
+        self.ensure_editable()?;
+        self.ensure_no_cell_edit()?;
+        let text = self.mirror.to_string();
+        let items = self.list_tab_items(&text)?;
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let mut plans = self.list_shift_plans(&items, outdent);
+        if !outdent {
+            plans = self.drop_unparseable_indent_plans(&text, plans)?;
+        }
+        let edits = self.list_shift_edits(&text, &plans)?;
+        if edits.is_empty() {
+            return Ok(None);
+        }
+        let selection = shift_selection_through_line_prefix_edits(self.selection, &edits);
+        let request = self.compose_edits(edits)?;
+        self.restore_clamped_selection(selection)?;
+        Ok(Some(request))
+    }
+
+    /// caret/选区覆盖的**最外层**列表项（Tab 的作用对象；按文档顺序）。
+    ///
+    /// 选区只覆盖 item 的续行时也作用到该 item（与 caret 落在续行一致）。
+    fn list_tab_items(&self, text: &str) -> Result<Vec<usize>, EditorError> {
+        let lines = self.markdown.line_infos();
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let selection = self.selection;
+        let start_byte = selection.start().to_source_byte(text)?.get();
+        let end_byte = selection.end().to_source_byte(text)?.get();
+        let start_line = line_index_at_byte(text, start_byte);
+        if start_line >= lines.len() {
+            return Ok(Vec::new());
+        }
+        let mut end_line = line_index_at_byte(text, end_byte);
+        // 选区终点正好在行首（上一个字符是换行）时，那一行并没有被选中。
+        if end_byte > start_byte
+            && end_byte > 0
+            && text.as_bytes().get(end_byte - 1) == Some(&b'\n')
+        {
+            end_line = end_line.saturating_sub(1);
+        }
+        let end_line = end_line.max(start_line).min(lines.len() - 1);
+
+        let mut items = Vec::new();
+        for line_index in start_line..=end_line {
+            let Some(info) = lines.get(line_index) else {
+                continue;
+            };
+            let Some(list) = info.list.as_ref() else {
+                continue;
+            };
+            if !matches!(
+                info.kind,
+                menghunote_markdown::LineKind::Paragraph
+                    | menghunote_markdown::LineKind::ListItem
+                    | menghunote_markdown::LineKind::BlockQuote
+                    | menghunote_markdown::LineKind::Heading(_)
+            ) {
+                continue;
+            }
+            items.push(list.item);
+        }
+        items.sort_unstable();
+        items.dedup();
+
+        // 只保留最外层：祖先 item 的整段行已经覆盖子项，重复平移会翻倍。
+        let all = self.markdown.list_items();
+        let top = items
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let Some(item) = all.get(index) else {
+                    return false;
+                };
+                !items.iter().any(|&other| {
+                    other != index
+                        && all.get(other).is_some_and(|candidate| {
+                            candidate.depth < item.depth
+                                && candidate.span.contains(item.marker.start)
+                        })
+                })
+            })
+            .collect();
+        Ok(top)
+    }
+
+    /// 把 caret/选区覆盖的 item 变成平移计划（按文档顺序）。
+    fn list_shift_plans(&self, items: &[usize], outdent: bool) -> Vec<ListShiftPlan> {
+        let all = self.markdown.list_items();
+        let mut plans = Vec::new();
+        for &index in items {
+            let Some(item) = all.get(index) else {
+                continue;
+            };
+            let Some((first_line, last_line, delta)) = self.list_shift_plan(item, index, outdent)
+            else {
+                continue;
+            };
+            plans.push(ListShiftPlan {
+                item: index,
+                first_line,
+                last_line,
+                delta,
+            });
+        }
+        plans
+    }
+
+    /// 单个列表项的平移计划：`(首行, 末行, 行首位移)`；`None` = 该方向没有可去层级。
+    fn list_shift_plan(
+        &self,
+        item: &menghunote_markdown::ListItem,
+        index: usize,
+        outdent: bool,
+    ) -> Option<(usize, usize, i64)> {
+        let all = self.markdown.list_items();
+        let current = item.hidden_prefix.len();
+        if outdent {
+            if item.depth == 0 {
+                return None;
+            }
+            let parent = all[..index].iter().rposition(|candidate| {
+                candidate.depth + 1 == item.depth && candidate.span.contains(item.marker.start)
+            })?;
+            let target = all[parent].hidden_prefix.len();
+            if target >= current {
+                return None;
+            }
+            Some((
+                item.first_line,
+                item.last_line,
+                -i64::try_from(current - target).ok()?,
+            ))
+        } else {
+            let list = self.markdown.lists().get(item.list_index)?;
+            let position = list
+                .items
+                .iter()
+                .position(|&candidate| candidate == index)?;
+            if position == 0 {
+                return None;
+            }
+            let previous = all.get(list.items[position - 1])?;
+            let target = previous.content_indent;
+            if target <= current {
+                return None;
+            }
+            Some((
+                item.first_line,
+                item.last_line,
+                i64::try_from(target - current).ok()?,
+            ))
+        }
+    }
+
+    /// 把计划变成行首插入/删除编辑（按行起点升序、互不重叠）。
+    fn list_shift_edits(
+        &self,
+        text: &str,
+        plans: &[ListShiftPlan],
+    ) -> Result<Vec<ScalarEdit>, EditorError> {
+        let mut edits = Vec::new();
+        for plan in plans {
+            edits.extend(self.list_line_prefix_edits(
+                text,
+                plan.first_line,
+                plan.last_line,
+                plan.delta,
+            )?);
+        }
+        Ok(edits)
+    }
+
+    /// 缩进后核对：每条计划命中的行必须**仍是**目标层级的 item 起点。
+    ///
+    /// CommonMark 规定“空列表项不能打断段落”：把空普通项缩进成上一项的首个子项时，
+    /// `- a\n  - ` 会被解析成上一项的续行文本，item 直接消失。这类计划必须跳过
+    /// （Tab 在“上一项还没有子项 + 当前 item 为空”时表现为 no-op），绝不把正文变成
+    /// 看不出层级的残留字符。任务项（`[ ]`）与有内容的项天然能打断段落，不需要
+    /// 额外处理；只有计划里出现空普通项时才做一次候选解析。
+    fn drop_unparseable_indent_plans(
+        &self,
+        text: &str,
+        plans: Vec<ListShiftPlan>,
+    ) -> Result<Vec<ListShiftPlan>, EditorError> {
+        let lines = self.markdown.line_infos();
+        let all = self.markdown.list_items();
+        let needs_guard = plans.iter().any(|plan| {
+            all.get(plan.item).is_some_and(|item| {
+                item.task_marker.is_none()
+                    && lines
+                        .get(item.first_line)
+                        .is_some_and(|line| list_item_content_is_empty(text, item, line))
+            })
+        });
+        if !needs_guard {
+            return Ok(plans);
+        }
+        let mut plans = plans;
+        loop {
+            let edits = self.list_shift_edits(text, &plans)?;
+            if edits.is_empty() {
+                return Ok(Vec::new());
+            }
+            let candidate = apply_line_prefix_edits(text, &edits);
+            let doc = MarkdownDocument::parse(&candidate).map_err(EditorError::Markdown)?;
+            let candidate_lines = doc.line_infos();
+            let candidate_items = doc.list_items();
+            let mut failed = Vec::new();
+            for (plan_index, plan) in plans.iter().enumerate() {
+                let Some(old) = all.get(plan.item) else {
+                    failed.push(plan_index);
+                    continue;
+                };
+                let ok = candidate_lines
+                    .get(plan.first_line)
+                    .and_then(|line| line.list.as_ref())
+                    .is_some_and(|list| {
+                        list.is_item_start
+                            && candidate_items
+                                .get(list.item)
+                                .is_some_and(|item| item.depth == old.depth + 1)
+                    });
+                if !ok {
+                    failed.push(plan_index);
+                }
+            }
+            if failed.is_empty() {
+                return Ok(plans);
+            }
+            for index in failed.into_iter().rev() {
+                plans.remove(index);
+            }
+            if plans.is_empty() {
+                return Ok(plans);
+            }
+        }
+    }
+
+    /// 把 `first_line..=last_line` 的行首按 `delta` 插入/删除空白。
+    ///
+    /// 插入：在引用前缀之后加 `delta` 个空格；删除：只删引用前缀之后**实际存在**的
+    /// 空白（惰性续行可能一个都没有），绝不吞正文。空白行不加不减。
+    fn list_line_prefix_edits(
+        &self,
+        text: &str,
+        first_line: usize,
+        last_line: usize,
+        delta: i64,
+    ) -> Result<Vec<ScalarEdit>, EditorError> {
+        let lines = self.markdown.line_infos();
+        let mut edits = Vec::new();
+        for line_index in first_line..=last_line {
+            let Some(info) = lines.get(line_index) else {
+                continue;
+            };
+            let blank = text
+                .get(info.content.start..info.content.end)
+                .is_some_and(|content| content.trim().is_empty());
+            if blank {
+                continue;
+            }
+            let at = info.quote.end;
+            if delta > 0 {
+                let position = SourceByte::new(at).to_scalar(text)?;
+                edits.push(ScalarEdit {
+                    start: position,
+                    end: position,
+                    replacement: " ".repeat(usize::try_from(delta).unwrap_or(0)),
+                });
+            } else {
+                let remove =
+                    leading_whitespace_len(text, at).min(usize::try_from(-delta).unwrap_or(0));
+                if remove == 0 {
+                    continue;
+                }
+                let start = SourceByte::new(at).to_scalar(text)?;
+                let end = SourceByte::new(at + remove).to_scalar(text)?;
+                edits.push(ScalarEdit {
+                    start,
+                    end,
+                    replacement: String::new(),
+                });
+            }
+        }
+        Ok(edits)
+    }
+
+    /// 结构编辑后恢复选区：按新文本长度夹住两端（编辑只平移，不越界）。
+    fn restore_clamped_selection(&mut self, selection: Selection) -> Result<(), EditorError> {
+        let len = self.mirror.len_chars();
+        let selection = Selection::new(
+            UnicodeScalar::new(selection.anchor().get().min(len)),
+            UnicodeScalar::new(selection.head().get().min(len)),
+        );
+        self.set_selection(selection)
     }
 
     /// 切换第 `index` 个列表项的任务框（`[ ] ↔ [x]`，ADR 0019 S3）。
@@ -2332,6 +2696,91 @@ fn next_marker(source: &str, item: &menghunote_markdown::ListItem) -> String {
         marker.push_str("[ ] ");
     }
     marker
+}
+
+/// 列表项首行是否“只有 marker”（任务项还可以只有复选框 + 尾随空白）。
+///
+/// 这是 Enter 的**空项**判据：普通空项 `- ` 与空任务项 `- [ ] ` 都必须退出/上移，
+/// 不能无限续写新的空 item（真机反馈：复选框空项会一直创建新列表）。
+fn list_item_content_is_empty(
+    source: &str,
+    item: &menghunote_markdown::ListItem,
+    line: &menghunote_markdown::LineInfo,
+) -> bool {
+    let Some(content) = source.get(item.content_start..line.content.end) else {
+        return false;
+    };
+    match item.task_marker {
+        Some(marker) if marker.end <= line.content.end => content
+            .get(marker.end.saturating_sub(item.content_start)..)
+            .is_some_and(|rest| rest.trim().is_empty()),
+        _ => content.trim().is_empty(),
+    }
+}
+
+/// caret 的字节位置所在源码行号（0 起；按 `\n` 计数）。
+fn line_index_at_byte(text: &str, byte: usize) -> usize {
+    text.as_bytes()
+        .get(..byte.min(text.len()))
+        .map_or(0, |prefix| {
+            prefix.iter().filter(|&&value| value == b'\n').count()
+        })
+}
+
+/// `at` 之后连续空白（空格 / Tab）的字节数。
+fn leading_whitespace_len(text: &str, at: usize) -> usize {
+    text.as_bytes().get(at..).map_or(0, |rest| {
+        rest.iter()
+            .take_while(|&&byte| byte == b' ' || byte == b'\t')
+            .count()
+    })
+}
+
+/// 把行首前缀编辑应用成一份候选文本（只用于缩进后的可解析性核对）。
+fn apply_line_prefix_edits(text: &str, edits: &[ScalarEdit]) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    for edit in edits.iter().rev() {
+        let start = edit.start.get().min(chars.len());
+        let end = edit.end.get().min(chars.len()).max(start);
+        let _ = chars.splice(start..end, edit.replacement.chars());
+    }
+    chars.into_iter().collect()
+}
+
+/// 把 selection 两端按**行首前缀编辑**（纯插入 / 只删空白）做文本位置映射。
+///
+/// - 插入点**在端点之前或正好等于端点** → 端点按插入量右移（caret 跟着它后面的
+///   文本走，不会停在新缩进左边）；
+/// - 删除区间**在端点之前**（含正好等于区间终点）→ 端点左移删除量；
+/// - 端点落在被删空白内部 → 收敛到区间起点（缩进不承载文本语义）。
+fn shift_selection_through_line_prefix_edits(
+    selection: Selection,
+    edits: &[ScalarEdit],
+) -> Selection {
+    let shift = |position: usize| -> usize {
+        let mut shift: i64 = 0;
+        for edit in edits {
+            let start = edit.start.get();
+            let end = edit.end.get();
+            let inserted = i64::try_from(units::scalar_len(&edit.replacement)).unwrap_or(i64::MAX);
+            if start == end {
+                if position >= start {
+                    shift = shift.saturating_add(inserted);
+                }
+            } else if position >= end {
+                shift = shift.saturating_sub(i64::try_from(end - start).unwrap_or(i64::MAX));
+            } else if position > start {
+                return usize::try_from((i64::try_from(start).unwrap_or(i64::MAX) + shift).max(0))
+                    .unwrap_or(usize::MAX);
+            }
+        }
+        usize::try_from((i64::try_from(position).unwrap_or(i64::MAX) + shift).max(0))
+            .unwrap_or(usize::MAX)
+    };
+    Selection::new(
+        UnicodeScalar::new(shift(selection.anchor().get())),
+        UnicodeScalar::new(shift(selection.head().get())),
+    )
 }
 
 /// 把 selection 两端按一次 splice 变换（ADR 0002 §8：远端变更必须被变换）。

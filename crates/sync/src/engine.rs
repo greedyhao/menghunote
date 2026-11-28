@@ -28,6 +28,7 @@ use crate::relay::{
     UpdateSubmission,
 };
 use crate::storage_view;
+use crate::trace;
 use crate::{DeviceId, ObjectId, VaultId};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -992,6 +993,14 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
 
     /// 阶段 2：上传 parts + 批量提交 + durable ACK。
     pub fn push(&mut self) -> Result<PushReport, SyncError> {
+        let result = self.push_inner();
+        if let Err(error) = &result {
+            trace::error("push", format!("失败：{error}"));
+        }
+        result
+    }
+
+    fn push_inner(&mut self) -> Result<PushReport, SyncError> {
         if self.rotation_frozen {
             return Err(SyncError::Paused(PauseReason::RotationFrozen));
         }
@@ -1000,6 +1009,10 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let mut rows = outbox_rows(self.vault, SyncOutboxState::Encrypted, batch)?;
         rows.extend(outbox_rows(self.vault, SyncOutboxState::Sent, batch)?);
         rows.truncate(batch);
+        trace::info(
+            "push",
+            format!("开始：待提交 {} 条（batch={batch}）", rows.len()),
+        );
         let mut report = PushReport::default();
         let mut submissions = Vec::with_capacity(rows.len());
         let mut expected: Vec<(ObjectId, String, u64, [u8; 32])> = Vec::with_capacity(rows.len());
@@ -1024,10 +1037,22 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                 ));
             }
             if row.state == SyncOutboxState::Encrypted {
+                let object_hex = crate::ids::hex_of(&object_id);
+                let upload_started = Instant::now();
                 for part in &parts {
                     self.client
                         .put_part(&object_id, part.part_no, &part.envelope)?;
                 }
+                let cipher_bytes: usize = parts.iter().map(|part| part.envelope.len()).sum();
+                trace::info(
+                    "push",
+                    format!(
+                        "上传 object={} parts={} cipher={cipher_bytes}B（{:.1}ms）",
+                        &object_hex[..16],
+                        parts.len(),
+                        upload_started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 // 上传成功后才推进 sent；submit 失败时保持 sent，下一轮继续提交。
                 if !mark_sent(self.vault, &row.message_id, row.key_epoch, &digest)? {
                     return Err(SyncError::LocalCorrupt("mark_sent CAS 失败"));
@@ -1068,7 +1093,16 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         if submissions.is_empty() {
             return Ok(report);
         }
+        let submit_started = Instant::now();
         let outcomes = self.client.submit_updates(submissions)?;
+        trace::info(
+            "push",
+            format!(
+                "提交 {} 个对象完成（{:.1}ms）",
+                outcomes.len(),
+                submit_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
         let mut by_object: std::collections::HashMap<ObjectId, UpdateOutcome> = outcomes
             .into_iter()
             .map(|outcome| (outcome.object_id, outcome))
@@ -1138,6 +1172,8 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                 report.skipped_invalid += 1;
                 continue;
             };
+            let asset_started = Instant::now();
+            let asset_hex = crate::ids::hex_of(&meta.asset_hash);
             match self.upload_one_asset(&meta.asset_hash, byte_len, media_type) {
                 Ok(AssetUploadOutcome::AlreadyUploaded) => report.already_uploaded += 1,
                 Ok(AssetUploadOutcome::ReusedExisting {
@@ -1161,7 +1197,15 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                 // 单资产失败不阻塞正文：但全局暂停（epoch/轮换）与本地库读写失败
                 // 必须上抛，否则会把"整库不可用"伪装成一次成功的同步。
                 Err(error) if matches!(error, SyncError::Paused(_) | SyncError::Storage(_)) => {
-                    return Err(error)
+                    trace::error(
+                        "push",
+                        format!(
+                            "资产 {} 上传遇到全局暂停/本地存储失败（{:.1}ms）：{error}",
+                            &asset_hex[..16],
+                            asset_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    return Err(error);
                 }
                 // 本地库损坏不是网络失败：先继续上传其余健康资产（不让单个损坏拖住
                 // 整库），最后统一上抛。计成 `failed` 会让它每轮"重试成功"、永不报错。
@@ -1171,8 +1215,27 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                     }
                 }
                 // 其余（relay/传输/对象校验）沿用既有语义：单资产失败，下一轮重试。
-                Err(_) => report.failed += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    trace::warn(
+                        "push",
+                        format!(
+                            "资产 {} 上传失败（{:.1}ms，下一轮重试）：{error}",
+                            &asset_hex[..16],
+                            asset_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                }
             }
+            trace::info(
+                "push",
+                format!(
+                    "资产 {} 处理完成（{}B，{:.1}ms）",
+                    &asset_hex[..16],
+                    byte_len,
+                    asset_started.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
         }
         if let Some(error) = first_local_corrupt {
             return Err(error);
@@ -1328,12 +1391,32 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
     /// 页数/是否批量），并在成功返回前打一行脱敏 `eprintln!`（事件、字节、耗时，不含
     /// 路径/密钥/明文）。
     pub fn pull(&mut self) -> Result<PullReport, SyncError> {
+        let result = self.pull_inner();
+        if let Err(error) = &result {
+            trace::error("pull", format!("失败：{error}"));
+        }
+        result
+    }
+
+    fn pull_inner(&mut self) -> Result<PullReport, SyncError> {
         let started = Instant::now();
         let state = self.client.state()?;
         if state.vault_id != self.vault_id {
             return Err(SyncError::RelayWire("state.vault_id 与本地不一致"));
         }
         let local = sync_cursor_state(self.vault)?;
+        trace::info(
+            "pull",
+            format!(
+                "开始：received={} integrated={} highwater={:?} head={} gc_floor={} page_limit={}",
+                local.received_seq,
+                local.integrated_seq,
+                local.confirmed_highwater,
+                state.head_seq,
+                state.gc_floor,
+                self.config.page_limit
+            ),
+        );
         match local.log_id {
             Some(log_id) if log_id != state.log_id => {
                 return Err(SyncError::Paused(PauseReason::LogIdChanged));
@@ -1356,6 +1439,15 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             return Err(SyncError::Unsupported("缺少 relay 游标，必须先 bootstrap"));
         };
         let page = self.client.log(Some(&cursor), self.config.page_limit)?;
+        trace::info(
+            "pull",
+            format!(
+                "页：events={} cursor_len={} next_len={}",
+                page.events.len(),
+                cursor.len(),
+                page.next_cursor.len()
+            ),
+        );
         if page.epoch != state.epoch {
             return Err(SyncError::Paused(PauseReason::EpochMismatch));
         }
@@ -1378,8 +1470,18 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                     // 同一 seq 重写成另一条资产时必须 Paused(RelayHistoryRewritten)，不能
                     // 因为"水位已覆盖"就静默跳过（记录本身还绑定完整 commit 字节）。
                     if event.kind == RelayLogKind::Asset {
-                        let bytes =
-                            self.persist_skipped_asset(&state.log_id, event, &page.next_cursor)?;
+                        let bytes = self
+                            .persist_skipped_asset(&state.log_id, event, &page.next_cursor)
+                            .map_err(|error| {
+                                trace::error(
+                                    "pull",
+                                    format!(
+                                        "ASSET seq={} 已覆盖前缀消费失败：{error}",
+                                        event.relay_seq
+                                    ),
+                                );
+                                error
+                            })?;
                         report.asset_bytes = report.asset_bytes.saturating_add(bytes);
                     }
                     report.skipped += 1;
@@ -1387,7 +1489,15 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                 }
                 match event.kind {
                     RelayLogKind::Update => {
-                        let row = self.verify_update_event(&state.log_id, event)?;
+                        let row =
+                            self.verify_update_event(&state.log_id, event)
+                                .map_err(|error| {
+                                    trace::error(
+                                        "pull",
+                                        format!("UPDATE seq={} 验收失败：{error}", event.relay_seq),
+                                    );
+                                    error
+                                })?;
                         // 指标口径：成功验收的 Update **明文负载**字节（见 PullReport 注释）。
                         report.update_bytes = report.update_bytes.saturating_add(
                             u64::try_from(row.verified_payload.len()).unwrap_or(u64::MAX),
@@ -1427,8 +1537,15 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                     // （见 `persist_skipped_asset`）；记录写入失败时整个 pull 返回错误，
                     // 游标不前进。
                     RelayLogKind::Asset => {
-                        let bytes =
-                            self.persist_skipped_asset(&state.log_id, event, &page.next_cursor)?;
+                        let bytes = self
+                            .persist_skipped_asset(&state.log_id, event, &page.next_cursor)
+                            .map_err(|error| {
+                                trace::error(
+                                    "pull",
+                                    format!("ASSET seq={} 消费失败：{error}", event.relay_seq),
+                                );
+                                error
+                            })?;
                         report.asset_bytes = report.asset_bytes.saturating_add(bytes);
                         // ASSET 不写 inbox，但必须在 durable 消费后推进 received 连续前缀，
                         // 否则同一页里"ASSET 在前、UPDATE 在后"会让后续 UPDATE 永远不 ready。
@@ -1472,6 +1589,19 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             set_confirmed_highwater(self.vault, page.query_head)?;
         }
         report.elapsed_ms = elapsed_millis(started);
+        trace::info(
+            "pull",
+            format!(
+                "完成：events={} stored={} skipped={} update_bytes={} asset_bytes={} pages={} elapsed_ms={}",
+                report.events,
+                report.stored,
+                report.skipped,
+                report.update_bytes,
+                report.asset_bytes,
+                report.pages,
+                report.elapsed_ms
+            ),
+        );
         // 脱敏日志：只有数量/字节/耗时，不含路径、密钥或明文（Phase 0 观测用）。
         eprintln!(
             "[sync] pull events={} stored={} skipped={} update_bytes={} asset_bytes={} \
@@ -1531,6 +1661,13 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             .saturating_mul(16)
             .clamp(64, 1024)
             .max(1);
+        trace::info(
+            "integrate",
+            format!(
+                "开始：batch_objects={} max_batches={} aggregate_body={} scan_limit={}",
+                config.batch_objects, config.max_batches, config.aggregate_body, scan_limit
+            ),
+        );
 
         // 1) 结构阶段：结构行优先，绝不因正文 backlog 饿死。
         let mut batches = 0usize;
@@ -1609,6 +1746,18 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let remaining = count_inbox_ready(self.vault)?;
         outcome.report.deferred = usize::try_from(remaining).unwrap_or(usize::MAX);
         outcome.report.elapsed_ms = elapsed_millis(started);
+        trace::info(
+            "integrate",
+            format!(
+                "完成：integrated={} deferred={} batches={} projected={} doc_loads={} elapsed_ms={}",
+                outcome.report.integrated,
+                outcome.report.deferred,
+                outcome.report.batches,
+                outcome.report.projected,
+                outcome.report.doc_loads,
+                outcome.report.elapsed_ms
+            ),
+        );
         // 脱敏日志：只有计数/耗时（Phase 0 观测用）。
         eprintln!(
             "[sync] integrate integrated={} structure={} body={} deferred={} batches={} \
@@ -2036,6 +2185,18 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
     ///   交付（已提交的 durable 变化不能被"取消"吞掉）；
     /// - 只在 `integrate` 之前调用一次，不是每对象回调（S2 才做可暂停的分批握手）。
     pub fn sync_once_with_guard(
+        &mut self,
+        guard: &mut dyn FnMut() -> Result<(), SyncError>,
+    ) -> Result<SyncReport, SyncError> {
+        let result = self.sync_once_inner(guard);
+        if let Err(error) = &result {
+            trace::error("sync_once", format!("失败：{error}"));
+            trace::dump_recent(40);
+        }
+        result
+    }
+
+    fn sync_once_inner(
         &mut self,
         guard: &mut dyn FnMut() -> Result<(), SyncError>,
     ) -> Result<SyncReport, SyncError> {

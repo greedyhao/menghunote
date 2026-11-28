@@ -604,7 +604,9 @@ fn classify_invite_error(error: &SyncError) -> InviteFailureKind {
             _ => InviteFailureKind::Other,
         },
         SyncError::Tls(_) => InviteFailureKind::Tls,
-        SyncError::Transport(_) | SyncError::HttpStatus(_) => InviteFailureKind::Unreachable,
+        SyncError::Transport(_) | SyncError::TlsHandshake(_) | SyncError::HttpStatus(_) => {
+            InviteFailureKind::Unreachable
+        }
         _ => InviteFailureKind::Other,
     }
 }

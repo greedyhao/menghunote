@@ -145,27 +145,49 @@ pub struct ExportItem {
     pub text: String,
 }
 
-/// 导出目录名用的时间戳：`YYYYMMDD-HHMMSS`（**UTC**）。
+/// 导出目录名用的时间戳：`YYYYMMDD-HHMMSS`（**本地时间**）。
 ///
-/// 用 UTC 而不是本地时间：免得为了时区再引一个依赖；目录名只要求可排序、可区分。
+/// 2026-11-25 从 UTC 改为本地时间：用户看到的目录名应与身边时钟一致。
+/// 重名（同一秒重复导出，或夏令时回拨导致同一墙钟秒出现两次）由
+/// [`unique_timestamp_label`] 加 `-2`/`-3` 后缀处理，不覆盖既有导出。
 #[must_use]
 pub fn timestamp_label(unix_millis: u128) -> String {
-    let secs = (unix_millis / 1000) as i64;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // 以 1970-01-01 为原点的民用历换算（Howard Hinnant 的算法，无需 chrono）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+    let Some(utc) = unix_millis_to_utc(unix_millis) else {
+        return "19700101-000000".to_owned();
+    };
+    timestamp_in(utc, &chrono::Local)
+}
+
+/// 在 `exists` 判定下选一个不冲突的导出目录名（基础名，必要时 `-2`/`-3`…）。
+#[must_use]
+pub fn unique_timestamp_label(unix_millis: u128, mut exists: impl FnMut(&str) -> bool) -> String {
+    let base = timestamp_label(unix_millis);
+    if !exists(&base) {
+        return base;
+    }
+    for suffix in 2_u32..=1000 {
+        let candidate = format!("{base}-{suffix}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    // 极端兜底：同一秒已经存在 1000 个目录（磁盘异常/测试闭包恒真）时加毫秒戳，
+    // 至少不会在这里无限循环。
+    format!("{base}-{unix_millis}")
+}
+
+/// 纯换算：给定 UTC 时刻与时区，输出 `YYYYMMDD-HHMMSS`（生产用 `Local`，测试用固定偏移）。
+fn timestamp_in<Tz: chrono::TimeZone>(utc: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    utc.with_timezone(tz).format("%Y%m%d-%H%M%S").to_string()
+}
+
+/// 毫秒时间戳 → UTC 时刻（超出 `chrono` 可表示范围时返回 `None`）。
+fn unix_millis_to_utc(unix_millis: u128) -> Option<chrono::DateTime<chrono::Utc>> {
+    let secs = i64::try_from(unix_millis / 1000).ok()?;
+    chrono::DateTime::from_timestamp(secs, 0)
 }
 
 /// 正文尾换行补全：Markdown 文件按惯例以 `\n` 结尾。
@@ -492,11 +514,51 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_is_sortable_and_fixed_width() {
-        // 1970-01-01T00:00:00Z
-        assert_eq!(super::timestamp_label(0), "19700101-000000");
-        // 2026-11-10T12:34:56Z
-        assert_eq!(super::timestamp_label(1_794_314_096_000), "20261110-123456");
+    fn timestamp_is_fixed_width_and_uses_local_time() {
+        use chrono::FixedOffset;
+
+        // 纯换算（固定偏移）：同一时刻在 UTC / UTC+8 的墙钟时间。
+        let epoch = chrono::DateTime::from_timestamp(0, 0).expect("1970-01-01");
+        assert_eq!(
+            super::timestamp_in(epoch, &FixedOffset::east_opt(0).unwrap()),
+            "19700101-000000"
+        );
+        assert_eq!(
+            super::timestamp_in(epoch, &FixedOffset::east_opt(8 * 3600).unwrap()),
+            "19700101-080000"
+        );
+        let at = chrono::DateTime::from_timestamp(1_794_314_096, 0).expect("2026-11-10");
+        assert_eq!(
+            super::timestamp_in(at, &FixedOffset::east_opt(8 * 3600).unwrap()),
+            "20261110-203456"
+        );
+        // 本地路径：固定宽度、`YYYYMMDD-HHMMSS` 形态（具体值随机器时区）。
+        let label = super::timestamp_label(1_794_314_096_000);
+        assert_eq!(label.len(), 15, "{label}");
+        assert_eq!(&label[8..9], "-", "{label}");
+    }
+
+    #[test]
+    fn unique_timestamp_label_avoids_existing_export_directories() {
+        use std::collections::HashSet;
+
+        let base = super::timestamp_label(0);
+        let mut taken: HashSet<String> = HashSet::new();
+        assert_eq!(
+            super::unique_timestamp_label(0, |candidate| taken.contains(candidate)),
+            base,
+            "没有冲突时保持基础名"
+        );
+        taken.insert(base.clone());
+        assert_eq!(
+            super::unique_timestamp_label(0, |candidate| taken.contains(candidate)),
+            format!("{base}-2")
+        );
+        taken.insert(format!("{base}-2"));
+        assert_eq!(
+            super::unique_timestamp_label(0, |candidate| taken.contains(candidate)),
+            format!("{base}-3")
+        );
     }
 
     #[test]

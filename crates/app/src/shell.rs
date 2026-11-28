@@ -3723,14 +3723,14 @@ impl AppShell {
             cx.notify();
             return;
         };
-        let root = vault_dir
-            .join("export")
-            .join(crate::export::timestamp_label(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_millis())
-                    .unwrap_or(0),
-            ));
+        let export_root = vault_dir.join("export");
+        let root = export_root.join(crate::export::unique_timestamp_label(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0),
+            |candidate| export_root.join(candidate).exists(),
+        ));
         // 后台导出：UI 线程只负责"开始"与"完成"，写盘全在 `background_spawn` 里。
         //
         // 写法要点（task-52 实测结论）：
@@ -8771,6 +8771,24 @@ impl AppShell {
         self.dev_sync_auto
             .as_ref()
             .and_then(crate::dev_sync::AutoSync::security_category)
+    }
+
+    /// 安全暂停的**唯一人工出口**（设置页「我已核对，重试同步」）。
+    ///
+    /// 只清**内存里**的安全暂停并立刻请求一次手动同步；不清 durable pin/信任、不改配置。
+    /// 本轮仍完整校验 TLS/控制链——失败会按失败分类重新进入安全暂停或退避，不会因为
+    /// 点过一次就"看起来成功"。
+    pub fn dev_sync_retry_after_security_review(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(auto) = self.dev_sync_auto.as_mut() else {
+            return Err("dev-sync 未启用：没有自动同步调度器".to_owned());
+        };
+        if !auto.clear_security_pause() {
+            return Err("当前没有安全暂停：直接点「同步」即可".to_owned());
+        }
+        self.dev_sync_sync_once(cx)
     }
 
     /// 读取本实例 durable `sync.control_pin`（设置页安全指纹的唯一来源；**只读**）。

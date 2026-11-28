@@ -428,6 +428,12 @@ pub fn settings_fingerprint_unopened() -> String {
     t(msg::settings::FINGERPRINT_UNOPENED)
 }
 
+/// 安全暂停后的「我已核对，重试同步」按钮（只清内存暂停，不清 pin/信任）。
+#[must_use]
+pub fn settings_security_retry() -> String {
+    t(msg::settings::SECURITY_RETRY)
+}
+
 /// 实例未打开时的指纹占位。
 #[must_use]
 pub fn settings_fingerprint_instance_closed() -> String {

@@ -157,3 +157,87 @@ fn enter_on_checked_ordered_task_keeps_numbering_and_resets_the_box() {
         "已勾选任务回车：新项用下一个编号且默认未勾选"
     );
 }
+
+#[test]
+fn enter_on_empty_nested_item_moves_up_one_level() {
+    // 嵌套空项必须是已解析的 item（同一层已有一个兄弟项）：`- a\n  - b\n  - `。
+    let source = "- a\n  - b\n  - \n";
+    let mut controller = open(source);
+    // 空嵌套项行尾（最后一个换行之前）。
+    set_caret(&mut controller, source.chars().count() - 1);
+    let request = controller
+        .list_enter()
+        .expect("Enter 不应失败")
+        .expect("空嵌套项上移也要产生一个 EditRequest");
+    assert_eq!(request.edits.len(), 1);
+    assert_eq!(controller.source_text(), "- a\n  - b\n- \n");
+    // caret 跟着行首左移 2，仍停在空项内容末尾。
+    assert_eq!(controller.selection().head().get(), 12);
+}
+
+#[test]
+fn enter_on_empty_nested_task_item_moves_up_and_keeps_the_checkbox() {
+    let source = "- a\n  - [ ] \n";
+    let mut controller = open(source);
+    set_caret(&mut controller, source.chars().count() - 1);
+    controller
+        .list_enter()
+        .expect("Enter 不应失败")
+        .expect("空任务项上移也要产生请求");
+    assert_eq!(controller.source_text(), "- a\n- [ ] \n");
+}
+
+#[test]
+fn enter_on_empty_top_level_task_item_removes_the_whole_line() {
+    let source = "- a\n- [ ] \n";
+    let mut controller = open(source);
+    set_caret(&mut controller, source.chars().count() - 1);
+    let request = controller
+        .list_enter()
+        .expect("Enter 不应失败")
+        .expect("顶级空任务项退出要产生请求");
+    assert_eq!(request.edits.len(), 1);
+    assert_eq!(
+        controller.source_text(),
+        "- a\n\n",
+        "顶级空任务项必须删掉 marker + 复选框整行，不能留下 `[ ]`"
+    );
+}
+
+/// 消费本地回声（单飞行：下一个 `EditRequest` 前必须确认掉 `pending`）。
+fn confirm(
+    controller: &mut EditorController,
+    request: &menghunote_storage::session::EditRequest,
+    live_rev: u64,
+) {
+    controller
+        .apply_outcome(support::applied(
+            &request.command_id,
+            live_rev,
+            true,
+            support::splice(0, 0, ""),
+        ))
+        .expect("本地回声必须被接受");
+}
+
+#[test]
+fn repeated_enter_walks_up_levels_and_then_exits() {
+    // 用户真机反馈的完整路径：嵌套空复选框 → 回车逐级上移 → 顶级回车删行。
+    let source = "- a\n  - b\n  - [ ] \n";
+    let mut controller = open(source);
+    set_caret(&mut controller, source.chars().count() - 1);
+    let first = controller
+        .list_enter()
+        .expect("第一下")
+        .expect("应产生请求");
+    assert_eq!(controller.source_text(), "- a\n  - b\n- [ ] \n");
+    confirm(&mut controller, &first, 8);
+    let end = controller.source_text().chars().count() - 1;
+    set_caret(&mut controller, end);
+    let second = controller
+        .list_enter()
+        .expect("第二下")
+        .expect("应产生请求");
+    assert_eq!(controller.source_text(), "- a\n  - b\n\n");
+    confirm(&mut controller, &second, 9);
+}

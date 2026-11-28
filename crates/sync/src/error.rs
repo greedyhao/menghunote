@@ -219,10 +219,22 @@ pub enum SyncError {
     #[error("relay 传输失败：{0}")]
     Transport(&'static str),
 
-    /// TLS 校验/握手失败（证书链、主机名、有效期、信任根装配）。**不可重试**：
+    /// **本地**证书校验失败（证书链、主机名、有效期、信任根装配）。**不可重试**：
     /// 重试不会让一张过期或错配的证书变合法。
+    ///
+    /// 只用于"我们收到了对端证书、并且它没通过我们的信任规则"；对端在握手里回
+    /// alert（例如 `UnrecognisedName`）属于 [`Self::TlsHandshake`]，不是本变体。
     #[error("TLS 校验失败：{0}")]
     Tls(String),
+
+    /// relay（或链路中间件）在 TLS 握手中失败：对端返回致命 alert（如
+    /// `UnrecognisedName`/`HandshakeFailure`）、握手协议错误、或对端没提供证书。
+    ///
+    /// **不是**本地证书校验结论：握手没有建立，没有任何对端身份被接受或信任。
+    /// 常见于入口按 SNI 拒绝、链路干扰、服务端隧道/反代瞬时抖动——**可重试**
+    /// （退避重试不会降低安全性，也不会清 pin/信任）；不得据此进入安全暂停。
+    #[error("relay TLS 握手失败：{0}")]
+    TlsHandshake(String),
 
     /// 传输安全策略拒绝（明文 http、跨 origin 重定向、https→http 降级、非法 base_url）。
     /// **不可重试**：策略是确定性的，重试只会重复被拒。
@@ -313,7 +325,10 @@ impl SyncError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::HeadConflict { .. } | Self::Transport(_) | Self::Random => true,
+            Self::HeadConflict { .. }
+            | Self::Transport(_)
+            | Self::TlsHandshake(_)
+            | Self::Random => true,
             Self::RelayApi { retryable, .. } => *retryable,
             Self::Storage(menghunote_storage::StorageError::SnapshotBusy { .. }) => true,
             _ => false,

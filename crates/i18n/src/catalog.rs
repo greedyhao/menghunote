@@ -116,6 +116,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.fingerprint.unopened",
         "尚未打开实例：无法读取 pin 指纹",
     ),
+    (
+        "settings.fingerprint.retry",
+        "我已核对，重试同步",
+    ),
     ("settings.instance", "实例"),
     ("settings.instance_row", "{role} · 本机实例 {id}"),
     (
@@ -638,6 +642,10 @@ pub const EN: &[(&str, &str)] = &[
     (
         "settings.fingerprint.unopened",
         "No instance opened yet: the pin fingerprint is unavailable",
+    ),
+    (
+        "settings.fingerprint.retry",
+        "I've verified — retry sync",
     ),
     ("settings.instance", "Instance"),
     ("settings.instance_row", "{role} · local instance {id}"),

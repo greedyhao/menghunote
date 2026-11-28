@@ -102,6 +102,7 @@
 //! | `settings-about-version` / `settings-about-build` | 关于：版本 / 构建特性（只读） |
 //! | `settings-fingerprint` / `settings-fingerprint-headline` / `settings-copy-fingerprint` | 安全指纹只读区 / 标题 / 复制公开值 |
 //! | `settings-security-category` | 当前安全暂停类别（无则「无安全暂停」） |
+//! | `settings-security-retry` | 安全暂停后「我已核对，重试同步」（只清内存暂停，不清 pin/信任；仅暂停时渲染） |
 //! | `settings-close` | 非 relay 分类的关闭按钮（即时设置已保存） |
 //! | `settings-error` / `settings-notice` | relay 分类的内联错误 / 提示（含「重启后生效」） |
 //! | `settings-public-info` | 「同步」分类底部的 active 实例**公开**信息（vault_id/device_id/路径） |
@@ -2835,6 +2836,33 @@ impl AppRoot {
                 "已复制安全指纹（公开值：模式/origin/instance/rev/hash）；它不含 token/恢复码/主密钥，可给协作者带外核对。换服务器/清 pin 不会自动发生。"
                     .to_owned(),
             );
+        }
+        cx.notify();
+    }
+
+    /// 安全暂停后用户点「我已核对，重试同步」：清**内存**暂停并立刻重试一轮。
+    ///
+    /// 不清 durable pin/信任、不改配置；本轮仍完整校验 TLS/控制链（失败会重新暂停）。
+    pub fn settings_security_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(shell) = self.main.as_ref() else {
+            self.set_settings_error("安全暂停重试不可用：当前没有打开的实例".to_owned());
+            cx.notify();
+            return;
+        };
+        let result = shell.update(cx, |shell, cx| {
+            shell.dev_sync_retry_after_security_review(cx)
+        });
+        match result {
+            Ok(()) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.error = None;
+                    settings.notice = Some(
+                        "已按你的核对结果重试同步：本轮仍完整校验 TLS/安全指纹；不会自动清 pin/信任。"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(error) => self.set_settings_error(error),
         }
         cx.notify();
     }
@@ -8059,26 +8087,37 @@ impl AppRoot {
                 );
             }
         }
+        section = section.child(
+            div()
+                .debug_selector(|| "settings-security-category".to_string())
+                .w_full()
+                .text_size(px(11.0))
+                .text_color(if security.is_some() {
+                    theme::danger_text()
+                } else {
+                    theme::status_bar_text()
+                })
+                .child(SharedString::from(match security {
+                    Some(category) => format!(
+                        "错误类别：安全暂停（{}）· {}",
+                        category.label(),
+                        category.hint()
+                    ),
+                    None => "错误类别：无安全暂停（换服务器/清 pin 都不会自动发生）".to_owned(),
+                })),
+        );
+        // 安全暂停的唯一人工出口：用户核对指纹后显式重试一次（不清 pin/信任）。
+        if security.is_some() {
+            section = section.child(action_button(
+                "settings-security-retry",
+                crate::ui_text::settings_security_retry(),
+                false,
+                false,
+                cx,
+                |root, cx| root.settings_security_retry(cx),
+            ));
+        }
         section = section
-            .child(
-                div()
-                    .debug_selector(|| "settings-security-category".to_string())
-                    .w_full()
-                    .text_size(px(11.0))
-                    .text_color(if security.is_some() {
-                        theme::danger_text()
-                    } else {
-                        theme::status_bar_text()
-                    })
-                    .child(SharedString::from(match security {
-                        Some(category) => format!(
-                            "错误类别：安全暂停（{}）· {}",
-                            category.label(),
-                            category.hint()
-                        ),
-                        None => "错误类别：无安全暂停（换服务器/清 pin 都不会自动发生）".to_owned(),
-                    })),
-            )
             .child(action_button(
                 "settings-copy-fingerprint",
                 "复制安全指纹（公开值）",

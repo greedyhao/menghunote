@@ -196,7 +196,8 @@ C（无闸并发 integrate / 会话重构）、wire/DDL 变更、自动轮换/�
   `Held` 仍只覆盖 integrate+adopt。
 - **状态 UX（不打扰）**：`AutoSync::SyncStatus` 是唯一投影，侧栏底部常驻一行
   （selector `sync-status`；"需要处理/交付失败仍冻结"才多一行 `sync-status-error`）：
-  `同步中` / `自动同步中` / `已同步 HH:MM`（UTC，dev-only，不引入时区依赖）/
+  `同步中` / `自动同步中` / `已同步 HH:MM`（**本地时间**；2026-11-25 从 UTC 改正——
+  桌面状态栏显示 UTC 会让用户误判，且 `chrono` 已是 app 的直接依赖）/
   `重试于 Ns 后` / `需要处理：<脱敏原因>` / `已接收·待应用 N（续批暂停：无进展）`，
   并追加真实的 `待发送 N` / `已接收·待应用 N`（`deferred` 数来自 `NeedGate/Integrated`
   与库里的 `count_inbox_ready`，**收到 ≠ 已应用**）。每轮成功不弹 toast、不抢焦点；

@@ -489,6 +489,34 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 手动同步永远 `单操作在途`，重启后激活再次触发。现改为退回 pending（清
 > `last_auto_start`），下一拍 tick 正常派发；另保留“无真实 op 时清理陈旧轮次”保险。
 > 回归：`window_activation_never_leaves_scheduler_running_without_dispatch`。
+> **同步 TLS 握手分类 + 安全暂停出口（2026-11-25）**：现场 `received fatal alert:
+> UnrecognisedName`（入口按 SNI 回 alert 112）被错误归入 `SyncError::Tls` →
+> `SecurityPaused`，一次瞬时告警就把自动同步永久停住（只能重启）。现拆开：
+> `Tls` 只表示**本地证书校验失败**（链/主机名/有效期/信任根，仍不重试）；
+> 对端 alert / 握手协议失败改为 `TlsHandshake`（`is_retryable()`），按网络错误
+> 5/10/20…退避，握手未建立、没有任何信任事实变化。另补安全暂停唯一人工出口：
+> 设置 →「安全」→ 指纹区 `settings-security-retry`「我已核对，重试同步」
+> （只清内存暂停，不清 pin/信任，本轮仍完整校验）。详见 ADR 0013 §4 实施记录；
+> 回归：`tls_peer_alert_retries_with_backoff_instead_of_pausing`、
+> `security_review_retry_clears_only_the_in_memory_pause`、
+> `dev_sync_autosync::status_line_selector_and_manual_regressions`。
+> **用户可见时间统一本地化（2026-11-25）**：三类时间原来都显示 **UTC**
+> （ADR 0012 早期"dev-only 不引时区依赖"的遗留，UTC+8 下比本地时间早 8 小时）：
+> ① 底栏「已同步 HH:MM」→ `hhmm_local`（`hhmm_utc` 已删）；② 管理面 cap 生效/过期
+> 与审批签署/截止 → `format_unix_local`（去掉 "UTC" 后缀，`format_unix_utc` /
+> `civil_from_days` 已删）；③ 导出目录名 → 本地时间戳，并新增
+> `unique_timestamp_label`（重名/DST 回拨的同一墙钟秒加 `-2`/`-3`，不覆盖既有导出）。
+> `chrono` 早已是 app 直接依赖，不再有"不引时区依赖"的约束。
+> 回归：`hhmm_local_is_local_time_not_utc_and_zero_padded`、
+> `unix_formatter_uses_local_time_and_known_dates`、
+> `timestamp_is_fixed_width_and_uses_local_time`、
+> `unique_timestamp_label_avoids_existing_export_directories`。
+> **同步传输诊断日志（2026-11-25）**：`crates/sync` 新增 `trace`（有界 256 条环形缓冲，
+> 脱敏）：http 层记请求/连接/TLS/读写字节与耗时，relay 层记路径/状态/字节，pull/push/
+> asset/catchup/integrate 记阶段与计数；Prepare/Integrate/Finish/`sync_once` 失败时
+> `dump_recent(40)` 打印最近轨迹（30s 节流），`MENGHUNOTE_TRACE_SYNC=1` 实时打印 Info。
+> 只记公开事实（方法/路径/耗时/字节/错误文本），不含 token/明文/密钥。详见
+> `docs/notes/dev-sync-manual-test.md` §3.1。
 > **图片对象交互（2026-11-17）**：悬浮/选中显示 Obsidian 式两按钮「放大」「编辑源码」；
 > 放大按钮或已选中图片再次单击打开遮罩（点击/Esc 关闭）；图片 hitbox 悬停手形；
 > 原「复制 Markdown」按钮移除以保持两按钮。
@@ -1405,3 +1433,18 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
     目录+子项去重/批内重名拒绝）+ `shell` 单测 `multi_select_range` **2 条**；
     app 默认全量、fmt/clippy 干净。**Windows 真机观感（多选浅底、拖拽 ghost、修饰键）
     仍需用户验收**。
+
+- **列表 Tab/Shift+Tab + 空项回车（2026-11-25）**：
+  - **空项 Enter**：嵌套层反缩进到父 item 的 marker 列（“去到上一级”）；顶级删掉
+    整行列表标记（任务项连同 `[ ]` 与尾随空白，保留引用前缀），不再无限续写空 item。
+    空复选框与空普通项同一规则（修复真机反馈“空复选框回车一直创建新列表”）。
+  - **Tab / Shift+Tab**：把 caret/选区覆盖的 item 整段源码行（首行 + 续行 + 子项）
+    整体平移——Tab 缩进到上一个同级 item 的内容列（`- ` → 2 空格、`1. ` → 3 空格），
+    Shift+Tab 反缩进到父 item 的 marker 列；顶级 Shift+Tab 与首个同级 item 的 Tab
+    是 no-op（按键仍被列表吞掉，不插字面制表符）；一次按键一个 `EditRequest`，
+    caret/选区按行首位移映射；代码块/表格/HTML 行不接管。
+  - **CommonMark 限制**：空普通项不能打断段落（`- a\n  - ` 会被解析成上一项的续行），
+    这类缩进先做一次候选解析并跳过（no-op）；任务项与有内容的项不受影响。
+  - 测试：editor `list_indent` **17** / `list_enter` **14**；app `headless_lists` **9**
+    （Tab/Shift+Tab 落库、空复选框顶级/嵌套回车）；fmt/clippy 干净。
+    **Windows 真机观感（Tab 缩进/反缩进、可见层级）仍需用户验收。**

@@ -236,6 +236,10 @@ pub fn classify_failure(message: &str) -> FailureClass {
     // 1) 明确瞬时的传输/并发错误（`SyncError::is_retryable()` 对应的稳定前缀）。
     for marker in [
         "relay 传输失败",
+        // 对端 TLS alert / 握手协议失败：握手没有建立、没有信任任何身份，常见于
+        // SNI 被入口拒绝、链路干扰、隧道/反代抖动 —— 退避重试，**不能**当成
+        // "证书不可信"永久安全暂停（否则一次瞬时告警就把同步停在原地）。
+        "relay TLS 握手失败",
         "head CAS 冲突",
         "系统随机源失败",
         "本地存储失败：snapshot busy",
@@ -391,7 +395,7 @@ impl SyncStatus {
             StatusState::Idle => "尚未同步".to_owned(),
             StatusState::Syncing { auto: true } => "自动同步中".to_owned(),
             StatusState::Syncing { auto: false } => "同步中".to_owned(),
-            StatusState::Synced { at } => format!("已同步 {}", hhmm_utc(*at)),
+            StatusState::Synced { at } => format!("已同步 {}", hhmm_local(*at)),
             StatusState::Retry { until, attempt } => {
                 let remaining = until.saturating_duration_since(now);
                 format!(
@@ -435,8 +439,8 @@ impl SyncStatus {
         }
         match &self.state {
             StatusState::SecurityPaused { category, reason } => Some(format!(
-                "需要处理：安全暂停（{}）· {reason}；{}；请到「设置 → 安全指纹」核对后人工处理\
-                 （手动同步也会被拒绝，不会自动清 pin/信任）",
+                "需要处理：安全暂停（{}）· {reason}；{}；请到「设置 → 安全指纹」核对后点\
+                 「我已核对，重试同步」（不会自动清 pin/信任，也不会自动重试）",
                 category.label(),
                 category.hint()
             )),
@@ -454,15 +458,22 @@ impl SyncStatus {
     }
 }
 
-/// `HH:MM`（**UTC**；dev-only 状态行，不为此引入时区依赖）。
+/// `HH:MM`（**本地时间**；状态行显示"最近一轮成功"的墙钟时刻）。
+///
+/// 2026-11-25 从 UTC 改为本地时间：桌面状态栏显示 UTC 会让用户以为时间错了
+/// （UTC+8 下 13:54 实际是 21:54）。`chrono` 早已是 app 的直接依赖（模板/日记），
+/// 不再受"不引时区依赖"的旧约束；偏移按**该时刻**取，跨 DST 也正确。
 #[must_use]
-pub fn hhmm_utc(at: SystemTime) -> String {
+pub fn hhmm_local(at: SystemTime) -> String {
     let seconds = at
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    let minutes = (seconds / 60) % (24 * 60);
-    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+    let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+    let utc = chrono::DateTime::from_timestamp(seconds, 0).unwrap_or_default();
+    utc.with_timezone(&chrono::Local)
+        .format("%H:%M")
+        .to_string()
 }
 
 /// 自动同步的配置（周期/debounce/失焦/退避 jitter/时钟/ticker）。
@@ -846,6 +857,21 @@ impl AutoSync {
         decision
     }
 
+    /// 用户显式要求"核对后重试"：只清**内存里**的安全暂停，不清 durable pin/信任、
+    /// 不改配置；随后调用方走正常手动同步，本轮仍完整校验 TLS/控制链。
+    ///
+    /// 返回是否真的清掉了一个安全暂停（`false` = 当前没有安全暂停）。
+    pub fn clear_security_pause(&mut self) -> bool {
+        if !matches!(self.status.state, StatusState::SecurityPaused { .. }) {
+            return false;
+        }
+        self.status.state = StatusState::Idle;
+        self.status.frozen = None;
+        // 只清暂停，不在这里派发：调用方随后按手动语义启动一轮（本轮仍完整校验）。
+        self.scheduler.clear_pause();
+        true
+    }
+
     /// 清理"没有真实操作、但记账里还有一轮"的陈旧状态。
     ///
     /// 只在宿主已确认 **没有 ActiveSyncOnce / 没有 worker in_flight** 时调用：
@@ -1104,6 +1130,8 @@ mod tests {
     fn failure_classification_is_conservative() {
         for retryable in [
             "同步失败（Prepare）：relay 传输失败：connection reset",
+            // 现场回归：入口按 SNI 拒绝时的 TLS alert 必须是可重试，而不是安全暂停。
+            "同步失败（Prepare）：relay TLS 握手失败：received fatal alert: UnrecognisedName",
             "同步失败（Integrate）：head CAS 冲突：d 期望 1 实际 2",
             "同步失败（Prepare）：relay HTTP 状态 503 服务不可用",
             "同步失败（Prepare）：relay HTTP 状态 408",
@@ -1178,6 +1206,8 @@ mod tests {
 
         let network = [
             E::Transport("connection reset"),
+            // 对端 alert / 握手失败：握手没建立、没有信任结论 → 退避重试。
+            E::TlsHandshake("received fatal alert: UnrecognisedName".to_owned()),
             E::Random,
             E::HeadConflict {
                 doc_id: "d".to_owned(),
@@ -1250,10 +1280,25 @@ mod tests {
     }
 
     #[test]
-    fn hhmm_is_utc_and_zero_padded() {
+    fn hhmm_local_is_local_time_not_utc_and_zero_padded() {
+        // 09:05:59 UTC：状态行必须显示**本机时区**的墙钟时间（UTC+8 下是 17:05），
+        // 而不是 UTC（旧实现显示 09:05，用户会以为时间错了）。
         let at = UNIX_EPOCH + Duration::from_secs(9 * 3600 + 5 * 60 + 59);
-        assert_eq!(hhmm_utc(at), "09:05");
-        assert_eq!(hhmm_utc(UNIX_EPOCH), "00:00");
+        let local = hhmm_local(at);
+        assert_eq!(local.len(), 5, "必须是 HH:MM：{local}");
+        assert_eq!(&local[2..3], ":", "{local}");
+        let utc = chrono::DateTime::<chrono::Utc>::from(at)
+            .format("%H:%M")
+            .to_string();
+        let offset = chrono::Local::now().offset().local_minus_utc();
+        if offset == 0 {
+            assert_eq!(local, utc, "UTC 机器上本地时间等于 UTC");
+        } else {
+            assert_ne!(
+                local, utc,
+                "必须显示本地时间，不能再是 UTC：{local} vs {utc}"
+            );
+        }
     }
 
     #[test]
@@ -1270,12 +1315,14 @@ mod tests {
         status.outbox = 2;
         assert!(status.line(now).contains("待发送 2"));
 
-        status.state = StatusState::Synced {
-            at: UNIX_EPOCH + Duration::from_secs(8 * 3600 + 42 * 60),
-        };
+        let synced_at = UNIX_EPOCH + Duration::from_secs(8 * 3600 + 42 * 60);
+        status.state = StatusState::Synced { at: synced_at };
         assert_eq!(
             status.line(now),
-            "已同步 08:42 · 已接收·待应用 3 · 待发送 2"
+            format!(
+                "已同步 {} · 已接收·待应用 3 · 待发送 2",
+                hhmm_local(synced_at)
+            )
         );
 
         status.state = StatusState::Retry {
@@ -1507,6 +1554,89 @@ mod tests {
         assert_eq!(network.security_category(), None);
         assert!(matches!(network.status().state, StatusState::Retry { .. }));
         assert!(!network.scheduler().is_paused(), "网络错误不得停掉调度器");
+    }
+
+    /// 现场回归（`UnrecognisedName`）：对端 TLS alert 只退避，**不**进入安全暂停。
+    #[test]
+    fn tls_peer_alert_retries_with_backoff_instead_of_pausing() {
+        let clock = TestClock::new();
+        let mut auto = auto_with(&clock, AutoSyncConfig::new().no_ticker());
+        let backlog = Backlog {
+            outbox: 1,
+            inbox: 0,
+        };
+        let start = clock.now();
+        assert!(auto.on_startup(start).is_start());
+        auto.begin_auto_round(Trigger::Startup, backlog);
+        let decision = auto.finish_round(
+            RoundOutcome {
+                success: false,
+                error: Some(
+                    "同步失败（Prepare）：relay TLS 握手失败：received fatal alert: UnrecognisedName"
+                        .to_owned(),
+                ),
+                deferred_by_gate: false,
+                frozen: None,
+            },
+            backlog,
+            start + Duration::from_secs(1),
+        );
+        assert_eq!(decision, Decision::Wait(SkipReason::Backoff));
+        assert_eq!(auto.security_category(), None, "握手 alert 不是安全暂停");
+        assert!(!auto.scheduler().is_paused(), "调度器必须继续退避重试");
+        assert!(matches!(auto.status().state, StatusState::Retry { .. }));
+
+        // 退避到期后自动再试一次：不会停在原地等人工处理（退避带 jitter，按窗口推进）。
+        let until = auto
+            .scheduler()
+            .backoff_until()
+            .expect("可重试失败必须进退避");
+        clock.advance(until.saturating_duration_since(clock.now()) + Duration::from_secs(1));
+        assert!(auto.tick(clock.now()).is_start());
+    }
+
+    /// 安全暂停的人工出口：只清内存暂停（不清 pin/信任），清完手动同步可以启动。
+    #[test]
+    fn security_review_retry_clears_only_the_in_memory_pause() {
+        let clock = TestClock::new();
+        let mut auto = auto_with(&clock, AutoSyncConfig::new().no_ticker());
+        let backlog = Backlog {
+            outbox: 1,
+            inbox: 0,
+        };
+        let start = clock.now();
+        assert!(auto.on_startup(start).is_start());
+        auto.begin_auto_round(Trigger::Startup, backlog);
+        let failed_at = start + Duration::from_secs(1);
+        let decision = auto.finish_round(
+            RoundOutcome {
+                success: false,
+                error: Some("同步失败（Prepare）：TLS 校验失败：certificate expired".to_owned()),
+                deferred_by_gate: false,
+                frozen: None,
+            },
+            backlog,
+            failed_at,
+        );
+        assert_eq!(decision, Decision::Wait(SkipReason::SecurityPaused));
+        assert_eq!(auto.security_category(), Some(SecurityCategory::Tls));
+
+        assert!(
+            auto.clear_security_pause(),
+            "安全暂停必须能被人工核对后清除"
+        );
+        assert_eq!(auto.security_category(), None);
+        assert!(!auto.scheduler().is_paused());
+        assert!(matches!(auto.status().state, StatusState::Idle));
+        assert!(
+            !auto.clear_security_pause(),
+            "没有安全暂停时返回 false（不假报已处理）"
+        );
+
+        // 清完后手动同步可启动；信任/ pin 没有被改动，本轮仍走完整校验。
+        let decision = auto.request_manual(failed_at + Duration::from_secs(2));
+        assert!(decision.is_start(), "{decision:?}");
+        assert_eq!(auto.origin(), Some(OpOrigin::Manual));
     }
 
     #[test]

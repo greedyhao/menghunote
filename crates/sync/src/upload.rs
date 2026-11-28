@@ -14,10 +14,13 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use sha2::{Digest, Sha256};
 
+use std::time::Instant;
+
 use crate::device::DeviceSigningKey;
 use crate::error::SyncError;
 use crate::keys::{derive_object_key, RootSecretV1};
 use crate::relay::{ObjectSubmission, RelayClient, UpdateStatus};
+use crate::trace;
 use crate::{DeviceId, ObjectId, VaultId};
 use menghunote_sync_proto::{
     cap_plain, expected_part_plain_len, object_commit_signing_input, object_digest_input,
@@ -631,6 +634,17 @@ fn fetch_verified_asset_inner<C: RelayClient>(
         message_id: derived_message_id,
         producer_device_id: [0u8; 16],
     };
+    let object_hex = crate::ids::hex_of(expected.object_id);
+    trace::info(
+        "asset",
+        format!(
+            "开始 ASSET {}：parts={} total={}B",
+            &object_hex[..16],
+            expected.part_count,
+            expected.total_len
+        ),
+    );
+    let started = Instant::now();
     let (header, plaintext) = fetch_object_inner(
         client,
         root,
@@ -683,6 +697,15 @@ fn fetch_verified_asset_inner<C: RelayClient>(
         .get(data_start..)
         .ok_or(SyncError::Object("ASSET 明文数据越界"))?
         .to_vec();
+    trace::info(
+        "asset",
+        format!(
+            "完成 ASSET {}：{}B（{:.1}ms）",
+            &object_hex[..16],
+            byte_len,
+            started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
     Ok((
         VerifiedAssetFacts {
             real_sha256,
@@ -885,8 +908,30 @@ fn fetch_object_inner<C: RelayClient>(
     digests
         .try_reserve_exact(part_count as usize)
         .map_err(|_| SyncError::Object("读回对象分片数超出可分配容量"))?;
+    let object_hex = crate::ids::hex_of(object_id);
     for index in 0..part_count {
-        let bytes = client.part(object_id, index)?;
+        let part_started = Instant::now();
+        let bytes = match client.part(object_id, index) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                trace::error(
+                    "object",
+                    format!(
+                        "{object_type:?} 分片 {index}/{part_count} 下载失败（object={}）：{error}",
+                        &object_hex[..16]
+                    ),
+                );
+                return Err(error);
+            }
+        };
+        trace::info(
+            "object",
+            format!(
+                "{object_type:?} 分片 {index}/{part_count} {}B（{:.1}ms）",
+                bytes.len(),
+                part_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
         let envelope = Envelope::decode(&bytes)?;
         if envelope.header.object_type != object_type
             || envelope.header.object_id != *object_id

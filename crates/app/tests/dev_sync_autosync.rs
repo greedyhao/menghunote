@@ -1467,6 +1467,37 @@ async fn backoff_jitter_and_permanent_failures_pause_for_attention(cx: &mut Test
         status(&mut c, &host).state,
         StatusState::SecurityPaused { .. }
     ));
+
+    // 人工出口（设置页「我已核对，重试同步」）：只清内存暂停并**真的**再跑一轮，
+    // 不清 pin/信任、不改配置；本轮成功即恢复「已同步」。
+    {
+        let mut script = shared.0.lock().expect("脚本锁");
+        script.fail = None;
+        shared.1.notify_all();
+    }
+    with_shell(&mut c, &host, |shell, cx| {
+        shell.dev_sync_retry_after_security_review(cx)
+    })
+    .expect("安全暂停后必须允许人工核对重试");
+    pump_until(
+        &mut c,
+        &host,
+        Some(&shared),
+        "核对后重试收尾",
+        |cx, host| !in_progress(cx, host) && last_sync(cx, host).is_some_and(|r| r.is_ok()),
+    );
+    assert!(
+        status_line(&mut c, &host).starts_with("已同步"),
+        "核对后重试成功必须恢复状态行：{}",
+        status_line(&mut c, &host)
+    );
+    assert_eq!(
+        read_shell(&mut c, &host, |shell, _app| shell
+            .dev_sync_auto()
+            .and_then(|auto| auto.security_category())),
+        None,
+        "重试成功后不得残留安全暂停"
+    );
 }
 
 // ---------------------------------------------------------------------------

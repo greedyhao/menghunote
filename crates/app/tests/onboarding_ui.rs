@@ -2890,6 +2890,10 @@ async fn settings_fingerprint_shows_and_copies_only_public_values(cx: &mut TestA
     ] {
         expect_bounds(cx, selector);
     }
+    assert!(
+        cx.debug_bounds("settings-security-retry").is_none(),
+        "没有安全暂停时不得渲染「我已核对，重试同步」"
+    );
     open_settings_nav(cx, "relay");
     for selector in ["settings-relay", "settings-relay-mode-hint"] {
         expect_bounds(cx, selector);
@@ -2990,7 +2994,11 @@ async fn settings_fingerprint_without_pin_says_not_trusted(cx: &mut TestAppConte
     open_settings_nav(cx, "security");
     assert!(cx.debug_bounds("settings-copy-fingerprint").is_some());
     expect_bounds(cx, "settings-security-category");
-    for absent in ["settings-reset-pin", "settings-trust-any"] {
+    for absent in [
+        "settings-reset-pin",
+        "settings-trust-any",
+        "settings-security-retry",
+    ] {
         assert!(cx.debug_bounds(absent).is_none());
     }
 }

@@ -428,31 +428,28 @@ pub fn format_data_rights(bits: u32) -> String {
     }
 }
 
-/// Unix 秒 → `YYYY-MM-DD HH:MM UTC`（纯算术，不引依赖）。
+/// Unix 秒 → `YYYY-MM-DD HH:MM`（**本地时间**）。
+///
+/// 2026-11-25 从 `… UTC` 改为本地时间：cap 生效/过期、审批签署/截止都是给用户看的
+/// 墙钟时刻，显示 UTC 会与身边的日期时间差一个时区（UTC+8 下少 8 小时）。
+/// 偏移按**该时刻**取（跨 DST 正确）；`chrono` 已是 app 的直接依赖。
 #[must_use]
-pub fn format_unix_utc(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        rem / 3_600,
-        (rem % 3_600) / 60
-    )
+pub fn format_unix_local(secs: u64) -> String {
+    let Some(utc) = i64::try_from(secs)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+    else {
+        return "—".to_owned();
+    };
+    format_unix_in(utc, &chrono::Local)
 }
 
-/// Howard Hinnant 的 `civil_from_days`（1970-01-01 为 0）。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if month <= 2 { year + 1 } else { year }, month, day)
+/// 纯换算：给定 UTC 时刻与时区，输出 `YYYY-MM-DD HH:MM`（生产用 `Local`，测试用固定偏移）。
+fn format_unix_in<Tz: chrono::TimeZone>(utc: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    utc.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string()
 }
 
 /// 错误/提示的**脱敏摘要**：遮恢复码、URL、绝对路径与长 token，再截断。
@@ -1213,8 +1210,8 @@ impl ManagementPanel {
                 short_id(&cap.cap_id),
                 short_id(&cap.subject_device_id),
                 format_scopes(cap.scopes),
-                format_unix_utc(cap.not_before),
-                format_unix_utc(cap.expires_at),
+                format_unix_local(cap.not_before),
+                format_unix_local(cap.expires_at),
                 cap.granted_rev,
                 if cap.revoked {
                     "已撤销".to_owned()
@@ -1370,8 +1367,8 @@ impl ManagementPanel {
                     short_hash(&approval.prev_control_hash),
                     approval.authz_rev,
                     approval.authority_rev,
-                    format_unix_utc(approval.signed_at),
-                    format_unix_utc(approval.not_after)
+                    format_unix_local(approval.signed_at),
+                    format_unix_local(approval.not_after)
                 ),
             ))
             .child(self.line(
@@ -1635,7 +1632,7 @@ impl ManagementPanel {
                         self.snapshot.authority_rev,
                         self.snapshot
                             .last_refresh_unix
-                            .map_or_else(|| "—".to_owned(), format_unix_utc)
+                            .map_or_else(|| "—".to_owned(), format_unix_local)
                     ),
                 ))
                 .child(self.small_line(
@@ -2286,7 +2283,7 @@ pub fn build_snapshot(
             format!(
                 "{} 到期 {}",
                 format_scopes(cap.scopes.bits()),
-                format_unix_utc(cap.expires_at)
+                format_unix_local(cap.expires_at)
             )
         } else {
             format!("{}（此刻无效）", format_scopes(cap.scopes.bits()))
@@ -2516,10 +2513,27 @@ mod tests {
     }
 
     #[test]
-    fn unix_formatter_matches_known_dates() {
-        assert_eq!(format_unix_utc(0), "1970-01-01 00:00 UTC");
-        assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14 22:13 UTC");
-        assert_eq!(format_unix_utc(1_800_000_000), "2027-01-15 08:00 UTC");
+    fn unix_formatter_uses_local_time_and_known_dates() {
+        // 纯换算（固定偏移）：同一时刻在 UTC 与 UTC+8 的墙钟时间。
+        let epoch = chrono::DateTime::from_timestamp(0, 0).expect("1970-01-01");
+        assert_eq!(
+            format_unix_in(epoch, &chrono::FixedOffset::east_opt(0).unwrap()),
+            "1970-01-01 00:00"
+        );
+        assert_eq!(
+            format_unix_in(epoch, &chrono::FixedOffset::east_opt(8 * 3600).unwrap()),
+            "1970-01-01 08:00"
+        );
+        let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("2023-11-14");
+        assert_eq!(
+            format_unix_in(at, &chrono::FixedOffset::east_opt(8 * 3600).unwrap()),
+            "2023-11-15 06:13"
+        );
+        // 本地路径：`YYYY-MM-DD HH:MM`，不再带 "UTC" 后缀。
+        let local = format_unix_local(0);
+        assert_eq!(local.len(), 16, "{local}");
+        assert_eq!(&local[10..11], " ", "{local}");
+        assert!(!local.contains("UTC"), "{local}");
     }
 
     #[test]

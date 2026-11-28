@@ -520,8 +520,8 @@ pub fn classify_join_error(error: &SyncError) -> JoinFailureKind {
         SyncError::RecoveryCode(_) => JoinFailureKind::RecoveryCodeFormat,
         // TLS 链/主机名/有效期失败（ADR 0013 §4）：明确显示，不自动信任。
         SyncError::Tls(_) | SyncError::TransportPolicy(_) => JoinFailureKind::Tls,
-        // 连接被拒/读超时/响应截断。
-        SyncError::Transport(_) => JoinFailureKind::Unreachable,
+        // 连接被拒/读超时/响应截断；对端 TLS alert 同样是瞬时不可达（不是证书结论）。
+        SyncError::Transport(_) | SyncError::TlsHandshake(_) => JoinFailureKind::Unreachable,
         SyncError::RelayApi {
             code, retryable, ..
         } => match code.as_str() {

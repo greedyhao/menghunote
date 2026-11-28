@@ -86,7 +86,7 @@ pub mod state;
 pub mod sync_once;
 
 pub use autosync::{
-    classify_failure, classify_sync_error, durable_backlog, hhmm_utc, AutoSync, AutoSyncConfig,
+    classify_failure, classify_sync_error, durable_backlog, hhmm_local, AutoSync, AutoSyncConfig,
     Backlog, FailureClass, OpOrigin, RoundOutcome, SecurityCategory, StatusState, SyncStatus,
 };
 #[cfg(feature = "dev-sync")]
@@ -98,7 +98,7 @@ pub use identity::{ensure_instance_vault_ready, DevIdentityStore};
 #[cfg(feature = "dev-sync")]
 pub use management::{
     approval_view, build_snapshot, format_data_rights, format_fingerprint_128,
-    format_fingerprint_256, format_scopes, format_unix_utc, key_fingerprint,
+    format_fingerprint_256, format_scopes, format_unix_local, key_fingerprint,
     sanitize_management_text, short_hash, short_id, ApprovalView, CapView, DeviceStatusView,
     DeviceView, ManagementArtifact, ManagementCommand, ManagementEvent, ManagementPanel,
     ManagementReport, ManagementRunConfig, ManagementRunner, ManagementService, ManagementSnapshot,

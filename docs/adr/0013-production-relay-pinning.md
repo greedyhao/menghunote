@@ -202,6 +202,17 @@
   状态行「需要处理：安全暂停（<类别>）」、`sync-status-error` 指向「设置 → 安全指纹」；
   **手动同步也被拒绝**（`SkipReason::SecurityPaused`），不自动清 pin/不盲信；网络错误
   仍按 5/10/20…退避。设置页显示错误类别与指纹。
+- **TLS 分类细化（2026-11-25，现场修复）**：§4 的"TLS 故障 → SecurityPaused"只适用于
+  **本地证书校验失败**（`rustls::Error::InvalidCertificate`：链/主机名/有效期/信任根）。
+  对端在握手中返回的致命 alert（如 `received fatal alert: UnrecognisedName`，入口按 SNI
+  拒绝时的典型响应）与握手协议失败改为 `SyncError::TlsHandshake`：握手没有建立、没有
+  对端身份被接受/信任，**按网络错误退避重试**，不再永久停在 `SecurityPaused`。
+  依据：现场一次瞬时 alert 就把同步停在"安全暂停"，只能重启恢复；退避重试不改变任何
+  信任事实，也不清 pin，安全性不下降。证书校验失败仍是确定性拒绝（不重试）。
+- **安全暂停的人工出口（2026-11-25）**：设置 →「安全」→ 安全指纹区新增
+  `settings-security-retry`「我已核对，重试同步」（仅在暂停时渲染）。它只清**内存**暂停
+  并请求一次手动同步；不清 durable pin/信任、不改配置，本轮仍完整校验 TLS/控制链，
+  失败会重新进入安全暂停/退避。此前暂停后除重启外没有恢复路径。
 - **启动 pending 对账**：`AppRoot::open_instance` 在构造 `AppShell` 前调用
   `init_session::reconcile`：无 pending → no-op（不联网）；`Prepared` → 安全放弃；
   `Done` → 清理；已请求 + 有身份 → 补 finalize（不重复 genesis/enroll）；无身份/损坏/

@@ -45,6 +45,7 @@ use crate::relay::{
     SlotUpload, UpdateOutcome, UpdateStatus, UpdateSubmission, VerifiedActivationT,
 };
 use crate::rotation::ManagerTransitionV1;
+use crate::trace;
 use crate::{DeviceId, ObjectId, VaultId};
 use menghunote_sync_proto::{
     activation_t_signing_input, auth_signing_input, device_cert_signed_bytes,
@@ -54,7 +55,7 @@ use menghunote_sync_proto::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // 传输层（含 TLS 门禁）已拆到 `http_transport`；这里重导出，保持既有 `http_relay::*` 路径可用。
 pub use crate::http_transport::{
@@ -905,6 +906,7 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
     }
 
     fn authenticate(&mut self, now: u64) -> Result<(), SyncError> {
+        trace::info("auth", "设备认证开始（challenge → token）");
         let body = cbor::encode(vec![
             (0, cbor::uint(1)), // realm = device
             (1, cbor::bytes(self.config.device_id)),
@@ -980,6 +982,10 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
             return Err(SyncError::RelayWire("token 为空"));
         }
         self.token = Some(TokenState { token, expires_at });
+        trace::info(
+            "auth",
+            format!("设备认证完成（token 有效期到 {expires_at}）"),
+        );
         Ok(())
     }
 
@@ -1000,6 +1006,13 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
         // 控制成员缓存一起失效（relay 在鉴权阶段就拒绝，请求本身没有副作用）。
         // 这里清缓存后只重新认证重试**一次**：被吊销设备即使重认证也会继续 REVOKED，
         // 因此不会形成重认证环；活跃设备则能透明地跨过别人吊销带来的版本推进。
+        trace::warn(
+            "relay",
+            format!(
+                "{method} {} 收到 403 REVOKED：清 token/控制缓存后重试一次",
+                trace::redact_path(&path)
+            ),
+        );
         self.clear_auth_cache();
         self.send_once(method, &path, content_type, body)
     }
@@ -1016,12 +1029,37 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
         if let Some(content_type) = content_type {
             headers.push(("content-type".to_owned(), content_type.to_owned()));
         }
-        self.transport.send(&HttpRequest {
+        let body_len = body.len();
+        let logged_path = trace::redact_path(path);
+        trace::info(
+            "relay",
+            format!("{method} {logged_path} 请求体 {body_len}B"),
+        );
+        let started = Instant::now();
+        let result = self.transport.send(&HttpRequest {
             method,
             path: path.to_owned(),
             headers,
             body,
-        })
+        });
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &result {
+            Ok(response) => trace::info(
+                "relay",
+                format!(
+                    "{method} {logged_path} -> HTTP {} {}B（{elapsed_ms:.1}ms）",
+                    response.status,
+                    response.body.len()
+                ),
+            ),
+            Err(error) => trace::error(
+                "relay",
+                format!(
+                    "{method} {logged_path} 失败（{elapsed_ms:.1}ms，请求体 {body_len}B）：{error}"
+                ),
+            ),
+        }
+        result
     }
 
     fn send_cbor(

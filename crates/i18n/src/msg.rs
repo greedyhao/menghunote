@@ -133,6 +133,8 @@ define_messages! {
         FINGERPRINT_UNOPENED = "settings.fingerprint.unopened";
         FINGERPRINT_INSTANCE_CLOSED = "settings.fingerprint.instance_closed";
         FINGERPRINT_INSTANCE_CLOSED_DETAIL = "settings.fingerprint.instance_closed_detail";
+        // 安全暂停后"核对完再试一次"的唯一人工出口（只清内存暂停，不清 pin/信任）。
+        SECURITY_RETRY = "settings.fingerprint.retry";
         VAULT_ID = "settings.vault_id";
         DEVICE_ID = "settings.device_id";
         VAULT_PATH = "settings.vault_path";

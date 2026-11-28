@@ -32,6 +32,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use crate::error::SyncError;
+use crate::trace;
 
 /// 明文 http 开发开关的环境变量名（只对 loopback 目标生效；`1`/`true`/`yes` 视为开启）。
 pub const ALLOW_PLAINTEXT_HTTP_ENV: &str = "MENGHUNOTE_ALLOW_PLAINTEXT_HTTP";
@@ -109,7 +110,8 @@ pub struct HttpResponse {
 pub trait HttpTransport {
     /// 发送请求并返回响应。
     ///
-    /// 网络/读截断返回 [`SyncError::Transport`]；TLS 校验失败返回 [`SyncError::Tls`]；
+    /// 网络/读截断返回 [`SyncError::Transport`]；本地证书校验失败返回 [`SyncError::Tls`]；
+    /// 对端 alert/握手协议失败返回 [`SyncError::TlsHandshake`]（可重试，不是信任结论）；
     /// 明文/重定向策略拒绝返回 [`SyncError::TransportPolicy`]。
     fn send(&mut self, request: &HttpRequest) -> Result<HttpResponse, SyncError>;
 }
@@ -366,10 +368,12 @@ impl StdTcpTransport {
     /// 失败一律映射成 [`SyncError::Transport`]（不 panic、不把底层地址/原因拼进消息：
     /// relay 地址不是秘密，但错误文本要能被上层稳定分类）。
     fn connect(&self, deadline: Option<Instant>) -> Result<TcpStream, SyncError> {
+        let started = Instant::now();
         let mut timeout = self.connect_timeout;
         if let Some(at) = deadline {
             let remaining = at.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                trace::error("http", "连接 relay 超时：请求总 deadline 已耗尽");
                 return Err(SyncError::Transport(
                     "连接 relay 超时（请求总 deadline 已耗尽）",
                 ));
@@ -378,26 +382,57 @@ impl StdTcpTransport {
         }
         // `connect_timeout` 对 0 会 panic，统一夹到 1ms。
         let timeout = timeout.max(MIN_TIMEOUT);
-        let addrs = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|_| SyncError::Transport("解析 relay 地址失败"))?;
+        let addrs = match (self.host.as_str(), self.port).to_socket_addrs() {
+            Ok(addrs) => addrs,
+            Err(error) => {
+                trace::error("http", format!("解析 relay 地址失败：{error}"));
+                return Err(SyncError::Transport("解析 relay 地址失败"));
+            }
+        };
         let mut timed_out = false;
         let mut attempted = 0usize;
         for addr in addrs {
             attempted += 1;
+            let attempt_started = Instant::now();
             match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    trace::info(
+                        "http",
+                        format!(
+                            "TCP 连接 {addr} 成功（{:.1}ms）",
+                            attempt_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    return Ok(stream);
+                }
                 Err(err) => {
                     timed_out |= matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock);
+                    trace::warn(
+                        "http",
+                        format!(
+                            "TCP 连接 {addr} 失败（{:.1}ms）：{err}",
+                            attempt_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
                 }
             }
         }
         if attempted == 0 {
+            trace::error("http", "relay 地址解析结果为空");
             return Err(SyncError::Transport("relay 地址解析结果为空"));
         }
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if timed_out {
+            trace::error(
+                "http",
+                format!("连接 relay 超时（{elapsed:.1}ms，试过 {attempted} 个地址）"),
+            );
             Err(SyncError::Transport("连接 relay 超时"))
         } else {
+            trace::error(
+                "http",
+                format!("连接 relay 失败（{elapsed:.1}ms，试过 {attempted} 个地址）"),
+            );
             Err(SyncError::Transport("连接 relay 失败"))
         }
     }
@@ -411,31 +446,78 @@ impl StdTcpTransport {
         request: &HttpRequest,
         deadline: Option<Instant>,
     ) -> Result<RawResponse, SyncError> {
+        let started = Instant::now();
         let io_timeout = match deadline {
             None => self.timeout,
             Some(at) => {
                 let remaining = at.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    trace::error("http", "请求超时：总 deadline 已耗尽");
                     return Err(SyncError::Transport("请求超时（总 deadline 已耗尽）"));
                 }
                 remaining.min(self.timeout).max(MIN_TIMEOUT)
             }
         };
+        trace::info(
+            "http",
+            format!(
+                "{} {} → {}://{}:{}（io_timeout={:.0}ms）",
+                request.method,
+                trace::redact_path(&request.path),
+                self.scheme.as_str(),
+                self.host,
+                self.port,
+                io_timeout.as_secs_f64() * 1000.0
+            ),
+        );
         let stream = self.connect(deadline)?;
-        stream
-            .set_read_timeout(Some(io_timeout))
-            .map_err(|_| SyncError::Transport("设置读超时失败"))?;
-        stream
-            .set_write_timeout(Some(io_timeout))
-            .map_err(|_| SyncError::Transport("设置写超时失败"))?;
+        if let Err(error) = stream.set_read_timeout(Some(io_timeout)) {
+            trace::error("http", format!("设置读超时失败：{error}"));
+            return Err(SyncError::Transport("设置读超时失败"));
+        }
+        if let Err(error) = stream.set_write_timeout(Some(io_timeout)) {
+            trace::error("http", format!("设置写超时失败：{error}"));
+            return Err(SyncError::Transport("设置写超时失败"));
+        }
         let host_header = self.host_header();
         let raw = match self.scheme {
             Scheme::Http => {
                 let mut stream = stream;
-                write_request(&mut stream, request, &host_header)
-                    .map_err(|_| SyncError::Transport("写请求失败"))?;
-                read_plain_response(&mut stream)
-                    .map_err(|_| SyncError::Transport("读响应失败/被截断"))?
+                let write_started = Instant::now();
+                if let Err(error) = write_request(&mut stream, request, &host_header) {
+                    trace::error(
+                        "http",
+                        format!(
+                            "写请求失败（{:.1}ms）：{error}",
+                            write_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    return Err(SyncError::Transport("写请求失败"));
+                }
+                let read_started = Instant::now();
+                match read_plain_response(&mut stream) {
+                    Ok(raw) => {
+                        trace::info(
+                            "http",
+                            format!(
+                                "明文响应 {}B（{:.1}ms）",
+                                raw.len(),
+                                read_started.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        );
+                        raw
+                    }
+                    Err(error) => {
+                        trace::error(
+                            "http",
+                            format!(
+                                "读响应失败/被截断（{:.1}ms）：{error}",
+                                read_started.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        );
+                        return Err(SyncError::Transport("读响应失败/被截断"));
+                    }
+                }
             }
             Scheme::Https => {
                 let config = self.tls_config()?;
@@ -446,14 +528,89 @@ impl StdTcpTransport {
                     .map_err(|err| SyncError::Tls(format!("构建 TLS 连接失败：{err}")))?;
                 let mut tls = StreamOwned::new(connection, stream);
                 // 先单独完成握手：证书链/主机名/有效期错误在这里变成 Tls，不混进后续 IO。
+                let handshake_started = Instant::now();
                 if let Err(err) = tls.conn.complete_io(&mut tls.sock) {
-                    return Err(map_tls_io(err));
+                    let mapped = map_tls_io(err);
+                    trace::error(
+                        "http",
+                        format!(
+                            "TLS 握手失败（{:.1}ms）：{mapped}",
+                            handshake_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    return Err(mapped);
                 }
-                write_request(&mut tls, request, &host_header).map_err(map_tls_io)?;
-                read_tls_response(&mut tls)?
+                trace::info(
+                    "http",
+                    format!(
+                        "TLS 握手完成（{:.1}ms）",
+                        handshake_started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+                let write_started = Instant::now();
+                if let Err(err) = write_request(&mut tls, request, &host_header) {
+                    trace::error("http", format!("TLS 写请求底层错误：{err}"));
+                    let mapped = map_tls_io(err);
+                    trace::error(
+                        "http",
+                        format!(
+                            "TLS 写请求失败（{:.1}ms）：{mapped}",
+                            write_started.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    return Err(mapped);
+                }
+                let read_started = Instant::now();
+                match read_tls_response(&mut tls) {
+                    Ok(raw) => {
+                        trace::info(
+                            "http",
+                            format!(
+                                "TLS 响应 {}B（{:.1}ms）",
+                                raw.len(),
+                                read_started.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        );
+                        raw
+                    }
+                    Err(error) => {
+                        trace::error(
+                            "http",
+                            format!(
+                                "TLS 读响应失败（{:.1}ms）：{error}",
+                                read_started.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        );
+                        return Err(error);
+                    }
+                }
             }
         };
-        parse_raw_response(&raw)
+        match parse_raw_response(&raw) {
+            Ok(parsed) => {
+                trace::info(
+                    "http",
+                    format!(
+                        "HTTP {} body={}B（总 {:.1}ms）",
+                        parsed.status,
+                        parsed.body.len(),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+                Ok(parsed)
+            }
+            Err(error) => {
+                trace::error(
+                    "http",
+                    format!(
+                        "解析响应失败（{}B，总 {:.1}ms）：{error}",
+                        raw.len(),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+                Err(error)
+            }
+        }
     }
 
     /// 延迟装配 TLS 客户端配置（系统根 + 注入根）。
@@ -648,14 +805,27 @@ fn read_tls_response<S: Read>(stream: &mut S) -> Result<Vec<u8>, SyncError> {
     match stream.read_to_end(&mut raw) {
         Ok(_) => Ok(raw),
         Err(err) if err.kind() == ErrorKind::UnexpectedEof && !raw.is_empty() => Ok(raw),
-        Err(err) => Err(map_tls_io(err)),
+        Err(err) => {
+            trace::error(
+                "http",
+                format!("TLS 读响应底层错误（已读 {}B）：{err}", raw.len()),
+            );
+            Err(map_tls_io(err))
+        }
     }
 }
 
-/// 把 rustls 的 IO 错误拆成"证书/协议失败（不可重试）"与"网络失败（可重试）"。
+/// 把 rustls 的 IO 错误拆成三类（分类决定上层是退避重试还是安全暂停）：
+///
+/// - **本地证书校验失败**（`InvalidCertificate`/`InvalidCertRevocationList`）→
+///   [`SyncError::Tls`]：我们收到了对端证书、且它没通过信任规则，重试不会变合法；
+/// - **对端 alert / 握手协议错误** → [`SyncError::TlsHandshake`]：握手没有建立，没有
+///   任何对端身份被接受或信任（`received fatal alert: UnrecognisedName` 属于此类，常见于
+///   入口按 SNI 拒绝/链路干扰/隧道抖动），**必须可重试**，不能当成安全暂停；
+/// - **纯网络/IO 失败** → [`SyncError::Transport`]（可重试）。
 fn map_tls_io(error: std::io::Error) -> SyncError {
     if let Some(cause) = rustls_cause(&error) {
-        return SyncError::Tls(cause);
+        return classify_rustls_error(cause);
     }
     match error.kind() {
         ErrorKind::UnexpectedEof => SyncError::Transport("relay 连接被对端关闭（响应不完整）"),
@@ -664,16 +834,29 @@ fn map_tls_io(error: std::io::Error) -> SyncError {
     }
 }
 
+/// rustls 错误 → 上层分类（语义见 [`map_tls_io`]）。
+fn classify_rustls_error(error: &rustls::Error) -> SyncError {
+    match error {
+        // 只有"收到的证书没通过本地信任规则"才是确定性拒绝（安全暂停）。
+        rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_) => {
+            SyncError::Tls(error.to_string())
+        }
+        // 对端 alert（例如 `received fatal alert: UnrecognisedName`）与握手协议错误：
+        // 握手没有建立，信任事实没有任何变化；按传输失败退避重试。
+        _ => SyncError::TlsHandshake(error.to_string()),
+    }
+}
+
 /// 从 `io::Error` 的 cause 链里找 `rustls::Error`（握手失败时 rustls 用它包装证书错误）。
-fn rustls_cause(error: &std::io::Error) -> Option<String> {
+fn rustls_cause(error: &std::io::Error) -> Option<&rustls::Error> {
     let inner = error.get_ref()?;
     if let Some(cause) = inner.downcast_ref::<rustls::Error>() {
-        return Some(cause.to_string());
+        return Some(cause);
     }
     let mut source = inner.source();
     while let Some(current) = source {
         if let Some(cause) = current.downcast_ref::<rustls::Error>() {
-            return Some(cause.to_string());
+            return Some(cause);
         }
         source = current.source();
     }
@@ -886,6 +1069,39 @@ mod tests {
     }
 
     #[test]
+    fn peer_tls_alerts_are_retryable_handshake_failures_not_certificate_pauses() {
+        use rustls::AlertDescription;
+
+        // 现场：入口按 SNI 拒绝 → 客户端收到 `received fatal alert: UnrecognisedName`。
+        // 握手没有建立、没有对端身份被信任：必须可重试，不能进安全暂停。
+        let alert = classify_rustls_error(&rustls::Error::AlertReceived(
+            AlertDescription::UnrecognisedName,
+        ));
+        assert!(
+            matches!(
+                &alert,
+                SyncError::TlsHandshake(message) if message.contains("UnrecognisedName")
+            ),
+            "对端 alert 必须是握手失败：{alert:?}"
+        );
+        assert!(alert.is_retryable(), "对端 alert 必须可重试：{alert:?}");
+
+        let no_cert = classify_rustls_error(&rustls::Error::NoCertificatesPresented);
+        assert!(matches!(no_cert, SyncError::TlsHandshake(_)), "{no_cert:?}");
+        assert!(no_cert.is_retryable(), "{no_cert:?}");
+
+        // 对照：本地证书校验失败仍是确定性拒绝（不可重试）。
+        let expired = classify_rustls_error(&rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Expired,
+        ));
+        assert!(matches!(expired, SyncError::Tls(_)), "{expired:?}");
+        assert!(
+            !expired.is_retryable(),
+            "证书校验失败不能变成可重试：{expired:?}"
+        );
+    }
+
+    #[test]
     fn request_deadline_cuts_off_a_silent_peer() {
         let (addr, handle) = silent_peer();
         let mut transport = StdTcpTransport::new_with_policy(
@@ -910,6 +1126,13 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(10),
             "总 deadline 必须生效（默认读写超时是 30s，不能真等满）：{elapsed:?}"
+        );
+        // 失败必须留下可粘贴的诊断轨迹（不是为了断言而断言：现场"relay 传输失败"
+        // 只有一句静态文案，用户无从判断卡在哪一步）。
+        assert_eq!(
+            trace::last_error().map(|event| event.scope),
+            Some("http"),
+            "传输失败必须记录 http 错误轨迹"
         );
         handle.join().expect("silent peer 线程应正常退出");
     }

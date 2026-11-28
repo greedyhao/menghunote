@@ -1528,6 +1528,10 @@ impl DevLocalRunner {
         // 三阶段共用同一个 local_dev context（预算/pin 策略只有一处来源）。
         let context = self.relay_context()?;
         eprintln!("[dev-sync] 两阶段同步开始 op={op_id} relay={}", self.relay);
+        menghunote_sync::trace::info(
+            "round",
+            format!("两阶段同步开始 op={op_id} relay={}", self.relay),
+        );
 
         // ---------- 1) Prepare：网络阶段，不持闸 ----------
         events(Event::Progress {
@@ -1538,8 +1542,14 @@ impl DevLocalRunner {
         let (prepare, ready) = {
             let vault = self.open_vault()?;
             let identity = self.load_identity()?;
-            let prepare = DevLocal::sync_prepare(&context, &vault, identity, None)
-                .map_err(|error| format!("同步失败（Prepare）：{error}"))?;
+            menghunote_sync::trace::info("round", "阶段 Prepare（网络，不持闸）");
+            let prepare =
+                DevLocal::sync_prepare(&context, &vault, identity, None).map_err(|error| {
+                    eprintln!("[dev-sync] Prepare 失败 op={op_id}：{error}");
+                    menghunote_sync::trace::error("prepare", format!("失败：{error}"));
+                    menghunote_sync::trace::dump_recent(40);
+                    format!("同步失败（Prepare）：{error}")
+                })?;
             // "已接收·待应用"：verified 且落在 durable 连续前缀内、尚未集成的行
             // （ADR 0012：收到 ≠ 已应用，面板必须能显示这个数）。
             let ready = menghunote_storage::count_inbox_ready(&vault).unwrap_or(0);
@@ -1654,7 +1664,12 @@ impl DevLocalRunner {
                         .unwrap_or(u64::MAX),
                     gate.durable_head_seq
                 ),
-                other => format!("同步失败（Integrate）：{other}"),
+                other => {
+                    eprintln!("[dev-sync] Integrate 失败 op={op_id}：{other}");
+                    menghunote_sync::trace::error("integrate", format!("失败：{other}"));
+                    menghunote_sync::trace::dump_recent(40);
+                    format!("同步失败（Integrate）：{other}")
+                }
             })?
         };
         let projection_note = if integrated.integrate.projected {
@@ -1700,8 +1715,14 @@ impl DevLocalRunner {
         let finish = {
             let vault = self.open_vault()?;
             let identity = self.load_identity()?;
-            let finish = DevLocal::sync_finish(&context, &vault, identity, None)
-                .map_err(|error| format!("同步失败（Finish）：{error}"))?;
+            menghunote_sync::trace::info("round", "阶段 Finish（tail+ACK）");
+            let finish =
+                DevLocal::sync_finish(&context, &vault, identity, None).map_err(|error| {
+                    eprintln!("[dev-sync] Finish 失败 op={op_id}：{error}");
+                    menghunote_sync::trace::error("finish", format!("失败：{error}"));
+                    menghunote_sync::trace::dump_recent(40);
+                    format!("同步失败（Finish）：{error}")
+                })?;
             eprintln!(
                 "[dev-sync] Finish 完成 op={op_id} tail={} ack={}/{}",
                 finish.push.acked, finish.ack.received_seq, finish.ack.integrated_seq

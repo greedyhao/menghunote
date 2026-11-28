@@ -508,6 +508,15 @@ impl Scheduler {
         self.decide(now)
     }
 
+    /// 只清掉 `Paused`，**不做派发决策**。
+    ///
+    /// 给"安全暂停 → 用户核对后重试"用：调用方紧接着会按手动语义启动一轮，这里不能
+    /// 先 `decide`（否则可能吃掉 pending 并把 `running` 置真，手动请求反而被
+    /// `SkipReason::Running` 拒绝）。
+    pub fn clear_pause(&mut self) {
+        self.paused = None;
+    }
+
     /// 是否已暂停。
     #[must_use]
     pub fn is_paused(&self) -> bool {

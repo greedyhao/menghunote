@@ -2001,9 +2001,10 @@ fn classify_sync_error(error: &SyncError) -> ApprovalFailureV1 {
             status if status >= 500 => ApprovalFailureV1::Server,
             _ => ApprovalFailureV1::Invalid,
         },
-        SyncError::Transport(_) | SyncError::Io(_) | SyncError::Tls(_) => {
-            ApprovalFailureV1::Transport
-        }
+        SyncError::Transport(_)
+        | SyncError::TlsHandshake(_)
+        | SyncError::Io(_)
+        | SyncError::Tls(_) => ApprovalFailureV1::Transport,
         SyncError::Signature => ApprovalFailureV1::Signature,
         SyncError::Proto(_) => ApprovalFailureV1::Invalid,
         _ => ApprovalFailureV1::Mismatch,

@@ -110,7 +110,9 @@ impl InviteCopyFailure {
             SyncError::Unsupported(_) => Self::NoManagerKey,
             SyncError::NeedsTrust(_) | SyncError::PinCorrupt(_) => Self::NotReady,
             SyncError::InstanceMismatch | SyncError::Equivocation(_) => Self::InstanceMismatch,
-            SyncError::Transport(_) | SyncError::TransportPolicy(_) => Self::Unreachable,
+            SyncError::Transport(_)
+            | SyncError::TlsHandshake(_)
+            | SyncError::TransportPolicy(_) => Self::Unreachable,
             SyncError::Tls(_) => Self::Tls,
             SyncError::RelayApi { .. } => Self::Relay,
             _ => Self::Other,

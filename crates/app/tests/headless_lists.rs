@@ -297,3 +297,118 @@ async fn ordered_item_deleted_to_plain_number_has_no_list_state(cx: &mut TestApp
     let (after, _) = load_body_doc(&vault, &doc_id, 1, None).expect("重放正文失败");
     assert_eq!(after.text(), "1. sdf\n2\n");
 }
+
+#[gpui::test]
+async fn tab_indents_list_item_and_shift_tab_outdents(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault_path = dir.path().join("vault.sqlite3");
+    let vault = Vault::open(&vault_path).expect("打开临时 vault");
+    let text = "- a\n- b\n";
+    let doc_id = seed_list_note(&vault, "Tab 缩进", text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器面板必须画出来");
+    // 第二行 `- b`。
+    let y = pane.origin.y + gpui::px(theme::PAD_Y + 22.0 + 10.0);
+    let x = pane.origin.x + gpui::px(theme::PAD_X + 60.0);
+    cx.simulate_click(gpui::point(x, y), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    close_shell(&host, cx);
+
+    let vault = Vault::open(&vault_path).expect("重开 vault");
+    let (after, _head) = load_body_doc(&vault, &doc_id, 1, None).expect("重放正文失败");
+    assert_eq!(
+        after.text(),
+        "- a\n  - b\n",
+        "Tab 必须把 item 缩进到上一个同级 item 的内容列，且不能插入字面制表符"
+    );
+
+    // 再打开一次，Shift+Tab 反缩进回原层级。
+    let vault = Vault::open(&vault_path).expect("重开 vault");
+    let (host, cx) = open_shell(cx, vault);
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器面板必须画出来");
+    let y = pane.origin.y + gpui::px(theme::PAD_Y + 22.0 + 10.0);
+    let x = pane.origin.x + gpui::px(theme::PAD_X + theme::LIST_INDENT_PER_LEVEL + 60.0);
+    cx.simulate_click(gpui::point(x, y), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    close_shell(&host, cx);
+
+    let vault = Vault::open(&vault_path).expect("重开 vault");
+    let (after, _head) = load_body_doc(&vault, &doc_id, 1, None).expect("重放正文失败");
+    assert_eq!(
+        after.text(),
+        "- a\n- b\n",
+        "Shift+Tab 必须回到父级 marker 列"
+    );
+}
+
+#[gpui::test]
+async fn enter_on_empty_checkbox_item_exits_the_list(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault_path = dir.path().join("vault.sqlite3");
+    let vault = Vault::open(&vault_path).expect("打开临时 vault");
+    let text = "- a\n- [ ] \n";
+    let doc_id = seed_list_note(&vault, "空复选框回车", text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器面板必须画出来");
+    // 第二行是空任务项：x 落在复选框右侧。
+    let y = pane.origin.y + gpui::px(theme::PAD_Y + 22.0 + 10.0);
+    let x = pane.origin.x + gpui::px(theme::PAD_X + 80.0);
+    cx.simulate_click(gpui::point(x, y), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    close_shell(&host, cx);
+
+    let vault = Vault::open(&vault_path).expect("重开 vault");
+    let (after, _head) = load_body_doc(&vault, &doc_id, 1, None).expect("重放正文失败");
+    assert_eq!(
+        after.text(),
+        "- a\n\n",
+        "顶级空复选框回车必须删掉整行列表标记，而不是继续创建空任务项/空行"
+    );
+}
+
+#[gpui::test]
+async fn enter_on_empty_nested_checkbox_item_moves_up_one_level(cx: &mut TestAppContext) {
+    let dir = temp_vault_dir();
+    let vault_path = dir.path().join("vault.sqlite3");
+    let vault = Vault::open(&vault_path).expect("打开临时 vault");
+    let text = "- a\n  - [ ] \n";
+    let doc_id = seed_list_note(&vault, "嵌套空复选框回车", text);
+
+    let (host, cx) = open_shell(cx, vault);
+    let pane = cx
+        .debug_bounds("editor-current-doc")
+        .expect("编辑器面板必须画出来");
+    let y = pane.origin.y + gpui::px(theme::PAD_Y + 22.0 + 10.0);
+    let x = pane.origin.x + gpui::px(theme::PAD_X + theme::LIST_INDENT_PER_LEVEL + 80.0);
+    cx.simulate_click(gpui::point(x, y), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    close_shell(&host, cx);
+
+    let vault = Vault::open(&vault_path).expect("重开 vault");
+    let (after, _head) = load_body_doc(&vault, &doc_id, 1, None).expect("重放正文失败");
+    assert_eq!(
+        after.text(),
+        "- a\n- [ ] \n",
+        "嵌套空复选框回车必须升到父级（保留复选框），不能一直续写新项"
+    );
+}

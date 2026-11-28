@@ -13,6 +13,7 @@ use menghunote_storage::{sync_cursor_state, Vault};
 use crate::bootstrap::{self, BootstrapPins, PreparedBootstrap};
 use crate::error::SyncError;
 use crate::relay::{RelayClient, RelayState};
+use crate::trace;
 
 /// 机会性追赶的最小事件差（plan §9.1）。
 pub const DEFAULT_N_MIN: u64 = 25_000;
@@ -182,6 +183,13 @@ pub fn prepare<C: RelayClient>(
 ) -> Result<Option<CatchUpPrepared>, SyncError> {
     let local = sync_cursor_state(vault)?;
     let state = client.state()?;
+    trace::info(
+        "catchup",
+        format!(
+            "prepare 开始：received={} gc_floor={} head={} epoch={}",
+            local.received_seq, state.gc_floor, state.head_seq, state.epoch
+        ),
+    );
     if state.vault_id != vault_id {
         return Err(SyncError::RelayWire("state.vault_id 与本地不一致"));
     }
@@ -200,16 +208,27 @@ pub fn prepare<C: RelayClient>(
         Ok(probe) => probe,
         Err(error) => {
             if state.gc_floor > local.received_seq {
-                eprintln!("[sync] mandatory catchup probe failed: {error}");
+                trace::error("catchup", format!("强制追赶 probe 失败：{error}"));
                 return Err(SyncError::Paused(crate::relay::PauseReason::CatchupFailed));
             }
-            eprintln!("[sync] opportunistic catchup probe failed, fallback to pull: {error}");
+            trace::warn(
+                "catchup",
+                format!("机会性追赶 probe 失败，回退普通 pull：{error}"),
+            );
             return Ok(None);
         }
     };
     let probe_estimated = probe
         .estimated_plain_bytes()
         .saturating_mul(SNAPSHOT_CIPHERTEXT_FACTOR);
+    trace::info(
+        "catchup",
+        format!(
+            "probe: 选中 S={} 估算密文 {}B",
+            probe.covered_seq(),
+            probe_estimated
+        ),
+    );
     if decide(
         &state,
         local.received_seq,
@@ -228,10 +247,13 @@ pub fn prepare<C: RelayClient>(
         Ok(prepared) => prepared,
         Err(error) => {
             if state.gc_floor > local.received_seq {
-                eprintln!("[sync] mandatory catchup prepare failed: {error}");
+                trace::error("catchup", format!("强制追赶 prepare 失败：{error}"));
                 return Err(SyncError::Paused(crate::relay::PauseReason::CatchupFailed));
             }
-            eprintln!("[sync] opportunistic catchup prepare failed, fallback to pull: {error}");
+            trace::warn(
+                "catchup",
+                format!("机会性追赶 prepare 失败，回退普通 pull：{error}"),
+            );
             return Ok(None);
         }
     };
@@ -248,6 +270,16 @@ pub fn prepare<C: RelayClient>(
         // 预检主基线可接受，实际 fallback 超限：丢弃已下载快照，走普通 pull。
         return Ok(None);
     };
+    trace::info(
+        "catchup",
+        format!(
+            "prepare 完成：mode={:?} S={} 估算密文 {}B fallback={}",
+            actual_decision.mode,
+            prepared.covered_seq(),
+            actual_estimated,
+            prepared.used_fallback()
+        ),
+    );
     Ok(Some(CatchUpPrepared {
         prepared,
         decision: actual_decision,
@@ -282,8 +314,21 @@ pub fn integrate(
         report.covered_seq,
     )?;
     let gate_hold_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    trace::info(
+        "catchup",
+        format!(
+            "integrate 完成：S={} docs={} assets={} pruned_inbox={} gate_hold_ms={gate_hold_ms}",
+            report.covered_seq,
+            report.docs.len(),
+            report.assets,
+            pruned
+        ),
+    );
     if gate_hold_ms > 3_000 {
-        eprintln!("[sync] catchup gate_hold_ms={gate_hold_ms} 超过 3s 预算（只记录，未自动中止）");
+        trace::warn(
+            "catchup",
+            format!("gate_hold_ms={gate_hold_ms} 超过 3s 预算（只记录，未自动中止）"),
+        );
     }
     Ok(CatchUpReport {
         mode: prepared.decision.mode,
