@@ -859,6 +859,55 @@ async fn note_history_buttons_and_mouse_side_buttons(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn note_history_buttons_are_disabled_without_history(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("note-history-disabled");
+    seed_note(&vault, "第一篇", "A");
+    seed_note(&vault, "第二篇", "B");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    // 刚启动只有当前这一篇：两个方向都没有历史，点击必须被完全拒绝。
+    let first = active_title(&host, cx);
+    assert!(first.is_some(), "启动应打开第一篇笔记");
+    click_selector(cx, "note-nav-back");
+    assert_eq!(
+        active_title(&host, cx),
+        first,
+        "还没有后退历史时，后退按钮必须拒绝点击（不能换笔记）"
+    );
+    click_selector(cx, "note-nav-forward");
+    assert_eq!(
+        active_title(&host, cx),
+        first,
+        "还没有前进历史时，前进按钮必须拒绝点击（不能换笔记）"
+    );
+
+    // 打开第二篇后：只有“后退”可用。
+    click_selector(cx, "tree-row-1");
+    assert_eq!(active_title(&host, cx).as_deref(), Some("第二篇"));
+    click_selector(cx, "note-nav-back");
+    assert_eq!(active_title(&host, cx).as_deref(), Some("第一篇"));
+    click_selector(cx, "note-nav-forward");
+    assert_eq!(active_title(&host, cx).as_deref(), Some("第二篇"));
+
+    // 已经在最新一篇：前进按钮禁用，再点也不动。
+    click_selector(cx, "note-nav-forward");
+    assert_eq!(
+        active_title(&host, cx).as_deref(),
+        Some("第二篇"),
+        "历史末尾的前进按钮必须拒绝点击"
+    );
+
+    // 退到最早一篇后：后退按钮禁用，再点也不动。
+    click_selector(cx, "note-nav-back");
+    click_selector(cx, "note-nav-back");
+    assert_eq!(
+        active_title(&host, cx).as_deref(),
+        Some("第一篇"),
+        "历史开头的后退按钮必须拒绝点击"
+    );
+}
+
+#[gpui::test]
 async fn embedded_drawing_renders_with_the_real_vault_provider(cx: &mut TestAppContext) {
     let (_dir, vault) = temp_vault("embed-preview");
     let mut scene = gpui_excalidraw::core::scene::Scene::new();

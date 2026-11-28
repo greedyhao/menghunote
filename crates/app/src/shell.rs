@@ -7264,62 +7264,46 @@ impl AppShell {
         let can_forward = self.history_index + 1 < self.history.len();
         let title = entry.title.clone();
         let title_edit = self.title_edit.clone();
-        let back_color = if can_back {
-            theme::text_color()
-        } else {
-            theme::status_bar_text()
-        };
-        let forward_color = if can_forward {
-            theme::text_color()
-        } else {
-            theme::status_bar_text()
-        };
-        let back = div()
-            .id("note-nav-back")
-            .debug_selector(|| "note-nav-back".to_string())
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .text_size(px(15.0))
-            .text_color(back_color)
-            .when(can_back, |this| {
-                this.cursor_pointer()
+        // 历史按钮的禁用态：**灰色 + 无 hover + 无点击回调**（点击被完全拒绝）。
+        // 刚启动时历史只有当前一篇，`can_back` / `can_forward` 都是 `false`；
+        // 后退过之后 `can_forward` 才为 `true`，走到最新一篇又变回禁用。
+        let nav_button = |id: &'static str,
+                          glyph: &'static str,
+                          enabled: bool,
+                          delta: isize,
+                          cx: &mut Context<Self>| {
+            let mut button = div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .w(px(24.0))
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .text_size(px(15.0))
+                .text_color(if enabled {
+                    theme::text_color()
+                } else {
+                    theme::disabled_text()
+                })
+                .child(glyph);
+            if enabled {
+                button = button
+                    .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_selected_bg()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
-                            shell.navigate_history(-1, cx);
+                        cx.listener(move |shell, _event: &MouseDownEvent, _window, cx| {
+                            shell.navigate_history(delta, cx);
                             cx.stop_propagation();
                         }),
-                    )
-            })
-            .child("←");
-        let forward = div()
-            .id("note-nav-forward")
-            .debug_selector(|| "note-nav-forward".to_string())
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .text_size(px(15.0))
-            .text_color(forward_color)
-            .when(can_forward, |this| {
-                this.cursor_pointer()
-                    .hover(|style| style.bg(theme::sidebar_selected_bg()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
-                            shell.navigate_history(1, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-            })
-            .child("→");
+                    );
+            }
+            button
+        };
+        let back = nav_button("note-nav-back", "←", can_back, -1, cx);
+        let forward = nav_button("note-nav-forward", "→", can_forward, 1, cx);
         let title_row: AnyElement = if let Some(input) = title_edit {
             div()
                 .debug_selector(|| "note-title-edit".to_string())

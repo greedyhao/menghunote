@@ -284,6 +284,8 @@ theme_token_fns! {
     status_bar_bg => status_bar_bg,
     /// 状态栏文字。
     status_bar_text => status_bar_text,
+    /// 禁用态文字（禁用按钮：保持灰色、不响应点击/hover）。
+    disabled_text => text_disabled,
     /// 侧栏背景。
     sidebar_bg => sidebar_bg,
     /// 侧栏与正文之间的分隔线。

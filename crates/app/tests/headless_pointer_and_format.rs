@@ -610,3 +610,30 @@ async fn double_click_on_a_link_still_opens_it(cx: &mut TestAppContext) {
 
     close_shell(&host, cx);
 }
+
+#[gpui::test]
+async fn empty_heading_marker_never_disappears(cx: &mut TestAppContext) {
+    // 只有标题标记（`## `，后面没有标题文字）时，caret 离开这一行也不能隐藏标记：
+    // 否则整行消失、与空行无法区分（用户明确要求）。
+    let (_dir, vault) = temp_vault("empty-heading");
+    seed_note(&vault, "空标题", "## \n后文\n");
+    let (host, cx) = open_shell(cx, vault);
+    let view = active_view(&host, cx);
+
+    // caret 移到文档末尾（离开标题行）。
+    cx.simulate_keystrokes("ctrl-end");
+    cx.run_until_parked();
+    let display = display_of(&view, cx);
+    assert_eq!(
+        display, "## \n后文\n",
+        "只有标题标记时标记必须始终可见：{display:?}"
+    );
+
+    // caret 回到标题行内也一样（标记本来就会显现）。
+    cx.simulate_keystrokes("ctrl-home");
+    cx.run_until_parked();
+    let display = display_of(&view, cx);
+    assert_eq!(display, "## \n后文\n", "caret 在行内时标记同样可见");
+
+    close_shell(&host, cx);
+}

@@ -369,3 +369,36 @@ fn invariants_hold_on_complex_document() {
     // 5) 确定性。
     assert_eq!(map, project(&doc, selection));
 }
+
+#[test]
+fn blank_heading_markers_are_never_hidden() {
+    // 只有标题标记、没有标题文字：caret 离开这一行后标记也必须可见，
+    // 否则整行消失、与空行无法区分（用户明确要求）。
+    let source = "## \ntext";
+    let doc = parse(source);
+    assert!(
+        doc.constructs()
+            .iter()
+            .any(|construct| construct.kind() == menghunote_editor::ConstructKind::Heading),
+        "`## `（有尾随空格）必须解析成空标题构造，否则这个修复没有被测到"
+    );
+    for at in [4usize, 8] {
+        let map = project(&doc, caret(at));
+        assert_eq!(map.display_text().as_ref(), source, "caret={at}");
+        assert!(map.is_identity(), "caret={at}");
+    }
+
+    // 标记后只有空白（多个尾随空格）同样是“只有标记”。
+    let padded = "###   \ntext";
+    let doc = parse(padded);
+    let map = project(&doc, caret(7));
+    assert_eq!(map.display_text().as_ref(), padded);
+    assert!(map.is_identity());
+
+    // 有正文时仍按原规则隐藏标记（caret 不在标题行）。
+    let named = "# Title\ntext";
+    let doc = parse(named);
+    let map = project(&doc, caret(8));
+    assert_eq!(map.display_text().as_ref(), "Title\ntext");
+    assert!(!map.is_identity());
+}

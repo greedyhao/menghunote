@@ -619,6 +619,8 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   语义样式（粗体/斜体/行内代码/删除线/链接）→ 块级度量（h1–h6 字号、围栏代码等宽、逐行行高）。
   **编辑与移动都走 display 语义**：退格/Delete/方向键先取可见 grapheme，再映射成最小 source 区间——否则会删到
   隐藏的 `**` 或把 caret 落进标记中间。**允许删除"已显现的"标记**（此时它是可见文本，等同直接改源码）。
+  **空标题特例（2026-11-24）**：标题只有标记（`## ` / `##   `，内容为空或全空白）时标记
+  **永不隐藏**——否则 caret 离开后整行消失、与空行无法区分；块级语义仍是标题。
   引用块缩进/左侧竖条已完成（`text_left_for_row` 收口，绘制/命中共用一套左边界）。
   已知未做：其它块级样式（列表项符号需要 Replace/Object 段）、`***`/同种定界符嵌套、跨行行内。
 - **S3 导出已完成（2026-11-10）**：整库单向导出 Markdown 到 `<vault>/export/<时间戳>/`，文件名清洗（Windows 非法字符 / 尾空格点 / 空标题 / 大小写不敏感去重）
@@ -760,7 +762,9 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   `commit_rename_node`，侧栏/文件名同步。历史只存 `node_id`（上限 100、forward 分支丢弃），
   鼠标侧键 `MouseButton::Navigate(Back/Forward)` 在根视图接收，整个窗口生效。
   selector：`note-header` / `note-path` / `note-title` / `note-title-edit` /
-  `note-nav-back` / `note-nav-forward`。
+  `note-nav-back` / `note-nav-forward`。**按钮禁用态（2026-11-24）**：没有对应历史时
+  文字用 `text_disabled` 灰色、不挂 hover/点击回调（点击被完全拒绝）；刚启动只有
+  当前一篇 → 前后都禁用，后退过之后前进才可用、回到最新一篇又变灰。
   测试：app 默认 **577** / `--features dev-sync` **728** / `--no-default-features` **455**；
   新增 `headless_excalidraw` 2 个 header/history 用例（该计数是当时快照，最新见 0024/0025 条目）。
   已知限制：header 固定不随正文滚动；面包屑只读；历史不跨重启；无多标签页。详见

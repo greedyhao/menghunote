@@ -62,6 +62,8 @@
 //! - caret 落在某构造的整段区间内（含两端）→ 该构造的标记全部可见；
 //! - 非空选区与构造整段区间相交 → 该构造的标记全部可见（多行选区会显现所有
 //!   相交构造），其它构造的标记保持隐藏；
+//! - **空标题特例**：标题没有内容（`## ` / `##   ` 等只有标记的行）时，标记
+//!   **永不隐藏**——否则 caret 离开后整行消失，与空行无法区分；
 //! - 返回区间**有序、不重叠、非空、都在 source 范围内**，且只可能是构造的标记
 //!   区间（绝不覆盖内容文字）；同一输入的结果确定。
 //!
@@ -1381,11 +1383,28 @@ impl MarkdownDocument {
             if !include_list && construct.kind() == ConstructKind::ListItem {
                 continue;
             }
+            // 只有标题标记、没有任何标题文字（`## `、`##   ` 等）：标记**永远不隐藏**。
+            // 否则 caret 一离开这一行，整行就什么都不剩（空标题与空行无法区分，
+            // 用户也点不回这一行）。这与“caret 在行内时标记可见”的表现一致。
+            if self.heading_has_no_text(construct) {
+                continue;
+            }
             if !reveal(construct) {
                 ranges.extend(construct.markers.iter().copied());
             }
         }
         merge_ranges(&self.source, ranges)
+    }
+
+    /// 标题构造的内容是否为空（或只有空白）。非标题构造恒为 `false`。
+    fn heading_has_no_text(&self, construct: &MarkdownConstruct) -> bool {
+        if construct.kind() != ConstructKind::Heading {
+            return false;
+        }
+        let content = construct.content();
+        self.source
+            .get(content.start().get()..content.end().get())
+            .is_some_and(|text| text.trim().is_empty())
     }
 
     fn range(&self, start: usize, end: usize) -> Result<SourceRange, MarkdownError> {

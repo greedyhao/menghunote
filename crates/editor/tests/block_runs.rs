@@ -270,3 +270,19 @@ fn empty_document_has_no_block_runs() {
     let runs = parse_runs("");
     assert!(runs.is_empty());
 }
+
+#[test]
+fn heading_marker_only_is_still_a_heading() {
+    // 空标题（`## ` / `##   `）仍是标题行：只有标记可见，但块级字号/级别不变。
+    let source = "## \ntext\n##   \n";
+    let runs = parse_runs(source);
+    assert_eq!(
+        layout(&runs),
+        vec![
+            (0, 4, BlockKind::Heading, Some(2)),
+            (4, 9, BlockKind::Paragraph, None),
+            (9, 15, BlockKind::Heading, Some(2)),
+        ]
+    );
+    assert_coverage(source, &runs);
+}

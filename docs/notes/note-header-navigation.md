@@ -43,6 +43,10 @@
   - 鼠标侧键 `MouseButton::Navigate(Back/Forward)`：根视图 `on_mouse_down` 接收，
     整个窗口（含侧栏）都生效；
 - 历史只存在内存，不跨重启；没有 tab 概念。
+- **按钮禁用态**：`can_back = history_index > 0`、`can_forward = history_index + 1 < history.len()`；
+  禁用时文字用 `theme::disabled_text()`（`text_disabled` 灰色），**不挂 hover / 点击回调**，
+  点击被完全拒绝（不会换笔记）；可用态才 `cursor_pointer` + hover 底色。
+  刚启动只有当前一篇 → 前后都禁用；后退过之后前进才可用，回到最新一篇又变灰。
 
 ## 3. 固定 selector（headless 断言用）
 
@@ -68,6 +72,8 @@
 - `headless_excalidraw`：
   - `note_header_shows_path_and_renames_the_file`：header/path 存在，点标题改文件名；
   - `note_history_buttons_and_mouse_side_buttons`：按钮与鼠标侧键前进/后退。
+  - `note_history_buttons_are_disabled_without_history`（2026-11-24 增）：启动时
+    前后都点不动；历史开头/末尾再点也不换笔记；可用态仍正常前进/后退。
 - `headless_note_title`（2026-11-24 增）：
   - `ime_composition_in_the_middle_of_a_suffixed_title_follows_the_preedit`：
     `任务|.base` 组合时 caret/候选窗贴组合位置；
