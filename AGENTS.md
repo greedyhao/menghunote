@@ -401,7 +401,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > tag **未移动**，仍指向整理前历史，经 `backup/dev-20261122` 可达；旧锚点映射见 `docs/notes/history-rewrite-20261122.md`。
 > **Windows 实机已由用户于 2026-11-13 实测通过**（产品代码与 `v0.4-sync` tag 树一致；命令/计数未逐条留档，复跑命令见 0007 §5）。
 > v0.4 **只支持修复后新建的 vault/身份**，旧开发 vault 失效（旧签名 checkpoint 无法仅靠本地版本拒绝隔离）。
-> 后置：`task-123`（默认删凭证吊销 + 轮换 opt-in）、`task-124`（metadata 事件认证对账/续读）。
+> 后置：`task-123`（**已完成**，见 2026-11-18/19 条目）、`task-124`（metadata 事件认证对账/续读）。
 > `task-121`（relay reservation 复用）**已完成**（2026-11-18）：同字节跨 reservation
 > （rotation/checkpoint/普通）`PUT parts` 幂等复用、对象只存一份且不重复计费；不同字节
 > 仍 `PART_CONFLICT`，补缺失分片仍要求同一预算来源；**wire/错误码/schema 未变**。
@@ -433,13 +433,15 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > durable `sync.control_pin`（record+bootstrap 各自 rev/CAS）、`RelayContext` 统一全部操作、
 > remote Create/Join 走受限 `InitSession`、安全指纹与 SecurityPaused、启动 pending 对账；
 > 离线 TLS harness 真跑。**真实鉴权 relay/Windows/DPAPI/TLS 系统根仍未验，不打生产 tag。**
+> （2026-11-27 补记：真实 TLS 已在 Linux 客户端走通 create/publish/invite/join/双向同步；
+> Windows DPAPI/系统信任根组合仍待验，见 [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)。）
 > **Stage A Windows 真机验收通过（2026-11-27）**：设备改名（Join 设备只能改自己、
 > 另一台可见）、附件链接保存与加固、15–20 MiB 保存 UI 响应均由用户 Windows 真机确认；
-> 这 4 项 `wip:` 改动在 2026-11-28 历史整理中并入 第 19 组（设备名）与 第 21 组（附件保存）；
+> 这 4 项 `wip:` 改动在 2026-11-28 历史整理中并入 第 19 组 `578e74f`（设备名）与 第 21 组 `cab0902`（附件保存）；
 > 原始提交完整保留在 `backup/main-20261128`，验收事实不变，见
 > [`docs/notes/stage-a-acceptance-20261127.md`](docs/notes/stage-a-acceptance-20261127.md)。
 > **侧栏右键菜单/文件夹递归删除（2026-11-27）**：底部动作行避让、目录菜单 4 项、
-> 递归软删除整棵子树、恢复祖先链已在 第 23 组 实现；用户确认侧栏测试正常，
+> 递归软删除整棵子树、恢复祖先链已在 第 23 组 `88a74ea` 实现；用户确认侧栏测试正常，
 > Linux headless 13+10 用例全绿，Windows 像素/DPI 不作为本轮门禁。记录见
 > [`docs/notes/sidebar-context-menu-plan.md`](docs/notes/sidebar-context-menu-plan.md) §9。
 > **附件链接点击保存（2026-11-26）**：正文 `asset://<64 小写 hex>` 链接点击不再弹
@@ -733,7 +735,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   文档里的旧 commit 锚点已**清除**（历史文档）或**改指新语义提交**（当前状态）；
   `docs/notes/history-rewrite-20261113.md` / `history-rewrite-20261116.md` /
   `commit-attribution.md` 三份历史账本保留原哈希以便追溯。
-  `target/`（20G）与本地 vault 不入库；**Lead review 一律看 `git diff`**，提交前必须三绿。
+  `target/`（体积很大，本机已超 100G）与本地 vault 不入库；**Lead review 一律看 `git diff`**，提交前必须三绿。
 - 已落盘：[`AGENTS.md`](AGENTS.md)、[`docs/outdated/0000-kickoff.md`](docs/outdated/0000-kickoff.md)、
   [`0001-storage-format.md`](docs/outdated/0001-storage-format.md)（**已作废**）、
   [`0002-editor-core.md`](docs/briefs/0002-editor-core.md)（含附录 A–E 实测事实）、
@@ -895,7 +897,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   测试：app lib **740**、`headless_bases` **32**（含文件/内联嵌入快照 + 点击打开）、
   workspace **3375 passed / 0 failed**；UI 未真机验收，`wip:`。
 
-- **Bases P0 互操作/筛选/看板空态（2026-11-25，整理后 第 16 组）**：
+- **Bases P0 互操作/筛选/看板空态（2026-11-25，整理后 第 16 组 `537f34d`）**：
   `.base` 导入（拖入侧栏 / `import_base_file`；纯解码校验、逐字节落库、导入→导出
   round-trip、同名 ` 2` 不覆盖）；嵌套筛选组纯模型 `bases/filter_tree.rs`（35 单测）
   与属性值模型 `bases/property_values.rs`（32 单测，`note.*` 候选 + 类型归一化已接
@@ -1731,3 +1733,13 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   - 测试：editor `list_indent` **17** / `list_enter` **14**；app `headless_lists` **9**
     （Tab/Shift+Tab 落库、空复选框顶级/嵌套回车）；fmt/clippy 干净。
     **Windows 真机观感（Tab 缩进/反缩进、可见层级）仍需用户验收。**
+
+- **文档状态同步（2026-11-28）**：修正 README（15 个 crate、34 篇 ADR、当前三绿/clippy 说明、
+  功能表、Bases crate 与依赖方向）、ADR 0021（P1/P2 已实现）、ADR 0024（H1 已实现、H2 回收站已实现）、
+  ADR 0025（嵌入预览已实现）、ADR 0027（M5 导入/导出已完成）、`docs/briefs/0006-history-and-trash.md`
+  （H1/H2 已实现）、`docs/notes/bases-m2.md` / `bases-m3.md`（M3e/M3f 状态）、`docs/notes/trash.md`
+  （本机资产 GC 已实现）。本次实测（Linux）：`cargo fmt --all -- --check`、
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；app 默认 **1222** /
+  `--features dev-sync` **1371** / 其余 workspace **2615** 测试通过、0 failed；真实 TLS 用例
+  默认 `#[ignore]`。生产门禁仍是 Windows+TLS+DPAPI 组合、吊销/轮换/relay 重启缓存失效与 soak；
+  盘点与待办见 [`docs/notes/backlog-20261128.md`](docs/notes/backlog-20261128.md)。

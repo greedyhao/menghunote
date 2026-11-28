@@ -126,7 +126,7 @@ cargo test  -p menghunote-bases-core -p menghunote-bases-query
 | lookup 防环 | `lookup_depth_guard` 为纯函数，当前 eval 路径的跨笔记读取只做单层 `asFile`，未递归遍历 properties | 深层相对引用由 M3 的数据装配/依赖图约束 |
 | `link()` display | 只接受可展示值（字符串/数字/布尔/URL/Null） | List/Object/日期作为 display 为错误态 |
 
-## 6. 未做（M3 起的范围）
+## 6. 未做（M3 起的范围；历史清单，当前完成状态见 bases-m3.md 与 ADR 0027 §10）
 
 > **M3 动工前三项已裁定**（ADR §6.3，2026-11-23）：kanban 用 table 等价渲染（**排在 M3 最后实现**）；
 > **视图调整持久化写回**（表头排序 / 筛选增删，覆盖原 C2「配置只读」）；filters 并存宽松，

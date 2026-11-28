@@ -61,7 +61,8 @@
 
 - 这是**本地清理 + 结构节点删除**：结构删除会随同步传播，但其它设备/历史 snapshot
   是否保留旧正文取决于同步/GC 策略，不能承诺“安全擦除”；
-- `assets` 数据不在这里物理删除（资产 GC 后置）；
+- `assets` 数据不在这里物理删除；本机未引用资产清理走独立入口（2026-11-27 本机 MVP，见
+  [`asset-gc-local.md`](asset-gc-local.md)），跨设备/relay 回收仍后置；
 - 其它笔记指向被删笔记的 `links.to_note_id` / `bases_dependency_edge.to_note_id`
   置 NULL，不级联删别人的正文；
 - 结构提交与 SQL 清理是两笔事务：结构成功后 SQL 失败会保留错误提示，节点已不可见，

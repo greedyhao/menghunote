@@ -4,7 +4,7 @@
 
 编辑器采用 **Typora 式原位所见即所得**：编辑器里的文本就是 Markdown 源码，`**` 等语法标记真实存在、默认隐藏，光标进入时才显现。**SQLite 单库（WAL）是持久化的唯一真源**，Markdown 只做单向导出，不做外部文件编辑或监听。
 
-> 这是个人/实验性项目。端到端加密同步与自建 relay 已实现并默认启用同步 UI，但按 [`AGENTS.md`](AGENTS.md) §8：真实鉴权 relay、Windows DPAPI、TLS 系统根、多设备真机仍待验，**不打生产 tag**，请勿用于生产数据。
+> 这是个人/实验性项目。端到端加密同步与自建 relay 已实现并默认启用同步 UI；真实 relay TLS 已有 Linux 验收（2026-11-27），但按 [`AGENTS.md`](AGENTS.md) §8：Windows DPAPI / 系统信任根组合、多设备真机仍待验，**不打生产 tag**，请勿用于生产数据。
 >
 > [`AGENTS.md`](AGENTS.md) 是本仓库的**行为契约**，优先级高于任何临时指令；架构取舍、依赖基线、当前状态与协作纪律都以它为准。
 
@@ -12,23 +12,24 @@
 
 | 领域 | 已实现 |
 | --- | --- |
-| 编辑 | 源码投影 WYSIWYG（隐藏标记 / caret 进入显现）、语义样式、按块渲染（标题字号、代码块等宽、可变行高）、表格对象（增删行列、单元格就地编辑、行内 Markdown）、任务列表、IME 输入闭环、撤销/重做、常用快捷键 |
-| 组织 | 侧栏笔记树与文件夹、多文档切换、目录折叠、行内重命名（F2 / 右键）、拖拽移动、右键新建/两步删除、仓库（vault）新建与切换、回收站、笔记本地编辑历史 |
+| 编辑 | 源码投影 WYSIWYG（隐藏标记 / caret 进入显现）、语义样式、按块渲染（标题字号、代码块等宽、可变行高）、表格对象（增删行列、单元格就地编辑、行内 Markdown、拖拽重排）、任务列表、列表 Tab/Shift+Tab、属性类型与历史值补全、IME 输入闭环、撤销/重做、常用快捷键 |
+| 组织 | 侧栏笔记树与文件夹、多文档切换、目录折叠、行内重命名（F2 / 右键）、拖拽移动、多选与整组拖拽、右键新建/两步删除、文件夹递归删除、仓库（vault）新建与切换、回收站、笔记本地编辑历史、模板/日记 |
 | 检索 | `Ctrl+K` 全文检索（Tantivy + 中文分词）、结果总数、大小写与整词开关、重建进度条、按笔记分组折叠、多行摘要、跳转命中行 |
-| 富内容 | 图片/附件粘贴与拖放（内容寻址去重、整篇引用对账）、Markdown 链接点击打开、Wiki 双链 `[[Note]]` 与反向链接、关系图谱、Mermaid 预览、代码块语法高亮、Excalidraw 画布笔记（`.excalidraw`）、YAML frontmatter 属性面板 |
+| 富内容 | 图片/附件粘贴与拖放（内容寻址去重、整篇引用对账）、Markdown 链接点击打开、Wiki 双链 `[[Note]]` 与反向链接、关系图谱、Mermaid 预览、代码块语法高亮、Excalidraw 画布笔记（`.excalidraw`，触摸/手写笔仲裁）、普通笔记 `![[note]]` 只读转写、Bases 数据库（表格/卡片/列表/看板）、YAML frontmatter 属性面板 |
 | 外观与扩展 | 应用级主题（浅色 / 深色 / 跟随系统）、中英 i18n、第一方插件（模板 / 日记）、设置分类导航、快捷图标栏、侧栏排序 |
-| 同步 | 端到端加密同步（HPKE / Ed25519 / Argon2id / 恢复码、设备吊销、密钥轮换、checkpoint 快速追赶）、自建 relay（多 vault、邀请链接、双签审批）、自动同步两阶段持闸、整库导出 Markdown |
-| 工程质量 | 原生 headless UI 测试（`#[gpui::test]`）、进程内 relay e2e、golden vector / wire 契约测试、UI 冒烟脚本 |
+| 同步 | 端到端加密同步（HPKE / Ed25519 / Argon2id / 恢复码、设备吊销、密钥轮换、设备改名、checkpoint 快速追赶）、自建 relay（多 vault、邀请链接、双签审批）、自动同步两阶段持闸、跨轮控制链/token 缓存、分片/页/UPDATE/ASSET 预取、整库导出 Markdown |
+| 工程质量 | 原生 headless UI 测试（`#[gpui::test]`）、进程内 relay e2e、golden vector / wire 契约测试、Windows UI 冒烟脚本 |
 
 ## 技术栈
 
 | 层 | 选型 |
 | --- | --- |
 | UI | **`gpui-kit =0.11.0`**（门面：`gpui-pre 0.3.14` + `gpui-base` + `gpui-component`），平台入口 `gpui::platform::application()`；精确 pin，升级必须整套对齐（见 ADR 0004） |
-| 语言 / 构建 | Rust edition 2021，Cargo workspace（13 个 crate） |
+| 语言 / 构建 | Rust edition 2021，Cargo workspace（15 个 crate） |
 | 存储 | SQLite 单库 WAL（`rusqlite` bundled）+ Loro 分区 CRDT；本地明文，Markdown 单向导出 |
 | 检索 | Tantivy 0.27 + cang-jie `ForSearch`（索引可丢弃、可从 SQL 重建） |
 | Markdown | `pulldown-cmark` 语义扫描、syntect 只读语法高亮、merman Mermaid 渲染 |
+| Bases | `bases-core` 表达式引擎（零 IO）+ `bases-query` 查询/写回层；`.base` 配置与 Obsidian 1.15.1 对齐（ADR 0027） |
 | 画布 | vendor 的 `gpui-excalidraw 0.1.9`（MIT，见 [`crates/excalidraw/README.md`](crates/excalidraw/README.md)） |
 | 同步 / 加密 | `sync-proto` CBOR wire 契约、HPKE / Ed25519 / Argon2id / XChaCha20-Poly1305、rustls + axum relay；见 [`crates/relay/README.md`](crates/relay/README.md) |
 
@@ -64,7 +65,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-> **已知偏差**：`cargo clippy --all-targets -- -D warnings` 目前因 `crates/app/src/dev_sync/identity.rs:47` 的 `unused import: File` 未通过；这是 2026-11-22 历史整理前既有的问题，与文档改动无关，详见 [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)。
+> **当前验证基线（2026-11-28，Linux）**：`cargo fmt --all -- --check` 与
+> `cargo clippy --workspace --all-targets -- -D warnings` 通过；app 默认 / `--features dev-sync`
+> 与其余 workspace 测试均 0 failed。真实 TLS 验收用例默认 `#[ignore]`，需要按
+> [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)
+> 提供票据/实例环境。
 
 UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` 做 Windows 真机验证——单元测试证明不了光标形状、候选窗位置、选区像素。
 
@@ -76,6 +81,7 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 | `crates/editor` | 编辑器内核：语义扫描、投影映射、光标/选区、块级布局 |
 | `crates/markdown` / `crates/text` | Markdown 语义层 / 文本坐标与范围（四坐标唯一实现） |
 | `crates/storage` | SQLite 真源、投影表、CRDT 会话、只读快照与同步桥 |
+| `crates/bases-core` / `crates/bases-query` | Bases 表达式引擎（纯语义）/ 只读查询与视图写回计划 |
 | `crates/search` | Tantivy 索引管理器（代目录发布、启动对账、增量事件） |
 | `crates/sync-proto` | 冻结的 CBOR wire / golden vector / 控制链契约 |
 | `crates/sync` | 同步引擎、密钥与设备身份、加密中继客户端 |
@@ -84,15 +90,16 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 | `crates/i18n` / `crates/plugin-api` | 纯基础设施：本地化 catalog / 插件 manifest 契约 |
 | `crates/excalidraw` | vendor 的 Excalidraw 视图（MIT） |
 
-依赖方向见 [ADR 0003](docs/adr/0003-module-boundaries.md)：`app → editor/storage/text`，反向不允许。
+依赖方向见 [ADR 0003](docs/adr/0003-module-boundaries.md)：`app → editor/storage/text/gpui/sync/i18n`（可依赖 `plugin-api`）；`editor → storage/text`；`storage → text`；`bases-query → bases-core + storage + markdown`；反向不允许。
 
 ## 文档导航
 
 | 位置 | 内容 |
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | **行为契约**：项目定位、模型/委派路由、依赖基线、当前状态、协作与提交纪律。优先级最高 |
-| [`docs/adr/`](docs/adr/) | 26 篇架构决策记录（「为什么这样做」），不作为操作手册 |
+| [`docs/adr/`](docs/adr/) | 34 篇架构决策记录（「为什么这样做」），不作为操作手册 |
 | [`docs/notes/`](docs/notes/) | 阶段性研发记录、功能说明、历史整理账本 |
+| [`docs/notes/backlog-20261128.md`](docs/notes/backlog-20261128.md) | 2026-11-28 项目盘点与待开发需求分级 |
 | [`docs/guides/`](docs/guides/README.md) | 面向开发者/部署者的可操作指南（构建、部署、配置） |
 | 评审结论 | 不单独设目录，直接并入对应 [ADR 0006](docs/adr/0006-sync-v1.md) §28/§31/§35；一次性评审材料不入库，见 `AGENTS.md` §3.1 |
 | [`docs/outdated/`](docs/outdated/README.md) | **已作废 / 被取代**文档的归档，仅用于追溯，不作当前状态依据 |
@@ -102,7 +109,7 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 
 ## 分支与历史
 
-- **`main`** 是开发主线，2026-11-22 从零重建为 **30 组主题语义提交**（首个提交日期 2026-11-22，独立 root），最终代码 tree 与整理前 `dev` tip 逐字节一致。
+- **`main`** 是开发主线，2026-11-22 从零重建为 **30 组主题语义提交**（首个提交日期 2026-11-22，独立 root），最终代码 tree 与整理前 `dev` tip 逐字节一致；此后开发继续在 `main` 上进行，截至 2026-11-28 工作树干净、领先 `origin/main` 160 个提交（尚未 push）。
 - 整理前 303 个提交完整保留在 **`backup/dev-20261122`**；6 个 annotated tag（`v0.1-slice6` … `v0.5-sync-web`）均未移动。
 - 逐组映射、分支/tag 状态与验证结果见 [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)。
 

@@ -3,7 +3,7 @@
 > 权威依据：[`docs/adr/0027-bases-adaptation.md`](../adr/0027-bases-adaptation.md)（§6.3 三项裁定、
 > §8 M3、§3.5 / §3.7 / §3.9 / §3.10）与 [`spec/SPEC_LOCK.md`](../../spec/SPEC_LOCK.md)。
 > 本文件记录 **M3 引擎层实施事实**、取舍与已知限制；UI 渲染（M3e）与 kanban 呈现（M3f）
-> 尚未开工，见 §6。
+> 已实现（2026-11-23/24），状态见 §1 与 §7。
 
 ## 1. 范围与切片
 
@@ -14,7 +14,7 @@
 | M3c | table 查询模型（`bases-query::table`） | **已完成** |
 | M3d | 视图写回计划（`bases-query::writeback`） | **已完成** |
 | M3e | app 内 table 视图渲染 + `.base` 文档打开/源码切换 | **已完成（真机已验证：表格可见，2026-11-23 用户确认）** |
-| M3f | kanban 等价渲染（UI 最后实现，§6.3-A） | 未开工（用户裁定后置） |
+| M3f | kanban 等价渲染（UI 最后实现，§6.3-A） | **已完成（2026-11-24，见 §7）** |
 
 依赖方向不变：`bases-query → bases-core + storage + markdown`（新增 `markdown` 仅用于
 `doc_kind` 唯一判定入口）；不依赖 UI / gpui / 文件系统。
@@ -157,9 +157,9 @@ ADR §7 轨道映射：① 规范一致性（fixtures 全解析）；③ `.base`
   `cargo test -p menghunote-app --lib` = 515 passed；`cargo test -p menghunote-i18n` = 16 passed；
   fmt/clippy 干净。
 - 真机（Windows）：表格视图已由用户确认可见（2026-11-23）；筛选器构建器（属性/操作符/值
-  选择器 + 组合器）仍在开发，未验证前提交用 `wip:` 前缀。
+  选择器 + 组合器）与嵌套条件组已实现（2026-11-23/25），Windows 真机观感待验。
 
-## 7. 未做（M3f 起；2026-11-24 只读边界见 ADR §6.3-E）
+## 7. 后续切片状态与未做（M3f 起；2026-11-24 只读边界见 ADR §6.3-E）
 
 > **2026-11-24 用户裁定**：table / cards / list / kanban **全部只读**；不做单元格编辑、
 > 行内新增、行删除/复制；行点击打开笔记，「＋新建」= 新建笔记。M4 范围改为

@@ -1,6 +1,7 @@
 # ADR 0025：Excalidraw 画布笔记（`.excalidraw`）
 
-- 状态：已接受（2026-11-19）
+- 状态：已接受（2026-11-19）；**画布笔记与 `![[...]]` 嵌入预览均已实现**（2026-11-19 后续切片；
+  触摸/手写笔仲裁见 ADR 0034）；压感/倾斜/橡皮擦、文件导入/导出 UI 仍未做。
 - 决策者：用户（产品取舍）+ Lead（落地方案）
 - 相关：ADR 0001（SQLite 单库）、ADR 0019（Object Block）、ADR 0020（插件契约）
 
@@ -52,3 +53,9 @@
 - 文件真源、外部编辑、导入/导出 UI、Markdown 嵌入预览均后置。
 - 升级 `gpui-kit` 时必须同步改 `crates/excalidraw/Cargo.toml` 的精确 pin，
   否则会出现两套 GPUI 类型。
+
+> 实施记录（2026-11-28 同步）：画布笔记、`![[...]]` 嵌入预览、离开自动保存、触摸/手写笔仲裁
+> 均已实现；压感/倾斜/橡皮擦、文件导入/导出 UI 仍未做。详见
+> [`docs/notes/excalidraw.md`](../notes/excalidraw.md)、
+> [`docs/notes/excalidraw-embed.md`](../notes/excalidraw-embed.md)、
+> [`docs/notes/canvas-touch-input.md`](../notes/canvas-touch-input.md)。
