@@ -433,6 +433,13 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > durable `sync.control_pin`（record+bootstrap 各自 rev/CAS）、`RelayContext` 统一全部操作、
 > remote Create/Join 走受限 `InitSession`、安全指纹与 SecurityPaused、启动 pending 对账；
 > 离线 TLS harness 真跑。**真实鉴权 relay/Windows/DPAPI/TLS 系统根仍未验，不打生产 tag。**
+> **附件链接点击保存（2026-11-26）**：正文 `asset://<64 小写 hex>` 链接点击不再弹
+> 「打开外部链接」，而是选择目录后把本机已验证字节按原文件名保存（重名追加 `-2`）；
+> 资产未下载/只有占位时提示先同步，不执行附件。保存走后台 executor，`create_new`
+> 独占创建（不覆盖/不跟随符号链接）；非法 `asset:` scheme 明确拒绝，不落入可确认的
+> 外部打开；文件名清洗含 Windows 保留名前缀与 200B UTF-8 截断。回归：
+> `link::asset_links_*`、`attachment::link_markdown_recovers_original_file_name`、
+> `attachment::download_name_is_sanitized_and_unique`。
 > **附件**：旧的侧栏「插入附件…」路径输入条**已移除**；粘贴（`Ctrl+V`/`Ctrl+Shift+V`）
 > 与拖放是唯一导入入口（ADR 0019 §8）。剪贴板分流优先级：本应用元数据文本 → 文件 →
 > 图片 → 普通文本；每批 ≤10 文件 / ≤100 MiB / 单资产 ≤20 MiB，整批一个撤销组；
@@ -547,10 +554,11 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > `docs/adr/0028-device-profile-on-control-chain.md`。
 > **relay 传输 keep-alive（ADR 0030，2026-11-26）**：现场大差异同步反复
 > `TLS 握手失败（≈19.2s）`，根因是每个请求新建 TCP+TLS。`StdTcpTransport` 现对
-> GET/HEAD 复用单条 keep-alive 连接，按 Content-Length/chunked 分帧读响应；复用失败
-> 重连一次，连接/握手可重试错误重试一次（`Tls` 证书失败不重试）；POST/PUT 仍
-> `Connection: close`，wire/重试语义不变。回归：`http_transport::get_requests_reuse_*`、
-> `keep_alive_reconnects_*`、`chunked_response_*`；评审加固：响应体 32 MiB 硬上限、
+> 所有方法复用单条 keep-alive 连接，按 Content-Length/chunked 分帧读响应；GET/HEAD
+> 复用失败重连一次，POST/PUT 复用失败直接返回错误（不隐式重放），连接/握手可重试
+> 错误重试一次（`Tls` 证书失败不重试）。回归：`http_transport::get_requests_reuse_*`、
+> `post_requests_reuse_*`、`write_reuse_failure_is_not_retried`、`keep_alive_reconnects_*`、
+> `chunked_response_*`；评审加固：响应体 32 MiB 硬上限、
 > 拒绝非法/冲突 `Content-Length`、跳过 `1xx`（拒绝 `101`）、空闲 45s 丢弃。详见
 > `docs/adr/0030-relay-http-keepalive.md`。
 > **同步多页拉取（2026-11-26）**：`sync_once` 改走 `pull_all`，一轮只读一次

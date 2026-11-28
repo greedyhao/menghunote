@@ -10,6 +10,7 @@
 //! | `http` / `https` / `mailto` / `zotero` | 直接交给系统（Zotero 原样传递，不解析/改写） |
 //! | `file:` / UNC / Windows 盘符路径 | 打开前**确认**（每次都要确认） |
 //! | 未知自定义 scheme | 首次**确认**，可勾选「记住此 scheme」（本机偏好，不同步） |
+//! | `asset://<64 小写 hex>` | 本机附件：保存到用户选择的目录，不交给系统外部链接 |
 //! | `javascript` / `data` / `vbscript` 等 | **拒绝**；错误只显示 scheme，不回显路径 |
 //! | 无 scheme（`#heading` / `Note` / `Folder/Note`） | 内部链接：滚动到标题 / 打开对应笔记 |
 //!
@@ -27,6 +28,8 @@
 //! `sh -c`/`cmd /c`），URL 只作为单个参数传递，不会被 shell 解释。
 
 use gpui::{App, Modifiers};
+
+use super::object_image::parse_asset_hash;
 
 /// 普通 Markdown 链接的目标分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +61,13 @@ pub enum LinkTarget {
         /// `#` 后的标题（不含 `#`；没有时为空）。
         heading: Option<String>,
     },
+    /// 本机附件：`asset://<64 小写 hex>`，点击走保存/导出，不交给系统外部链接。
+    Asset {
+        /// 64 位小写十六进制哈希（已校验）。
+        hash: String,
+    },
+    /// `asset:` scheme 但目标不是合法附件哈希：明确拒绝，绝不落入可确认的 Custom。
+    InvalidAsset,
 }
 
 /// 含控制字符的目标在 [`LinkTarget::Dangerous`] 里的 scheme 占位。
@@ -85,6 +95,20 @@ pub fn classify(dest: &str) -> LinkTarget {
     if trimmed.chars().any(|ch| ch.is_control()) {
         return LinkTarget::Dangerous {
             scheme: CONTROL_SCHEME.to_owned(),
+        };
+    }
+    // 本机附件：只接受严格 `asset://<64 小写 hex>`；不做外部打开。
+    // scheme 大小写不敏感地识别 `asset:`，但格式不合法时**显式拒绝**，不能落到
+    // `Custom` 去弹「打开外部链接」。
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("asset:"))
+    {
+        return match parse_asset_hash(trimmed) {
+            Some(hash) => LinkTarget::Asset {
+                hash: hash.to_owned(),
+            },
+            None => LinkTarget::InvalidAsset,
         };
     }
     // `#heading`：同笔记内跳转。
@@ -178,6 +202,8 @@ pub fn display_target(dest: &str) -> String {
             }
         }
         LinkTarget::Internal { .. } => "内部链接".to_owned(),
+        LinkTarget::Asset { .. } => "附件".to_owned(),
+        LinkTarget::InvalidAsset => "无效附件".to_owned(),
     }
 }
 
@@ -357,6 +383,32 @@ mod tests {
         assert_eq!(
             dangerous_notice(CONTROL_SCHEME),
             "已拒绝不安全的链接（含控制字符）"
+        );
+    }
+
+    #[test]
+    fn asset_links_are_internal_attachments() {
+        let hash = "a".repeat(64);
+        assert_eq!(
+            classify(&format!("asset://{hash}")),
+            LinkTarget::Asset { hash: hash.clone() }
+        );
+        assert_eq!(display_target(&format!("asset://{hash}")), "附件");
+        assert_eq!(
+            classify(&format!("asset://{}", "A".repeat(64))),
+            LinkTarget::InvalidAsset
+        );
+        assert_eq!(
+            classify(&format!("asset://{}", "a".repeat(63))),
+            LinkTarget::InvalidAsset
+        );
+        assert_eq!(classify("ASSET://abc"), LinkTarget::InvalidAsset);
+        assert_eq!(classify("asset:abc"), LinkTarget::InvalidAsset);
+        assert_eq!(
+            classify("assetx://abc"),
+            LinkTarget::Custom {
+                scheme: "assetx".to_owned()
+            }
         );
     }
 

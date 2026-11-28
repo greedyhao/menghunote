@@ -15,9 +15,10 @@
 //!   [`MAX_REDIRECTS`] 跳；跨 origin、协议相对 `//host/...`、`https→http` 降级一律返回
 //!   [`SyncError::TransportPolicy`]（不跟随、不重试）。
 //!
-//! 完整性：响应必须自洽（`Content-Length` 不足即报错，超出按长度截断）；不支持
-//! `Transfer-Encoding: chunked`（relay 的 wire 是 CBOR/octet-stream，不依赖它）。
-//! 请求永远带 `Connection: close`，响应读到 EOF（TLS 下容忍对端不发 close_notify）。
+//! 完整性：响应必须自洽（`Content-Length` 不足即报错，超出按长度截断）；支持
+//! `Transfer-Encoding: chunked` 并按帧解码。
+//! 所有请求协商 HTTP/1.1 keep-alive；**写请求复用失败绝不重试**（避免传输层隐式重放），
+//! GET/HEAD 复用失败才重建一次。响应无长度/显式 close 时连接不入池。
 //!
 //! 超时（ADR 0009「传输超时」）：连接逐个地址 `connect_timeout`（默认 30s）、单次读写 30s、
 //! 可选整次请求总 deadline（默认关）；全部可配，超时错误一律 [`SyncError::Transport`]，
@@ -222,7 +223,7 @@ pub struct StdTcpTransport {
     policy: TransportPolicy,
     extra_roots: Vec<CertificateDer<'static>>,
     tls_config: Option<Arc<ClientConfig>>,
-    /// 空闲的 keep-alive 连接（仅 GET/HEAD 复用；克隆体各自持有空池）。
+    /// 空闲的 keep-alive 连接（所有方法成功后都可入池；克隆体各自持有空池）。
     ///
     /// 大同步会给 relay 发成百上千次请求；每次新建 TCP+TLS 在当前部署上会触发
     /// 握手排队/超时（现场约 19s 的 `relay TLS 读写超时`）。复用连接后同一对象
@@ -546,35 +547,41 @@ impl StdTcpTransport {
             ),
         );
         let host_header = self.host_header();
-        // 只对幂等的 GET/HEAD 复用连接：POST/PUT 的失败重放语义由上层 request_id 去重，
-        // 传输层不替它们做隐式重试。
-        let reusable = matches!(request.method, "GET" | "HEAD");
+        // GET/HEAD 可安全重试；POST/PUT 的失败重放语义由上层 request_id 去重，传输层
+        // 绝不替写请求做隐式重试（否则一次连接抖动会变成重复提交）。
+        let idempotent = matches!(request.method, "GET" | "HEAD");
 
-        if reusable {
-            // 先取出 guard 再进入分支：`if let` 的临时 guard 会活到整个块结束，
-            // 块内再 `lock()` 存储会自锁。
-            let pooled = self.pool.lock().expect("transport pool").take();
-            if let Some((mut pooled, idle_since)) = pooled {
-                if idle_since.elapsed() >= KEEP_ALIVE_IDLE_TIMEOUT {
-                    trace::info("http", "keep-alive 空闲超过 45s，丢弃并新建连接");
-                } else if pooled.set_timeouts(io_timeout).is_ok() {
-                    trace::info("http", "复用 keep-alive 连接");
-                    match round_trip(&mut pooled, request, &host_header) {
-                        Ok((parsed, keep)) => {
-                            if keep {
-                                *self.pool.lock().expect("transport pool") =
-                                    Some((pooled, Instant::now()));
-                            }
-                            trace_http_response(started, &parsed);
-                            return Ok(parsed);
+        // 先取出 guard 再进入分支：`if let` 的临时 guard 会活到整个块结束，
+        // 块内再 `lock()` 存储会自锁。
+        let pooled = self.pool.lock().expect("transport pool").take();
+        if let Some((mut pooled, idle_since)) = pooled {
+            if idle_since.elapsed() >= KEEP_ALIVE_IDLE_TIMEOUT {
+                trace::info("http", "keep-alive 空闲超过 45s，丢弃并新建连接");
+            } else if pooled.set_timeouts(io_timeout).is_ok() {
+                trace::info("http", "复用 keep-alive 连接");
+                match round_trip(&mut pooled, request, &host_header) {
+                    Ok((parsed, keep)) => {
+                        if keep {
+                            *self.pool.lock().expect("transport pool") =
+                                Some((pooled, Instant::now()));
                         }
-                        Err(error) => {
-                            // 空闲连接被对端/中间设备关掉是正常竞态：丢弃后重建一次。
-                            trace::warn(
-                                "http",
-                                format!("keep-alive 复用失败，重建连接重试一次：{error}"),
-                            );
-                        }
+                        trace_http_response(started, &parsed);
+                        return Ok(parsed);
+                    }
+                    Err(error) if idempotent => {
+                        // 空闲连接被对端/中间设备关掉是正常竞态：GET/HEAD 可重建一次。
+                        trace::warn(
+                            "http",
+                            format!("keep-alive 复用失败，重建连接重试一次：{error}"),
+                        );
+                    }
+                    Err(error) => {
+                        // 写请求已经可能部分发出，重试会重复提交；原样返回错误。
+                        trace::warn(
+                            "http",
+                            format!("keep-alive 复用失败（写请求不重试）：{error}"),
+                        );
+                        return Err(error);
                     }
                 }
             }
@@ -582,7 +589,7 @@ impl StdTcpTransport {
 
         let mut connection = self.open_connection(deadline, io_timeout)?;
         let (parsed, keep) = round_trip(&mut connection, request, &host_header)?;
-        if keep && reusable {
+        if keep {
             *self.pool.lock().expect("transport pool") = Some((connection, Instant::now()));
         }
         trace_http_response(started, &parsed);
@@ -919,8 +926,8 @@ fn round_trip(
     request: &HttpRequest,
     host_header: &str,
 ) -> Result<(RawResponse, bool), SyncError> {
-    // 只有幂等的 GET/HEAD 才协商 keep-alive；写请求一律 close，避免传输层隐式重放。
-    let keep_alive = matches!(request.method, "GET" | "HEAD");
+    // 所有方法都协商 keep-alive；是否真正复用由响应头决定，写请求复用失败不重试。
+    let keep_alive = true;
     if let Err(error) = write_request(stream, request, host_header, keep_alive) {
         let mapped = map_stream_error(stream, error, "写请求失败");
         trace::error("http", format!("写请求失败：{mapped}"));
@@ -1838,6 +1845,108 @@ mod tests {
         );
         drop(transport);
         server.join().expect("server");
+    }
+
+    #[test]
+    fn post_requests_reuse_one_keep_alive_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            for index in 0..2 {
+                read_request(&mut stream);
+                write_response(&mut stream, format!("resp{index}").as_bytes(), true);
+            }
+            let mut buffer = [0u8; 16];
+            let _ = stream.read(&mut buffer);
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        let post = |path: &str| HttpRequest {
+            method: "POST",
+            path: path.to_owned(),
+            headers: vec![("content-type".to_owned(), "application/cbor".to_owned())],
+            body: vec![1, 2, 3],
+        };
+        assert_eq!(
+            transport.send(&post("/a")).expect("第一次 POST").body,
+            b"resp0"
+        );
+        assert_eq!(
+            transport.send(&post("/b")).expect("第二次 POST").body,
+            b"resp1"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "两次 POST 必须复用同一条 TCP 连接"
+        );
+        drop(transport);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn write_reuse_failure_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut stream);
+            // 先成功响应并声明 keep-alive，然后立刻关闭：客户端池里的连接已失效。
+            write_response(&mut stream, b"first", true);
+            drop(stream);
+            // 等客户端完成第二次 send 后再检查：若它错误重放，会在这里收到第二条连接。
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+            listener.set_nonblocking(true).expect("nonblocking");
+            if let Ok((mut replay, _)) = listener.accept() {
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut replay);
+                write_response(&mut replay, b"replayed", true);
+            }
+        });
+        let mut transport = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("transport");
+        let post = |path: &str| HttpRequest {
+            method: "POST",
+            path: path.to_owned(),
+            headers: Vec::new(),
+            body: vec![1, 2, 3],
+        };
+        assert_eq!(
+            transport.send(&post("/a")).expect("第一次 POST").body,
+            b"first"
+        );
+        let error = transport
+            .send(&post("/b"))
+            .expect_err("失效池连接上的写请求必须失败");
+        assert!(matches!(error, SyncError::Transport(_)), "{error:?}");
+        let _ = done_tx.send(());
+        drop(transport);
+        server.join().expect("server");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "写请求失败后不得自动重连重放"
+        );
     }
 
     #[test]

@@ -823,7 +823,7 @@ impl EditorElement {
                     .flatten();
                 if let Some(hit) = external {
                     down_view
-                        .update(cx, |view, cx| view.request_external_link(hit.dest, cx))
+                        .update(cx, |view, cx| view.request_external_link_hit(hit, cx))
                         .ok();
                     return;
                 }

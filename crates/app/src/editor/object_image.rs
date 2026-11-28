@@ -477,6 +477,12 @@ impl ImageService {
         self.provider.read_asset(hash)
     }
 
+    /// 供后台保存/导出复用的只读 provider（克隆 `Arc`，不阻塞 UI 线程）。
+    #[must_use]
+    pub(crate) fn provider(&self) -> SharedAssetProvider {
+        Arc::clone(&self.provider)
+    }
+
     /// 已解码图片的显示尺寸：按内容宽度等比，最大不超过 `max_width`。
     ///
     /// 返回 `None` 表示还没解码好（加载中/失败/缺失）。

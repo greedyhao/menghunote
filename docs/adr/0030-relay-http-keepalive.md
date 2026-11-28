@@ -18,15 +18,15 @@ TCP+TLS 连接**（传输层固定 `Connection: close` + `read_to_end`）。一�
 
 ## 决定
 
-1. **GET/HEAD 复用连接**：`StdTcpTransport` 持有至多一条空闲 keep-alive 连接；
-   GET/HEAD 请求发 `Connection: keep-alive`，成功后把连接放回池；POST/PUT 仍发
-   `Connection: close` 且不复用（写请求的失败重放语义交给上层 `request_id` 去重，
-   传输层不做隐式重试）。
+1. **所有方法复用连接**：`StdTcpTransport` 持有至多一条空闲 keep-alive 连接；
+   所有方法都发 `Connection: keep-alive`，成功后把连接放回池。**写请求复用失败绝不
+   重试**（避免传输层隐式重放，失败交给上层 `request_id` 去重/下一轮）；GET/HEAD
+   复用失败才重建一次。
 2. **按 HTTP/1.1 分帧读响应**：解析状态行/头，按 `Content-Length` 精确读体；
    支持 `Transfer-Encoding: chunked`（含 trailer）；两者都没有时读到 EOF 且
    **不复用**该连接。不再依赖"服务端关闭连接"来界定响应体。
-3. **复用失败重连一次**：空闲连接被对端/中间设备关闭是正常竞态；写失败或读不到
-   响应头时丢弃连接、重建一次再发。GET/HEAD 幂等，重试安全。
+3. **复用失败分流**：GET/HEAD 空闲连接被对端/中间设备关闭是正常竞态，丢弃后重建
+   一次再发；POST/PUT 若在复用连接上失败，直接返回错误，不重建、不重放。
 4. **连接/握手失败重试一次**：新建连接遇到 `Transport` / `TlsHandshake`（可重试）
    重试一次；`Tls`（本地证书校验失败）绝不重试。
 5. **克隆体各自空池**：并发预取（ADR 0029）的每个 fork 独立一条连接，避免共享池
@@ -40,13 +40,16 @@ TCP+TLS 连接**（传输层固定 `Connection: close` + `read_to_end`）。一�
 - 仍保留 30s 单次读写超时与可选总 deadline；空闲连接被服务端回收时自动重连；
 - 明文 localhost 开发路径同样复用（DevRelay/测试服务器都是合法 HTTP/1.1 响应）；
 - HTTP/1.0、无长度且不关闭的连接不复用（保守，避免挂起）；
-- 服务端若对单连接请求数/空闲时间有更严格限制，会在复用失败时重连，不改变正确性；
+- 服务端若对单连接请求数/空闲时间有更严格限制：GET/HEAD 会重连，写请求会返回
+  可重试错误，下一轮由上层 request_id 去重后重发；不会静默重复提交。
 - 真实 TLS/Windows 未验；单测覆盖复用、服务端关闭重连、chunked 三条路径，
   全量 sync 测试通过。
 
 ## 测试
 
 - `get_requests_reuse_one_keep_alive_connection`：两次 GET 只 accept 一次；
+- `post_requests_reuse_one_keep_alive_connection`：两次 POST 只 accept 一次；
+- `write_reuse_failure_is_not_retried`：池连接失效后写请求报错，且不新建连接重放；
 - `keep_alive_reconnects_when_server_closes_the_connection`：`Connection: close` 后重建；
 - `chunked_response_is_decoded_and_connection_reused`：chunked 解码 + 复用；
 - 既有 `request_deadline_cuts_off_a_silent_peer` 等超时/重定向测试保持通过。

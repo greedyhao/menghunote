@@ -1776,7 +1776,18 @@ impl HttpRelayClient<StdTcpTransport, SystemClock> {
 impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayClient<T, C> {
     fn state(&mut self) -> Result<RelayState, SyncError> {
         let state = self.read_state()?;
-        // token 缓存必须与本轮 auth_rev 对齐；不匹配时先清 token/control 再走重认证。
+        // 已认证的 head 只能前进：`/state` 更低即 relay 回滚，fail-stop。
+        //
+        // 这一步必须在任何 `clear_auth_cache()` **之前**：清缓存会把 `self.control`
+        // 置空，若先清再查，token auth_rev 失配的路径会直接提前返回，跳过回滚检查。
+        if let Some(control) = &self.control {
+            if state.control_rev < control.control_rev {
+                return Err(SyncError::RelayWire(
+                    "relay control_rev 低于已认证缓存（回滚）",
+                ));
+            }
+        }
+        // token 缓存必须与本轮 auth_rev 对齐；不匹配时清 token/control 再走重认证。
         if self
             .token_auth_rev
             .is_some_and(|token_rev| token_rev != state.auth_rev)
@@ -1786,12 +1797,6 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayCl
         let Some(control) = &self.control else {
             return Ok(state);
         };
-        // 已认证的 head 只能前进：`/state` 更低即 relay 回滚，fail-stop。
-        if state.control_rev < control.control_rev {
-            return Err(SyncError::RelayWire(
-                "relay control_rev 低于已认证缓存（回滚）",
-            ));
-        }
         // control_rev/epoch 前进 → 旧成员证书缓存失效（token 仍按自身 auth_rev 有效）。
         let rev_moved = state.control_rev > control.control_rev || state.epoch != control.epoch;
         // ADR 0010：**还必须看 `auth_rev`**。独立吊销只推进 `auth_rev`（`control_rev`
@@ -4887,6 +4892,151 @@ mod tests {
                 "relay control_rev 低于已认证缓存（回滚）"
             ))
         ));
+    }
+
+    #[test]
+    fn state_detects_control_rollback_even_when_token_auth_rev_mismatches() {
+        let manager = DeviceSigningKey::generate(&mut TestRng::new(81)).expect("管理密钥");
+        let mut chain = ControlChainBuilder::new(manager.clone());
+        chain.push_begin();
+        let members = vec![member_fields(&test_device(0x2b), true, &manager)];
+        let mut responses = auth_responses(1200);
+        // token 的 auth_rev 仍是 1；首次 /state 报 2，随后控制链按 2 缓存。
+        responses.push(cbor_response(state_fields_auth(2, 1, 2)));
+        responses.push(cbor_response(chain.fields(members)));
+        // 第二次 /state 回退 control_rev=1，且 token auth_rev 仍失配。
+        responses.push(cbor_response(state_fields_auth(1, 1, 2)));
+        let mut client = client_with(responses, FakeClock::new(900), Some(manager.public_key()));
+        RelayClient::control_kinds(&mut client).expect("先认证 rev=2");
+        assert!(matches!(
+            client.state(),
+            Err(SyncError::RelayWire(
+                "relay control_rev 低于已认证缓存（回滚）"
+            ))
+        ));
+    }
+
+    fn cached_token(
+        origin: &str,
+        vault_id: VaultId,
+        device_id: DeviceId,
+        api_version: RelayApiVersion,
+        expires_at: u64,
+    ) -> Arc<RelayTokenCache> {
+        let cache = Arc::new(RelayTokenCache::default());
+        cache.store(CachedToken {
+            origin: origin.to_owned(),
+            vault_id,
+            device_id,
+            api_version,
+            token: "stale-token".to_owned(),
+            expires_at,
+            auth_rev: 1,
+        });
+        cache
+    }
+
+    #[test]
+    fn cached_token_401_clears_cache_and_retries_once() {
+        let manager = DeviceSigningKey::generate(&mut TestRng::new(82)).expect("管理密钥");
+        let cache = cached_token(
+            "http://127.0.0.1:8080",
+            [0x5a; 16],
+            [0x04; 16],
+            RelayApiVersion::V1,
+            1200,
+        );
+        let mut responses = vec![HttpResponse {
+            status: 401,
+            body: Vec::new(),
+        }];
+        responses.extend(auth_responses(1200));
+        responses.push(cbor_response(state_fields(1, 0)));
+        let mut client = client_with(responses, FakeClock::new(900), Some(manager.public_key()))
+            .with_token_cache(Arc::clone(&cache));
+        assert_eq!(cache.hits(), 1, "安装缓存应计一次命中");
+        let state = client.state().expect("401 后重认证并重试一次");
+        assert_eq!(state.auth_rev, 1);
+        assert_eq!(
+            client.transport.requests.len(),
+            4,
+            "缓存请求 + challenge + token + 重试，恰好 4 次"
+        );
+        let refreshed = cache.load().expect("重认证后写回缓存");
+        assert_eq!(refreshed.token, "token-1");
+        assert_eq!(refreshed.auth_rev, 1);
+    }
+
+    #[test]
+    fn cached_token_respects_key_isolation_and_expiry_margin() {
+        let manager = DeviceSigningKey::generate(&mut TestRng::new(83)).expect("管理密钥");
+        let valid = (
+            "http://127.0.0.1:8080",
+            [0x5a; 16],
+            [0x04; 16],
+            RelayApiVersion::V1,
+            1200,
+        );
+        let cases = [
+            (
+                "wrong-origin",
+                ("http://127.0.0.1:8081", valid.1, valid.2, valid.3, valid.4),
+            ),
+            (
+                "wrong-vault",
+                (valid.0, [0x5b; 16], valid.2, valid.3, valid.4),
+            ),
+            (
+                "wrong-device",
+                (valid.0, valid.1, [0x05; 16], valid.3, valid.4),
+            ),
+            (
+                "wrong-api",
+                (valid.0, valid.1, valid.2, RelayApiVersion::V2, valid.4),
+            ),
+            ("near-expiry", (valid.0, valid.1, valid.2, valid.3, 950)),
+        ];
+        for (label, (origin, vault_id, device_id, api_version, expires_at)) in cases {
+            let cache = cached_token(origin, vault_id, device_id, api_version, expires_at);
+            let client = client_with(Vec::new(), FakeClock::new(900), Some(manager.public_key()))
+                .with_token_cache(Arc::clone(&cache));
+            assert!(client.token.is_none(), "{label} 不得安装");
+            assert_eq!(cache.hits(), 0, "{label} 不得计命中");
+        }
+        let cache = cached_token(valid.0, valid.1, valid.2, valid.3, valid.4);
+        let client = client_with(Vec::new(), FakeClock::new(900), Some(manager.public_key()))
+            .with_token_cache(Arc::clone(&cache));
+        assert!(client.token.is_some(), "合法缓存必须安装");
+        assert_eq!(cache.hits(), 1);
+    }
+
+    #[test]
+    fn repeated_401_is_bounded_to_one_reauth_retry() {
+        let manager = DeviceSigningKey::generate(&mut TestRng::new(84)).expect("管理密钥");
+        let cache = cached_token(
+            "http://127.0.0.1:8080",
+            [0x5a; 16],
+            [0x04; 16],
+            RelayApiVersion::V1,
+            1200,
+        );
+        let mut responses = vec![HttpResponse {
+            status: 401,
+            body: Vec::new(),
+        }];
+        responses.extend(auth_responses(1200));
+        responses.push(HttpResponse {
+            status: 401,
+            body: Vec::new(),
+        });
+        let mut client = client_with(responses, FakeClock::new(900), Some(manager.public_key()))
+            .with_token_cache(cache);
+        assert!(client.state().is_err(), "持续 401 必须返回错误");
+        assert_eq!(
+            client.transport.requests.len(),
+            4,
+            "只允许一次重认证重试，不得无限循环"
+        );
     }
 
     #[test]

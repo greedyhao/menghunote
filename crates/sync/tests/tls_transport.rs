@@ -420,6 +420,34 @@ fn tls_get_requests_reuse_one_keep_alive_connection() {
 }
 
 #[test]
+fn tls_post_requests_reuse_one_keep_alive_connection() {
+    let ca = TestCa::new();
+    let (chain, key) = ca.issue(&["localhost"], VALID_START, VALID_END);
+    let server = TlsServer::start_keep_alive(
+        vec![chain],
+        key,
+        Arc::new(|_method, path| keep_alive_response(path.as_bytes())),
+    );
+    let mut transport = https_with_ca(&server, &ca);
+    let post = |path: &str| HttpRequest {
+        method: "POST",
+        path: path.to_owned(),
+        headers: vec![("content-type".to_owned(), "application/cbor".to_owned())],
+        body: vec![1, 2, 3],
+    };
+    assert_eq!(
+        transport.send(&post("/v1/a")).expect("第一个 POST").body,
+        b"/v1/a"
+    );
+    assert_eq!(
+        transport.send(&post("/v1/b")).expect("复用 POST").body,
+        b"/v1/b"
+    );
+    assert_eq!(server.accepts(), 1, "两次 POST 必须复用同一条 TLS 连接");
+    assert_eq!(server.paths(), vec!["/v1/a".to_owned(), "/v1/b".to_owned()]);
+}
+
+#[test]
 fn expired_certificate_is_rejected() {
     let ca = TestCa::new();
     let (chain, key) = ca.issue(&["localhost"], EXPIRED_START, EXPIRED_END);

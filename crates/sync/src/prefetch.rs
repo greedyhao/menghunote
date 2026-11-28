@@ -236,12 +236,50 @@ fn fetch_parallel(
         }
     });
 
+    finish_parallel(results, error, cancel, total)
+}
+
+/// 收口并发预取的结果：真实失败优先；取消导致的缺片必须是 `Transport`，不能误报
+/// 成对象损坏。
+fn finish_parallel(
+    results: Mutex<Vec<Option<Vec<u8>>>>,
+    error: Mutex<Option<SyncError>>,
+    cancel: Option<&AtomicBool>,
+    total: usize,
+) -> Result<Vec<Vec<u8>>, SyncError> {
     if let Some(failure) = error.into_inner().expect("prefetch error lock") {
         return Err(failure);
+    }
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        return Err(SyncError::Transport("分片预取已取消"));
     }
     let mut out = Vec::with_capacity(total);
     for slot in results.into_inner().expect("prefetch result lock") {
         out.push(slot.ok_or(SyncError::Object("并发预取缺片（worker 提前退出）"))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_parallel_fetch_is_transport_not_object_error() {
+        let cancel = AtomicBool::new(true);
+        let error = finish_parallel(Mutex::new(vec![None]), Mutex::new(None), Some(&cancel), 1);
+        assert!(matches!(error, Err(SyncError::Transport("分片预取已取消"))));
+    }
+
+    #[test]
+    fn real_parallel_error_takes_priority_over_cancellation() {
+        let cancel = AtomicBool::new(true);
+        let error = finish_parallel(
+            Mutex::new(vec![None]),
+            Mutex::new(Some(SyncError::HttpStatus(500))),
+            Some(&cancel),
+            1,
+        );
+        assert!(matches!(error, Err(SyncError::HttpStatus(500))));
+    }
 }

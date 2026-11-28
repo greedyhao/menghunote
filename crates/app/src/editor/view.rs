@@ -49,8 +49,8 @@ use gpui::ClickEvent;
 use gpui::{
     div, img, point, px, size, svg, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem,
     ClipboardString, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, Image,
-    ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, Render,
-    SharedString, Window,
+    ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels,
+    Point, Render, SharedString, Window,
 };
 use menghunote_editor::model::frontmatter;
 use menghunote_editor::model::markdown::MarkdownDrawing;
@@ -4025,7 +4025,9 @@ impl EditorView {
         // render 开头会清掉。
         self.swallow_mouse_up = true;
         match action {
-            LinkMenuAction::Open => self.open_link_dest(&hit.dest, cx),
+            LinkMenuAction::Open => {
+                self.open_link_dest_with_markdown(&hit.dest, Some(&hit.markdown), cx)
+            }
             LinkMenuAction::CopyLink => {
                 cx.write_to_clipboard(ClipboardItem::new_string(hit.dest));
                 self.link_notice = Some("已复制链接".to_owned());
@@ -4129,6 +4131,16 @@ impl EditorView {
     /// 自定义 scheme 先弹 app 内确认框；危险 scheme 只给提示（不回显路径）；内部链接
     /// 走标题滚动 / 宿主打开笔记（不自动建笔记）。
     pub(crate) fn open_link_dest(&mut self, dest: &str, cx: &mut Context<Self>) {
+        self.open_link_dest_with_markdown(dest, None, cx);
+    }
+
+    /// 同 [`Self::open_link_dest`]，但带上完整 Markdown（附件保存时需要原文件名）。
+    fn open_link_dest_with_markdown(
+        &mut self,
+        dest: &str,
+        markdown: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         match link::classify(dest) {
             LinkTarget::External { .. } => {
                 self.link_notice = None;
@@ -4151,8 +4163,70 @@ impl EditorView {
             LinkTarget::Internal { note, heading } => {
                 self.open_internal_link(note, heading, cx);
             }
+            LinkTarget::Asset { hash } => {
+                self.save_asset_link(&hash, markdown, cx);
+            }
+            LinkTarget::InvalidAsset => {
+                self.link_notice = Some("无效的附件链接（asset:// 需要 64 位小写哈希）".to_owned());
+            }
         }
         cx.notify();
+    }
+
+    /// `asset://` 附件：选择目录后把本机已验证字节写成原名文件。
+    ///
+    /// 不经过系统「打开外部链接」，不执行附件；只保存。资产缺失（尚未同步/只有占位）
+    /// 只给一次性提示。
+    fn save_asset_link(&mut self, hash: &str, markdown: Option<&str>, cx: &mut Context<Self>) {
+        let fallback = format!("附件-{}", hash.get(..8).unwrap_or(hash));
+        let raw_name = markdown
+            .and_then(crate::attachment::attachment_name_from_link_markdown)
+            .unwrap_or(fallback);
+        let file_name = crate::attachment::safe_download_file_name(&raw_name);
+        let display_name = file_name.clone();
+        let provider = self.images.provider();
+        let hash = hash.to_owned();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("选择保存附件的文件夹")),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(dir) = paths.first().cloned() else {
+                return;
+            };
+            // 读 SQLite / 写盘都放后台；前台只 await 结果。
+            let outcome = cx
+                .background_spawn(async move {
+                    let Some(bytes) = provider.read_asset(&hash) else {
+                        return Ok::<Option<std::path::PathBuf>, String>(None);
+                    };
+                    crate::attachment::save_download_file(&dir, &file_name, &bytes)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            let notice = match outcome {
+                Ok(Some(path)) => {
+                    let actual = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&display_name);
+                    format!("已保存附件：{actual}")
+                }
+                Ok(None) => "附件字节尚未下载到本机，请先同步".to_owned(),
+                Err(error) => format!("保存附件失败：{error}"),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.link_notice = Some(notice);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 打开确认框（`file:`/UNC 与未知自定义 scheme）。
@@ -5444,6 +5518,11 @@ impl EditorView {
         // 统一收口：scheme 策略 / 确认框 / 内部链接都在编辑器侧处理（见 `open_link_dest`）。
         // 不再经过宿主事件——宿主只负责解析 wiki 目标，外链打开不需要它。
         self.open_link_dest(&url, cx);
+    }
+
+    /// 带完整 Markdown 的链接打开入口（正文点击用；附件保存需要原文件名）。
+    pub fn request_external_link_hit(&mut self, hit: ExternalLinkHit, cx: &mut Context<Self>) {
+        self.open_link_dest_with_markdown(&hit.dest, Some(&hit.markdown), cx);
     }
 
     /// 重命名联动：通过**当前活动 driver** 改写正文里的 wiki 链接 target。

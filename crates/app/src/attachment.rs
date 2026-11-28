@@ -26,7 +26,8 @@
 //! 多留一条账本，也不要因为解析猜测丢掉真实引用）。对账由 storage 的
 //! [`menghunote_storage::replace_asset_refs`] 一个事务整篇替换。
 
-use std::io::Cursor;
+use std::fs::OpenOptions;
+use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use menghunote_storage::{
@@ -38,6 +39,7 @@ use crate::editor::clipboard::{
     AssetImportWriter, AssetRefSummary, ImportImageFormat, ImportPayload, SharedImportWriter,
     StoredImport, StoredRef,
 };
+use crate::editor::object_image::parse_asset_hash;
 
 /// 单个附件的硬上限（20 MiB）。与 wire 的 64 MiB ASSET 上限无关：这是 UI 侧的体验边界。
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
@@ -601,6 +603,199 @@ pub fn image_markdown(file_name: &str, hash: &[u8; 32]) -> String {
     format!("![{}]({})", escape_link_text(file_name), asset_uri(hash))
 }
 
+/// 从 `[附件：name](asset://…)` / `![name](asset://…)` 的**完整 Markdown** 里取文件名。
+///
+/// 只做展示名解析，不校验目标；找不到合法链接文本返回 `None`。转义（`\[` 等）会还原。
+#[must_use]
+pub fn attachment_name_from_link_markdown(markdown: &str) -> Option<String> {
+    let open = markdown.find('[')?;
+    let rest = &markdown[open + 1..];
+    let mut escaped = false;
+    let mut close = None;
+    for (index, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            ']' => {
+                close = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let label = &rest[..close?];
+    let label = label.strip_prefix("附件：").unwrap_or(label);
+    let name = unescape_link_text(label).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// 还原 [`escape_link_text`] 的转义；未知转义保留反斜杠。
+fn unescape_link_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 落盘文件名的字节上限（远低于 Windows 常见 255；给扩展名和 `-N` 留余量）。
+const MAX_DOWNLOAD_NAME_BYTES: usize = 200;
+
+/// 把附件展示名清洗成可落盘的文件名（跨平台保守）。
+///
+/// 去掉路径分隔符/Windows 非法字符/控制字符，拒绝 `..`、保留设备名与超长名；
+/// 空名回退 `附件`。扩展名原样保留（不猜 MIME）。
+#[must_use]
+pub fn safe_download_file_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let mut out = out.trim().trim_end_matches(['.', ' ']).to_owned();
+    if out.is_empty() || out == "." || out == ".." {
+        out = "附件".to_owned();
+    }
+    // Windows 保留名按**第一个点之前**的段判断；`CON.foo.txt` 同样禁止。
+    let first = out
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    if is_windows_reserved_name(&first) {
+        out.insert(0, '_');
+    }
+    truncate_download_name(&out)
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(
+        stem,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// 按 UTF-8 字符边界截断超长名，尽量保留扩展名；结果 ≤ [`MAX_DOWNLOAD_NAME_BYTES`]。
+fn truncate_download_name(name: &str) -> String {
+    if name.len() <= MAX_DOWNLOAD_NAME_BYTES {
+        return name.to_owned();
+    }
+    let (stem, extension) = split_download_name(name);
+    let suffix = extension
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    let budget = MAX_DOWNLOAD_NAME_BYTES.saturating_sub(suffix.len());
+    let mut cut = 0usize;
+    for (index, ch) in stem.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        cut = next;
+    }
+    if cut == 0 {
+        return "附件".to_owned();
+    }
+    format!("{}{}", &stem[..cut], suffix)
+}
+
+/// 拆出 stem/扩展名；`.` 在开头或扩展名过长（>32B）时不视为扩展名。
+fn split_download_name(name: &str) -> (&str, Option<&str>) {
+    match name.rfind('.') {
+        Some(index) if index > 0 && name.len() - index - 1 <= 32 => {
+            (&name[..index], Some(&name[index + 1..]))
+        }
+        _ => (name, None),
+    }
+}
+
+/// 生成第 `attempt` 个候选文件名：`0` 用原名，之后从 `-2` 开始（跳过 `-1`）。
+fn download_candidate_name(file_name: &str, attempt: usize) -> String {
+    if attempt == 0 {
+        return file_name.to_owned();
+    }
+    let suffix = attempt + 1;
+    let (stem, extension) = split_download_name(file_name);
+    match extension {
+        Some(extension) => format!("{stem}-{suffix}.{extension}"),
+        None => format!("{stem}-{suffix}"),
+    }
+}
+
+/// 原子式保存附件：`create_new` 独占创建，重名自动 `-2`/`-3`，绝不覆盖既有文件。
+///
+/// `create_new` 同时拒绝符号链接/目录等已存在路径；写失败会删除本次新建的半成品。
+pub fn save_download_file(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let Some(file_name) = Path::new(file_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "附件文件名非法",
+        ));
+    };
+    for index in 0..1000 {
+        let candidate = dir.join(download_candidate_name(file_name, index));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "附件重名候选过多",
+    ))
+}
+
 /// 这个文件名是不是"可预览位图"（只认 ADR 0019 首版四种格式；SVG 不算）。
 #[must_use]
 pub fn is_preview_image(file_name: &str) -> bool {
@@ -676,9 +871,10 @@ pub fn asset_refs_in_source(source: &str) -> Vec<([u8; 32], u64)> {
         let hash_start = found + ASSET_URI_PREFIX.len();
         let hash_end = hash_start + ASSET_HASH_HEX_LEN;
         let valid = hash_end <= bytes.len()
-            && bytes[hash_start..hash_end]
-                .iter()
-                .all(|byte| is_lower_hex(*byte))
+            && source
+                .get(found..hash_end)
+                .and_then(parse_asset_hash)
+                .is_some()
             && bytes.get(hash_end).is_none_or(|byte| !is_lower_hex(*byte));
         let hash = valid
             .then(|| decode_hash(&bytes[hash_start..hash_end]))
@@ -957,6 +1153,53 @@ mod tests {
 
     fn hash_of(byte: u8) -> [u8; 32] {
         [byte; 32]
+    }
+
+    #[test]
+    fn link_markdown_recovers_original_file_name() {
+        let hash = [0x11; 32];
+        let markdown = attachment_markdown("a[b](c)\\d.txt", &hash);
+        assert_eq!(
+            attachment_name_from_link_markdown(&markdown).as_deref(),
+            Some("a[b](c)\\d.txt")
+        );
+        assert_eq!(
+            attachment_name_from_link_markdown("![x](asset://abc)").as_deref(),
+            Some("x")
+        );
+        assert_eq!(attachment_name_from_link_markdown("[](asset://abc)"), None);
+        assert_eq!(attachment_name_from_link_markdown("not a link"), None);
+    }
+
+    #[test]
+    fn download_name_is_sanitized_and_unique() {
+        assert_eq!(safe_download_file_name("报告 最终.pdf"), "报告 最终.pdf");
+        assert_eq!(safe_download_file_name("../a/b:c*?.txt"), ".._a_b_c__.txt");
+        assert_eq!(safe_download_file_name(".."), "附件");
+        assert_eq!(safe_download_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_download_file_name("CON.foo.txt"), "_CON.foo.txt");
+        let long = format!("{}.pdf", "名".repeat(300));
+        let short = safe_download_file_name(&long);
+        assert!(short.len() <= 200, "超长名必须截断：{}", short.len());
+        assert!(short.ends_with(".pdf"));
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/attachment-save-name");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let first = dir.join("a.txt");
+        let second = dir.join("a-2.txt");
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+        assert_eq!(
+            save_download_file(&dir, "a.txt", b"first").expect("首次保存"),
+            first
+        );
+        assert_eq!(
+            save_download_file(&dir, "a.txt", b"second").expect("第二次保存"),
+            second
+        );
+        assert_eq!(std::fs::read(&first).expect("first"), b"first");
+        assert_eq!(std::fs::read(&second).expect("second"), b"second");
     }
 
     #[test]
