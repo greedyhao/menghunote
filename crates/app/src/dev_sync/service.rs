@@ -53,7 +53,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,7 @@ use menghunote_sync::dev_local::{ApplyOutcome, DevLocal};
 use menghunote_sync::engine::{IntegrateReport, PullReport};
 use menghunote_sync::error::SyncError;
 use menghunote_sync::http_relay::{Clock as _, RelayControlCache, RelayTokenCache};
+use menghunote_sync::http_transport::SharedTransportPool;
 use menghunote_sync::http_transport::StdTcpTransport;
 use menghunote_sync::identity::LocalIdentityV1;
 use menghunote_sync::invite_link::{approve_pending_device, create_invite_link, InviteLink};
@@ -91,8 +92,16 @@ pub const DEFAULT_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
 /// 不参与任何同步决策。
 fn metrics_suffix(pull: &PullReport, integrate: &IntegrateReport) -> String {
     format!(
-        "（UPDATE {} B / ASSET {} B / 拉取 {} ms / 整合 {} ms）",
-        pull.update_bytes, pull.asset_bytes, pull.elapsed_ms, integrate.elapsed_ms
+        "（UPDATE {} B / ASSET {} B / 拉取 {} ms / 整合 {} ms / 预取 页{} 资产{} 更新{} / 缓存 控制{} token{}）",
+        pull.update_bytes,
+        pull.asset_bytes,
+        pull.elapsed_ms,
+        integrate.elapsed_ms,
+        pull.page_prefetch_hits,
+        pull.asset_prefetch_hits,
+        pull.update_prefetch_hits,
+        pull.control_cache_hits,
+        pull.token_cache_hits
     )
 }
 
@@ -429,6 +438,8 @@ pub struct DevLocalRunner {
     control_cache: Arc<RelayControlCache>,
     /// 跨轮 token 缓存：同一 worker/relay 的多轮同步复用短期 bearer token。
     token_cache: Arc<RelayTokenCache>,
+    /// 跨阶段/跨轮共享的 transport 连接池；按 canonical origin + 策略绑定。
+    transport_pool: OnceLock<SharedTransportPool>,
 }
 
 impl DevLocalRunner {
@@ -468,6 +479,7 @@ impl DevLocalRunner {
             control: None,
             control_cache: Arc::new(RelayControlCache::default()),
             token_cache: Arc::new(RelayTokenCache::default()),
+            transport_pool: OnceLock::new(),
         }
     }
 
@@ -503,10 +515,15 @@ impl DevLocalRunner {
     fn relay_context(&self) -> Result<RelayContext, String> {
         RelayContext::from_mode(self.mode, &self.relay, self.transport)
             .map(|context| {
+                let pool = self
+                    .transport_pool
+                    .get_or_init(|| context.new_transport_pool())
+                    .clone();
                 context
                     .with_api_version(self.api_version)
                     .with_control_cache(Arc::clone(&self.control_cache))
                     .with_token_cache(Arc::clone(&self.token_cache))
+                    .with_transport_pool(pool)
             })
             .map_err(|error| format!("relay 配置无效（模式 {}）：{error}", self.mode.as_str()))
     }
@@ -1784,18 +1801,30 @@ impl DevLocalRunner {
         let finish = {
             let vault = self.open_vault()?;
             let identity = self.load_identity()?;
+            let self_device = identity.device_id;
+            let can_manage = identity.manager_seed.is_some();
             menghunote_sync::trace::info("round", "阶段 Finish（tail+ACK）");
-            let finish =
-                DevLocal::sync_finish(&context, &vault, identity, None).map_err(|error| {
-                    eprintln!("[dev-sync] Finish 失败 op={op_id}：{error}");
-                    menghunote_sync::trace::error("finish", format!("失败：{error}"));
-                    menghunote_sync::trace::dump_recent(40);
-                    format!("同步失败（Finish）：{error}")
-                })?;
+            let mut finish = DevLocal::sync_finish_with_members(&context, &vault, identity, None)
+                .map_err(|error| {
+                eprintln!("[dev-sync] Finish 失败 op={op_id}：{error}");
+                menghunote_sync::trace::error("finish", format!("失败：{error}"));
+                menghunote_sync::trace::dump_recent(40);
+                format!("同步失败（Finish）：{error}")
+            })?;
             eprintln!(
                 "[dev-sync] Finish 完成 op={op_id} tail={} ack={}/{}",
                 finish.push.acked, finish.ack.received_seq, finish.ack.integrated_seq
             );
+            // Finish 已用 ACK 的同一份 `/state` 刷新成员视图；直接下发，避免面板
+            // 收尾再发一次 `ListDevices`（那会多一次 `/state`）。
+            if let Some(members) = finish.members.take() {
+                events(Event::DevicesListed {
+                    members,
+                    self_device,
+                    can_manage,
+                    published_baseline: read_published_baseline(&vault),
+                });
+            }
             finish
         };
         let summary = format!(

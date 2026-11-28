@@ -1359,6 +1359,49 @@ fn multiple_assets_in_one_page_use_cross_object_prefetch() {
     );
 }
 
+/// 同一页多条 UPDATE：跨对象预取按事件顺序验签，正文最终一致。
+#[test]
+fn multiple_updates_in_one_page_use_cross_object_prefetch() {
+    let fx = establish("update-cross-object");
+    let peer = fx.a.identity.loro_peer_id();
+    let epoch = fx.a.identity.current_epoch;
+    for index in 0..8 {
+        append_body(
+            &fx.a.vault,
+            &fx.note.doc_id,
+            peer,
+            epoch,
+            &format!("第 {index} 行\n"),
+        );
+    }
+    DevLocal::sync_once(fx.relay.base_url(), &fx.a.vault, &fx.a.identity).expect("A 推送八条更新");
+
+    let options = SyncOnceOptions {
+        page_limit: Some(20),
+        ..SyncOnceOptions::default()
+    };
+    let report =
+        DevLocal::sync_once_with(fx.relay.base_url(), &fx.b.vault, &fx.b.identity, options)
+            .expect("B 跨对象 UPDATE 预取同步");
+    assert!(
+        report.pull.events >= 8,
+        "八次 append 至少产生八条 UPDATE 事件（实际 {}）",
+        report.pull.events
+    );
+    assert!(
+        report.pull.update_prefetch_hits >= 4,
+        "同页多条 UPDATE 必须走跨对象预取（实际 {}）",
+        report.pull.update_prefetch_hits
+    );
+    let body = body_text(&fx.b.vault, &fx.note.doc_id, fx.b.identity.loro_peer_id());
+    for index in 0..8 {
+        assert!(
+            body.contains(&format!("第 {index} 行")),
+            "B 正文缺少第 {index} 行：{body}"
+        );
+    }
+}
+
 /// 跨轮控制链缓存：同一 RelayContext 连续两轮同步都能正常消费，第二轮复用已验证链。
 #[test]
 fn control_cache_is_reused_across_sync_rounds() {
@@ -1415,6 +1458,11 @@ fn page_prefetch_pulls_multiple_pages_over_real_http() {
     assert!(
         report.pull.pages >= 2,
         "page_limit=1 时必须消费多页：{report:?}"
+    );
+    assert!(
+        report.pull.page_prefetch_hits >= 1,
+        "多页路径必须命中页级预取（实际 {}）",
+        report.pull.page_prefetch_hits
     );
     assert_eq!(report.pull.events, 2, "两条 update 事件");
     assert_eq!(report.pull.stored, 2);

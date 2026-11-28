@@ -702,7 +702,7 @@ hash（短）；「复制安全指纹」给**完整公开值**（不含 token/�
 
 ### 3.3 设备改名（ADR 0028）
 
-- **relay 先升级到 schema v16**（v15 设备名两列 + `profile_signer`/`control_format`）；
+- **relay 先升级到 schema v17**（v15 设备名两列 + v16 `profile_signer`/`control_format` + v17 `log.device_id`）；
   旧客户端 replay 到 `device.profile.self` 会 fail-stop，因此所有设备随后一起升级。
 - **改名不需要审批**：任何 active 设备**只能改自己**的名字（Join 设备用设备自签
   `device.profile.self`；管理设备改自己可用管理签名 `device.profile`）；**管理设备也不能改其它设备**。

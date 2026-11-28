@@ -62,5 +62,13 @@ TCP+TLS 连接**（传输层固定 `Connection: close` + `read_to_end`）。一�
   `chunked`、不支持的 `Transfer-Encoding` 一律 `Transport` 错误并丢弃连接。
 - **`1xx` 中间响应**：跳过并继续读最终响应头（最多 8 个）；`101` 明确拒绝；绝不把
   带残留响应的连接放回池中。
-- **空闲过期**：池中连接空闲 ≥45s 直接丢弃，避免每次空闲后先打一次复用失败。
+- **空闲过期**：池中连接空闲 ≥25s 直接丢弃，避免每次空闲后先打一次复用失败。
+
+## Stage B：跨阶段共享池（2026-11-26）
+
+- `SharedTransportPool` 按 canonical origin + `TransportPolicy` 绑定；app worker 在
+  `DevLocalRunner` 持有，经 `RelayContext::with_transport_pool` 注入；
+- `StdTcpTransport` 的 `clone()`（并发预取 fork）仍返回**独立空池**，避免并发退化；
+- 空闲超时从 45s 下调到 **25s**，低于常见 30s 反向代理空闲阈值；
+- 共享池不跨 origin/策略复用，切换 relay 不会串连接。
 

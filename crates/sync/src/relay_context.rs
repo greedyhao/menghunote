@@ -60,7 +60,10 @@ use crate::http_relay::{
     ControlPin, HttpRelayClient, HttpRelayConfig, StdTcpTransport, VerifiedControlHead,
 };
 use crate::http_relay::{RelayControlCache, RelayTokenCache};
-use crate::http_transport::{HttpTransport, TransportTimeouts, DEFAULT_TRANSPORT_TIMEOUTS};
+use crate::http_transport::{
+    HttpTransport, SharedTransportPool, TransportPolicy, TransportTimeouts,
+    DEFAULT_TRANSPORT_TIMEOUTS,
+};
 use crate::identity::LocalIdentityV1;
 use crate::init_journal;
 use crate::relay_policy::{
@@ -121,6 +124,8 @@ pub struct RelayContext {
     control_cache: Option<Arc<RelayControlCache>>,
     /// 跨轮 token 缓存（可选；app worker 注入，测试/CLI 默认无）。
     token_cache: Option<Arc<RelayTokenCache>>,
+    /// 跨客户端共享 transport 池（可选；app worker 注入，测试/CLI 默认无）。
+    transport_pool: Option<SharedTransportPool>,
 }
 
 impl std::fmt::Debug for RelayContext {
@@ -154,6 +159,7 @@ impl RelayContext {
             extra_trust_roots: Vec::new(),
             control_cache: None,
             token_cache: None,
+            transport_pool: None,
         })
     }
 
@@ -173,6 +179,7 @@ impl RelayContext {
             extra_trust_roots: Vec::new(),
             control_cache: None,
             token_cache: None,
+            transport_pool: None,
         })
     }
 
@@ -222,6 +229,38 @@ impl RelayContext {
     #[must_use]
     pub fn with_token_cache(mut self, cache: Arc<RelayTokenCache>) -> Self {
         self.token_cache = Some(cache);
+        self
+    }
+
+    /// 缓存累计命中数（控制链, token）；只读指标，供同步报告/日志。
+    #[must_use]
+    pub(crate) fn cache_hit_totals(&self) -> (u64, u64) {
+        let control = self
+            .control_cache
+            .as_ref()
+            .map_or(0, |cache| u64::try_from(cache.hits()).unwrap_or(u64::MAX));
+        let token = self
+            .token_cache
+            .as_ref()
+            .map_or(0, |cache| u64::try_from(cache.hits()).unwrap_or(u64::MAX));
+        (control, token)
+    }
+
+    /// 按本 context 的 canonical origin/传输策略创建共享池；app worker 持有它即可跨
+    /// `sync_prepare` / `sync_finish` / 后置刷新复用连接。
+    #[must_use]
+    pub fn new_transport_pool(&self) -> SharedTransportPool {
+        let policy = match self.mode {
+            RelayMode::RemoteTls => TransportPolicy::production(),
+            RelayMode::LocalDev => TransportPolicy::localhost_development(),
+        };
+        SharedTransportPool::new(self.origin.as_str(), policy)
+    }
+
+    /// 注入共享 transport 池；origin/策略不匹配时由 transport 忽略。
+    #[must_use]
+    pub fn with_transport_pool(mut self, pool: SharedTransportPool) -> Self {
+        self.transport_pool = Some(pool);
         self
     }
 
@@ -285,6 +324,11 @@ impl RelayContext {
         let transport = match self.mode {
             RelayMode::RemoteTls => production_transport(&self.origin, Some(self.timeouts))?,
             RelayMode::LocalDev => local_dev_transport(&self.origin, Some(self.timeouts))?,
+        };
+        let transport = if let Some(pool) = &self.transport_pool {
+            transport.with_shared_pool(pool.clone())
+        } else {
+            transport
         };
         if self.extra_trust_roots.is_empty() {
             return Ok(transport);

@@ -27,3 +27,11 @@ token 是短期 bearer 凭证，在有效期内、同一 origin/vault/device/API
 - token 失效路径与现有 401/403 重认证完全一致；不改变授权事实。
 - 进程重启后 token 不持久化，仍从 challenge 开始。
 - 测试：`control_cache_is_reused_across_sync_rounds` 同时断言 token 缓存命中。
+
+## Stage B 修订（2026-11-26）
+
+- token 缓存不再把服务端绝对 `expires_at` 与本机墙钟直接比较；
+  `authenticate` 解析 token 响应的 `server_time`，用 `ttl = expires_at - server_time`
+  推本机单调过期点（`Instant`），缓存安装/续期都用同一单调点；
+- 本机时钟快/慢不再影响缓存命中率；challenge 的短时过期校验仍保留现有绝对时间检查。
+

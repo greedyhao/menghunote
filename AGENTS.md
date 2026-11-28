@@ -558,16 +558,25 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 复用失败重连一次，POST/PUT 复用失败直接返回错误（不隐式重放），连接/握手可重试
 > 错误重试一次（`Tls` 证书失败不重试）。回归：`http_transport::get_requests_reuse_*`、
 > `post_requests_reuse_*`、`write_reuse_failure_is_not_retried`、`keep_alive_reconnects_*`、
-> `chunked_response_*`；评审加固：响应体 32 MiB 硬上限、
-> 拒绝非法/冲突 `Content-Length`、跳过 `1xx`（拒绝 `101`）、空闲 45s 丢弃。详见
+> `chunked_response_*`；`SharedTransportPool` 跨阶段复用（app worker 持有，fork 独立空池）。
+> 评审加固：响应体 32 MiB 硬上限、
+> 拒绝非法/冲突 `Content-Length`、跳过 `1xx`（拒绝 `101`）、空闲 25s 丢弃。详见
 > `docs/adr/0030-relay-http-keepalive.md`。
 > **同步多页拉取（2026-11-26）**：`sync_once` 改走 `pull_all`，一轮只读一次
 > `/state`，连续消费最多 8 页（页未满/无进展提前停）；每页仍单独 durable 提交
 > cursor/inbox，控制链缓存跨页复用，避免每页重复 `/state`+`/control`。
 > 单页 `pull` 语义保留（测试/精确一页调用方）。回归：`pull_all_consumes_multiple_pages_*`。
+> **两阶段 `/state` 复用（ADR 0033，2026-11-27）**：Prepare 的 state 直接传给
+> `pull_with_state`；Finish ACK 的 state 直接传给 `members_with_state`，两阶段不再各
+> 多读一次 `/state`；仍走回滚/auth_rev/epoch 校验，不跨 client/轮次缓存 state。
+> 两阶段 SyncOnce 的 Finish 直接下发 `DevicesListed`，宿主不再补发 `ListDevices`。
+> **缓存/预取指标（2026-11-27）**：`PullReport` 增加 `page_prefetch_hits` /
+> `asset_prefetch_hits` / `update_prefetch_hits` / `control_cache_hits` / `token_cache_hits`；
+> 同步摘要和 `[sync] pull` 日志直接打印，用于判断连接复用/缓存是否真的生效。
 > **跨轮 token 缓存（ADR 0032，2026-11-26）**：app worker 复用短期设备 token；
 > 安装要求 origin/vault/device/API 一致且剩余 >60s，`/state.auth_rev` 不匹配或
-> 401/403 时清缓存重认证；token 不实现 `Debug`。回归：
+> 401/403 时清缓存重认证；TTL 用 `expires_at - server_time` 推本机 `Instant`，
+> 不受墙钟偏移影响；token 不实现 `Debug`。回归：
 > `control_cache_is_reused_across_sync_rounds`（同时断言 token 命中）。
 > **跨轮控制链缓存（ADR 0031，2026-11-26）**：app worker 通过
 > `RelayContext::with_control_cache` 复用已验证控制链；只在 pin/instance/manager/API
@@ -581,6 +590,10 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > pin），fake 自动回退串行；wire/schema 未变，trace 增 `prefetch` scope。
 > **页级预取已完成**：`pull_all` 在消费当前页时后台拉下一页；成功页先提交 cursor/高水位
 > 再 join，最后一页不预取；预取失败回退串行。fork 前 token 余量不足 5 分钟会提前续期。
+> **跨对象 UPDATE 预取**：同一页 4 个长驻 worker（各一条独立 keep-alive 连接，跨对象复用），
+> 消费后滚动补位；仍按事件顺序验签/解密/落库，失败只回退该对象串行。
+> 现场 84 条 UPDATE 实测 pull **2165ms**（4 worker、约 77ms RTT、无新增 TLS）。回归：
+> `multiple_updates_in_one_page_use_cross_object_prefetch`。
 > 跨对象资产预取已完成：同一页最多 2 个 ASSET/64MiB 并发下载+验证，失败回退串行。
 > 回归：`multipart_asset_download_uses_parallel_prefetch_and_stays_byte_exact`
 > （9 MiB / 3 片）、`pull_all_consumes_multiple_pages_*`。详见

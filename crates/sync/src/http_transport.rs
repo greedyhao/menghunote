@@ -229,6 +229,33 @@ pub struct StdTcpTransport {
     /// 握手排队/超时（现场约 19s 的 `relay TLS 读写超时`）。复用连接后同一对象
     /// 的分片/状态/控制请求共享一条 TLS 通道，握手次数从 O(请求数) 降到 O(轮次)。
     pool: Arc<Mutex<Option<(PooledStream, Instant)>>>,
+    /// 可选共享池；origin/策略不匹配时退回 `pool`。
+    shared_pool: Option<SharedTransportPool>,
+}
+
+/// 跨客户端共享的 keep-alive 连接池（app worker 注入；按 origin + 传输策略绑定）。
+///
+/// `StdTcpTransport::clone()`（并发预取 fork）仍返回**独立空池**；共享池只给主
+/// 同步路径顺序复用，避免把并发预取退化成串行。
+#[derive(Clone)]
+pub struct SharedTransportPool {
+    origin: String,
+    policy: TransportPolicy,
+    pool: Arc<Mutex<Option<(PooledStream, Instant)>>>,
+}
+
+impl SharedTransportPool {
+    pub(crate) fn new(origin: String, policy: TransportPolicy) -> Self {
+        Self {
+            origin,
+            policy,
+            pool: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn matches(&self, origin: &str, policy: TransportPolicy) -> bool {
+        self.origin == origin && self.policy == policy
+    }
 }
 
 /// 一条可复用的连接（明文或 TLS）。
@@ -295,6 +322,7 @@ impl Clone for StdTcpTransport {
             tls_config: self.tls_config.clone(),
             // 并发预取的每个 fork 各自独立一条连接，避免共享池把并发退化成串行。
             pool: Arc::new(Mutex::new(None)),
+            shared_pool: None,
         }
     }
 }
@@ -375,7 +403,37 @@ impl StdTcpTransport {
             extra_roots: Vec::new(),
             tls_config: None,
             pool: Arc::new(Mutex::new(None)),
+            shared_pool: None,
         })
+    }
+
+    /// 注入跨客户端共享池；只有 canonical origin 与传输策略都一致才使用。
+    #[must_use]
+    pub(crate) fn with_shared_pool(mut self, pool: SharedTransportPool) -> Self {
+        self.shared_pool = Some(pool);
+        self
+    }
+
+    /// 当前可用的池：共享池匹配时用它，否则用实例自己的空池。
+    fn active_pool(&self) -> Arc<Mutex<Option<(PooledStream, Instant)>>> {
+        self.shared_pool
+            .as_ref()
+            .filter(|pool| pool.matches(&self.canonical_origin(), self.policy))
+            .map_or_else(|| Arc::clone(&self.pool), |pool| Arc::clone(&pool.pool))
+    }
+
+    /// 与 `RelayOrigin::as_str()` 同形的 canonical 字符串（默认端口省略、IPv6 加括号）。
+    fn canonical_origin(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == self.scheme.default_port() {
+            format!("{}://{host}", self.scheme.as_str())
+        } else {
+            format!("{}://{host}:{}", self.scheme.as_str(), self.port)
+        }
     }
 
     /// 设置连接超时（每个候选地址的上限；默认 [`DEFAULT_CONNECT_TIMEOUT`]）。
@@ -553,17 +611,17 @@ impl StdTcpTransport {
 
         // 先取出 guard 再进入分支：`if let` 的临时 guard 会活到整个块结束，
         // 块内再 `lock()` 存储会自锁。
-        let pooled = self.pool.lock().expect("transport pool").take();
+        let pool = self.active_pool();
+        let pooled = pool.lock().expect("transport pool").take();
         if let Some((mut pooled, idle_since)) = pooled {
             if idle_since.elapsed() >= KEEP_ALIVE_IDLE_TIMEOUT {
-                trace::info("http", "keep-alive 空闲超过 45s，丢弃并新建连接");
+                trace::info("http", "keep-alive 空闲超过 25s，丢弃并新建连接");
             } else if pooled.set_timeouts(io_timeout).is_ok() {
                 trace::info("http", "复用 keep-alive 连接");
                 match round_trip(&mut pooled, request, &host_header) {
                     Ok((parsed, keep)) => {
                         if keep {
-                            *self.pool.lock().expect("transport pool") =
-                                Some((pooled, Instant::now()));
+                            *pool.lock().expect("transport pool") = Some((pooled, Instant::now()));
                         }
                         trace_http_response(started, &parsed);
                         return Ok(parsed);
@@ -590,7 +648,7 @@ impl StdTcpTransport {
         let mut connection = self.open_connection(deadline, io_timeout)?;
         let (parsed, keep) = round_trip(&mut connection, request, &host_header)?;
         if keep {
-            *self.pool.lock().expect("transport pool") = Some((connection, Instant::now()));
+            *pool.lock().expect("transport pool") = Some((connection, Instant::now()));
         }
         trace_http_response(started, &parsed);
         Ok(parsed)
@@ -945,7 +1003,7 @@ fn round_trip(
 const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
 /// 空闲连接复用上限：低于常见反向代理 60–75s 的 idle timeout，避免每次空闲后
 /// 先打一次"复用失败"再重连。
-const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 /// 允许的 `1xx` 中间响应数量上限（防无限 Early Hints）。
 const MAX_INFORMATIONAL_RESPONSES: usize = 8;
 /// chunked trailer 行数/字节上限（防无限 trailer 挂死）。
@@ -1947,6 +2005,89 @@ mod tests {
             1,
             "写请求失败后不得自动重连重放"
         );
+    }
+
+    #[test]
+    fn shared_pool_reuses_one_connection_across_transports() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..2 {
+                read_request(&mut stream);
+                write_response(&mut stream, b"shared", true);
+            }
+            let mut buffer = [0u8; 16];
+            let _ = stream.read(&mut buffer);
+        });
+        let pool = SharedTransportPool::new(
+            format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        );
+        let mut first = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("first")
+        .with_shared_pool(pool.clone());
+        let mut second = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("second")
+        .with_shared_pool(pool);
+        assert_eq!(first.send(&get("/a")).expect("first GET").body, b"shared");
+        assert_eq!(second.send(&get("/b")).expect("second GET").body, b"shared");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "不同 transport 必须共享同一条 keep-alive 连接"
+        );
+        drop((first, second));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn shared_pool_ignores_other_origin_and_clone_stays_independent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut stream);
+                write_response(&mut stream, b"x", false);
+            }
+        });
+        let wrong_origin = SharedTransportPool::new(
+            "http://127.0.0.1:1".to_owned(),
+            TransportPolicy::localhost_development(),
+        );
+        let mut first = StdTcpTransport::new_with_policy(
+            &format!("http://{addr}"),
+            TransportPolicy::localhost_development(),
+        )
+        .expect("first")
+        .with_shared_pool(wrong_origin.clone());
+        let mut clone = first.clone();
+        assert_eq!(first.send(&get("/a")).expect("first").body, b"x");
+        // origin 不匹配：共享池不能复用，必须新建连接。
+        assert_eq!(first.send(&get("/b")).expect("second").body, b"x");
+        // prefetch fork 的 clone 必须独立空池，即使 origin 相同也不能复用主路径连接。
+        assert_eq!(clone.send(&get("/c")).expect("clone").body, b"x");
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+        server.join().expect("server");
     }
 
     #[test]

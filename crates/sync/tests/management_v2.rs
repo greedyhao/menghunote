@@ -71,6 +71,9 @@ impl Clock for TestClock {
     fn now_secs(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
+    fn now_instant(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 // ---------------------------------------------------------------- 临时目录/夹具

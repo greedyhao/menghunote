@@ -95,6 +95,10 @@ const MAX_PULL_PAGES: usize = 8;
 /// 跨对象 ASSET 预取上限：同时最多 2 个对象、合计声明明文 64MiB。
 const MAX_PREFETCH_ASSETS: usize = 2;
 const MAX_PREFETCH_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+/// 同一页内并发预取 UPDATE 对象的上限（每个对象通常 1 片）。
+const MAX_PREFETCH_UPDATES: usize = 4;
+/// 同一页 UPDATE 预取的声明明文总预算。
+const MAX_PREFETCH_UPDATE_BYTES: u64 = 16 * 1024 * 1024;
 const PULL_INBOX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const NONCE_LEN: usize = 24;
 const HEADER_LEN: u16 = 196;
@@ -260,6 +264,16 @@ pub struct PullReport {
     /// 本页 verified 行是否用**一个事务**批量写入 inbox
     /// （[`EngineConfig::inbox_batch`]；默认真，`false` = 基准对照的逐条路径）。
     pub inbox_batch: bool,
+    /// 页级预取命中的页数（`pull_all` 内）。
+    pub page_prefetch_hits: u64,
+    /// 跨对象 ASSET 预取命中数（成功复用的已下载资产）。
+    pub asset_prefetch_hits: u64,
+    /// 跨对象 UPDATE 预取命中数（成功复用的原始分片）。
+    pub update_prefetch_hits: u64,
+    /// Prepare 阶段控制链缓存命中数（跨轮/跨阶段）。
+    pub control_cache_hits: u64,
+    /// Prepare 阶段 token 缓存命中数（跨轮/跨阶段）。
+    pub token_cache_hits: u64,
 }
 
 /// 集成（Integrate）阶段的批次预算与上限（ADR 0012 S2b）。
@@ -747,6 +761,14 @@ pub struct SyncEngine<'a, C: RelayClient> {
     prefetched_page: Option<Result<crate::relay::RelayLogPage, SyncError>>,
     /// 当前页多个 ASSET 的跨对象预取结果（已验签/解密，等待落库）。
     prefetched_assets: Vec<(ObjectId, crate::prefetch::AssetPrefetchHandle)>,
+    /// 当前页 UPDATE 预取 worker 池（固定连接复用；等待按事件顺序验签）。
+    prefetched_updates: Option<crate::prefetch::UpdatePrefetchPool>,
+    /// 当前页 UPDATE 预取扫描游标（消费后滚动补充）。
+    prefetch_update_cursor: usize,
+    /// 当前页 UPDATE 预取已占用的声明字节预算。
+    prefetch_update_budget: u64,
+    /// 当前页已排队/已消费的 UPDATE 对象（去重，避免同一对象重复入队）。
+    prefetch_update_ids: std::collections::HashSet<ObjectId>,
     /// 跨对象预取合作式取消标记（页面失败时置位，分片循环尽快退出）。
     prefetch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -837,6 +859,10 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             prefetch_pages: false,
             prefetched_page: None,
             prefetched_assets: Vec::new(),
+            prefetched_updates: None,
+            prefetch_update_cursor: 0,
+            prefetch_update_budget: 0,
+            prefetch_update_ids: std::collections::HashSet::new(),
             prefetch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -1438,6 +1464,16 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         result
     }
 
+    /// 用调用方刚读到的 `/state` 拉取**一页**（Prepare 阶段的 state 去重）。
+    ///
+    /// 只在本轮内复用同一份 state；调用方保证它是刚认证且未过期的 state。
+    pub fn pull_with_state(&mut self, state: RelayState) -> Result<PullReport, SyncError> {
+        self.pull_state_override = Some(state);
+        let result = self.pull_inner();
+        self.pull_state_override = None;
+        result
+    }
+
     fn pull_pages_inner(&mut self) -> Result<PullReport, SyncError> {
         let mut total = PullReport::default();
         let mut pages = 0usize;
@@ -1453,6 +1489,19 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             total.asset_bytes = total.asset_bytes.saturating_add(page.asset_bytes);
             total.elapsed_ms = total.elapsed_ms.saturating_add(page.elapsed_ms);
             total.inbox_batch |= page.inbox_batch;
+            total.page_prefetch_hits = total
+                .page_prefetch_hits
+                .saturating_add(page.page_prefetch_hits);
+            total.asset_prefetch_hits = total
+                .asset_prefetch_hits
+                .saturating_add(page.asset_prefetch_hits);
+            total.update_prefetch_hits = total
+                .update_prefetch_hits
+                .saturating_add(page.update_prefetch_hits);
+            total.control_cache_hits = total
+                .control_cache_hits
+                .saturating_add(page.control_cache_hits);
+            total.token_cache_hits = total.token_cache_hits.saturating_add(page.token_cache_hits);
             total.next_cursor = page.next_cursor.clone();
             pages += 1;
             if page.events < self.config.page_limit as usize
@@ -1525,6 +1574,74 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         }
     }
 
+    /// 启动/补充当前页内 UPDATE 对象的并发原始分片预取（最多 4 个 / 16MiB）。
+    ///
+    /// 只做只读下载；事件循环仍按日志顺序验签/解密/落库。消费掉一个后再次调用，
+    /// 从游标继续补位，形成滚动窗口而不是只并发前 4 个。失败时该对象回退串行。
+    fn prefetch_more_updates(&mut self, events: &[RelayLogEvent], received_seq: u64) {
+        // 没有任何待消费 UPDATE 的页不创建 worker 池（避免每页 4 个空线程）。
+        if !events
+            .iter()
+            .any(|event| event.kind == RelayLogKind::Update && event.relay_seq > received_seq)
+        {
+            return;
+        }
+        if self.prefetched_updates.is_none() {
+            self.prefetched_updates = crate::prefetch::spawn_update_prefetch_pool(
+                self.client,
+                MAX_PREFETCH_UPDATES,
+                std::sync::Arc::clone(&self.prefetch_cancel),
+            );
+        }
+        let Some(pool) = self.prefetched_updates.as_mut() else {
+            return;
+        };
+        while pool.in_flight() < MAX_PREFETCH_UPDATES {
+            let Some(event) = events.get(self.prefetch_update_cursor) else {
+                break;
+            };
+            self.prefetch_update_cursor += 1;
+            if event.kind != RelayLogKind::Update || event.relay_seq <= received_seq {
+                continue;
+            }
+            let Some(object_id) = event.object_id else {
+                continue;
+            };
+            let Ok(commit) = ObjectCommit::decode(&event.event) else {
+                continue;
+            };
+            if event.epoch != self.root.key_epoch
+                || commit.vault_id != self.vault_id
+                || commit.object_id != object_id
+                || commit.key_epoch != event.epoch
+                || commit.object_type != ObjectType::Update
+                || commit.part_count == 0
+            {
+                continue;
+            }
+            if self.prefetch_update_budget.saturating_add(commit.total_len)
+                > MAX_PREFETCH_UPDATE_BYTES
+            {
+                continue;
+            }
+            self.prefetch_update_budget =
+                self.prefetch_update_budget.saturating_add(commit.total_len);
+            if !pool.queue(object_id, commit.part_count) {
+                self.prefetched_updates = None;
+                break;
+            }
+        }
+    }
+
+    fn take_prefetched_update(
+        &mut self,
+        object_id: &ObjectId,
+    ) -> Option<crate::prefetch::UpdatePrefetchResult> {
+        self.prefetched_updates
+            .as_mut()
+            .and_then(|pool| pool.take(object_id))
+    }
+
     fn take_prefetched_asset(
         &mut self,
         object_id: &ObjectId,
@@ -1546,6 +1663,9 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         for (_, handle) in self.prefetched_assets.drain(..) {
             let _ = handle.join();
         }
+        if let Some(pool) = self.prefetched_updates.take() {
+            pool.shutdown();
+        }
     }
 
     /// 错误路径：先置取消标记，再直接 drop 句柄，不阻塞错误返回。
@@ -1553,6 +1673,8 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         self.prefetch_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.prefetched_assets.clear();
+        self.prefetched_updates = None;
+        self.prefetch_update_ids.clear();
     }
 
     /// 阶段 3：拉取**一页**日志并验收（单页语义，测试/调用方需要精确一页时用）。
@@ -1611,16 +1733,22 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let Some(cursor) = self.read_cursor()? else {
             return Err(SyncError::Unsupported("缺少 relay 游标，必须先 bootstrap"));
         };
-        let page = match self.prefetched_page.take() {
+        let (page, page_prefetched) = match self.prefetched_page.take() {
             Some(Ok(page)) => {
                 trace::info("pull", "使用后台预取的下一页");
-                page
+                (page, true)
             }
             Some(Err(error)) => {
                 trace::info("pull", format!("页级预取失败，回退串行：{error}"));
-                self.client.log(Some(&cursor), self.config.page_limit)?
+                (
+                    self.client.log(Some(&cursor), self.config.page_limit)?,
+                    false,
+                )
             }
-            None => self.client.log(Some(&cursor), self.config.page_limit)?,
+            None => (
+                self.client.log(Some(&cursor), self.config.page_limit)?,
+                false,
+            ),
         };
         trace::info(
             "pull",
@@ -1637,7 +1765,11 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         // 跨对象预取：本页若有多条 ASSET，先把它们并发下载/验签；事件循环消费时
         // 再取结果。最多 2 个/64MiB，失败回退串行。
         self.prefetch_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.prefetch_update_cursor = 0;
+        self.prefetch_update_budget = 0;
+        self.prefetch_update_ids.clear();
         self.prefetch_page_assets(&page.events, local.received_seq);
+        self.prefetch_more_updates(&page.events, local.received_seq);
 
         // 页级预取：当前页满时，后台按 `next_cursor` 拉下一页；处理当前页的事件期间
         // 网络请求与本地验签/落库重叠。非 HTTP/fake 客户端自动回退串行。
@@ -1654,6 +1786,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let mut report = PullReport {
             events: page.events.len(),
             pages: 1,
+            page_prefetch_hits: u64::from(page_prefetched),
             ..PullReport::default()
         };
         // Phase 1A-2：`inbox_batch`（默认真）把一页的 verified 行攒起来，用一个事务写入。
@@ -1665,12 +1798,14 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         let mut buffered_bytes = 0usize;
         let consume_result: Result<(), SyncError> = (|| {
             for event in &page.events {
+                // 消费一个 UPDATE 后从游标补位，保持最多 4 个预取在途。
+                self.prefetch_more_updates(&page.events, local.received_seq);
                 if event.relay_seq <= local.received_seq {
                     // ASSET 已推进 received 前缀后仍要核对 durable skipped 记录：relay 把
                     // 同一 seq 重写成另一条资产时必须 Paused(RelayHistoryRewritten)，不能
                     // 因为"水位已覆盖"就静默跳过（记录本身还绑定完整 commit 字节）。
                     if event.kind == RelayLogKind::Asset {
-                        let bytes = self
+                        let (bytes, prefetched) = self
                             .persist_skipped_asset(&state.log_id, event, &page.next_cursor)
                             .map_err(|error| {
                                 trace::error(
@@ -1683,21 +1818,29 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                                 error
                             })?;
                         report.asset_bytes = report.asset_bytes.saturating_add(bytes);
+                        if prefetched {
+                            report.asset_prefetch_hits =
+                                report.asset_prefetch_hits.saturating_add(1);
+                        }
                     }
                     report.skipped += 1;
                     continue;
                 }
                 match event.kind {
                     RelayLogKind::Update => {
-                        let row =
-                            self.verify_update_event(&state.log_id, event)
-                                .map_err(|error| {
-                                    trace::error(
-                                        "pull",
-                                        format!("UPDATE seq={} 验收失败：{error}", event.relay_seq),
-                                    );
-                                    error
-                                })?;
+                        let (row, prefetched) = self
+                            .verify_update_event(&state.log_id, event)
+                            .map_err(|error| {
+                                trace::error(
+                                    "pull",
+                                    format!("UPDATE seq={} 验收失败：{error}", event.relay_seq),
+                                );
+                                error
+                            })?;
+                        if prefetched {
+                            report.update_prefetch_hits =
+                                report.update_prefetch_hits.saturating_add(1);
+                        }
                         // 指标口径：成功验收的 Update **明文负载**字节（见 PullReport 注释）。
                         report.update_bytes = report.update_bytes.saturating_add(
                             u64::try_from(row.verified_payload.len()).unwrap_or(u64::MAX),
@@ -1737,7 +1880,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                     // （见 `persist_skipped_asset`）；记录写入失败时整个 pull 返回错误，
                     // 游标不前进。
                     RelayLogKind::Asset => {
-                        let bytes = self
+                        let (bytes, prefetched) = self
                             .persist_skipped_asset(&state.log_id, event, &page.next_cursor)
                             .map_err(|error| {
                                 trace::error(
@@ -1747,6 +1890,10 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
                                 error
                             })?;
                         report.asset_bytes = report.asset_bytes.saturating_add(bytes);
+                        if prefetched {
+                            report.asset_prefetch_hits =
+                                report.asset_prefetch_hits.saturating_add(1);
+                        }
                         // ASSET 不写 inbox，但必须在 durable 消费后推进 received 连续前缀，
                         // 否则同一页里"ASSET 在前、UPDATE 在后"会让后续 UPDATE 永远不 ready。
                         mark_skipped_event_received(self.vault, &state.log_id, event.relay_seq)?;
@@ -1822,20 +1969,27 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         trace::info(
             "pull",
             format!(
-                "完成：events={} stored={} skipped={} update_bytes={} asset_bytes={} pages={} elapsed_ms={}",
+                "完成：events={} stored={} skipped={} update_bytes={} asset_bytes={} pages={} \
+                 page_prefetch={} asset_prefetch={} update_prefetch={} cache_control={} cache_token={} elapsed_ms={}",
                 report.events,
                 report.stored,
                 report.skipped,
                 report.update_bytes,
                 report.asset_bytes,
                 report.pages,
+                report.page_prefetch_hits,
+                report.asset_prefetch_hits,
+                report.update_prefetch_hits,
+                report.control_cache_hits,
+                report.token_cache_hits,
                 report.elapsed_ms
             ),
         );
         // 脱敏日志：只有数量/字节/耗时，不含路径、密钥或明文（Phase 0 观测用）。
         eprintln!(
             "[sync] pull events={} stored={} skipped={} update_bytes={} asset_bytes={} \
-             pages={} inbox_batch={} elapsed_ms={}",
+             pages={} inbox_batch={} page_prefetch={} asset_prefetch={} update_prefetch={} \
+             cache_control={} cache_token={} elapsed_ms={}",
             report.events,
             report.stored,
             report.skipped,
@@ -1843,6 +1997,11 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             report.asset_bytes,
             report.pages,
             report.inbox_batch,
+            report.page_prefetch_hits,
+            report.asset_prefetch_hits,
+            report.update_prefetch_hits,
+            report.control_cache_hits,
+            report.token_cache_hits,
             report.elapsed_ms
         );
         Ok(report)
@@ -2381,6 +2540,11 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
 
     /// 上报 received/integrated 游标。
     pub fn ack(&mut self) -> Result<AckReport, SyncError> {
+        self.ack_with_state().map(|(report, _)| report)
+    }
+
+    /// 同 [`Self::ack`]，并把本次 `/state` 一并返回给调用方复用（成员视图刷新）。
+    pub fn ack_with_state(&mut self) -> Result<(AckReport, RelayState), SyncError> {
         let state = self.client.state()?;
         if state.epoch != self.root.key_epoch {
             return Err(SyncError::Paused(PauseReason::EpochMismatch));
@@ -2394,10 +2558,13 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         {
             set_confirmed_highwater(self.vault, state.head_seq)?;
         }
-        Ok(AckReport {
-            received_seq: local.received_seq,
-            integrated_seq: local.integrated_seq,
-        })
+        Ok((
+            AckReport {
+                received_seq: local.received_seq,
+                integrated_seq: local.integrated_seq,
+            },
+            state,
+        ))
     }
 
     /// 一轮完整同步（加密 → 推送 → 拉取 → 集成 → ACK）。
@@ -2534,7 +2701,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         &mut self,
         log_id: &[u8; 16],
         event: &RelayLogEvent,
-    ) -> Result<VerifiedInboxRow, SyncError> {
+    ) -> Result<(VerifiedInboxRow, bool), SyncError> {
         let object_id = event
             .object_id
             .ok_or(SyncError::Object("update 事件缺少 object_id"))?;
@@ -2553,13 +2720,36 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             return Err(SyncError::Object("ObjectCommit 与日志事件不一致"));
         }
 
-        let raw_parts = crate::prefetch::fetch_parts(
-            &mut *self.client,
-            &object_id,
-            commit.part_count,
-            ObjectType::Update,
-            None,
-        )?;
+        let (raw_parts, prefetched) = if let Some(result) = self.take_prefetched_update(&object_id)
+        {
+            match result {
+                Ok(parts) => (parts, true),
+                Err(error) => {
+                    trace::warn("prefetch", format!("UPDATE 预取失败，回退串行：{error}"));
+                    (
+                        crate::prefetch::fetch_parts(
+                            &mut *self.client,
+                            &object_id,
+                            commit.part_count,
+                            ObjectType::Update,
+                            None,
+                        )?,
+                        false,
+                    )
+                }
+            }
+        } else {
+            (
+                crate::prefetch::fetch_parts(
+                    &mut *self.client,
+                    &object_id,
+                    commit.part_count,
+                    ObjectType::Update,
+                    None,
+                )?,
+                false,
+            )
+        };
         let mut envelopes = Vec::with_capacity(commit.part_count as usize);
         for (position, bytes) in raw_parts.iter().enumerate() {
             let part_no = u32::try_from(position).map_err(|_| SyncError::Object("分片下标溢出"))?;
@@ -2653,13 +2843,16 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         }
         envelopes[0].header.validate_update_payload(&update)?;
 
-        Ok(VerifiedInboxRow {
-            log_id: *log_id,
-            relay_seq: event.relay_seq,
-            object_id,
-            epoch: event.epoch,
-            verified_payload: plaintext,
-        })
+        Ok((
+            VerifiedInboxRow {
+                log_id: *log_id,
+                relay_seq: event.relay_seq,
+                object_id,
+                epoch: event.epoch,
+                verified_payload: plaintext,
+            },
+            prefetched,
+        ))
     }
 
     /// 从 relay 完整读回并验证一个 ASSET 对象（评审 0003 P0-B：ASSET 来源认证）。
@@ -2741,7 +2934,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         log_id: &[u8; 16],
         event: &RelayLogEvent,
         cursor: &str,
-    ) -> Result<u64, SyncError> {
+    ) -> Result<(u64, bool), SyncError> {
         let object_id = event
             .object_id
             .ok_or(SyncError::Object("ASSET 日志事件缺少 object_id"))?;
@@ -2771,16 +2964,20 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         }
         // 评审 0003 P0-B 残余：HMAC 只能证明本机记录过 relay 的声明；写记录之前必须
         // 真正取回并验证资产。失败直接 `?`，不写记录、不写 inbox、不推游标。
-        let (verified, data) = match self.take_prefetched_asset(&object_id) {
-            Some(Ok(value)) => value,
+        let (verified, data, prefetched) = match self.take_prefetched_asset(&object_id) {
+            Some(Ok(value)) => (value.0, value.1, true),
             Some(Err(error)) => {
                 if !asset_prefetch_retry_serial(&error) {
                     return Err(error);
                 }
                 trace::info("asset", format!("跨对象预取失败，回退串行：{error}"));
-                self.download_verified_asset(&object_id, &commit)?
+                let value = self.download_verified_asset(&object_id, &commit)?;
+                (value.0, value.1, false)
             }
-            None => self.download_verified_asset(&object_id, &commit)?,
+            None => {
+                let value = self.download_verified_asset(&object_id, &commit)?;
+                (value.0, value.1, false)
+            }
         };
         let asset_bytes = verified.byte_len;
         // 资产字节落本地（内容寻址、幂等）：只有这一步成功，别的设备同步后
@@ -2824,7 +3021,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             ],
         )?;
         if inserted == 1 {
-            return Ok(asset_bytes);
+            return Ok((asset_bytes, prefetched));
         }
         let existing = self
             .vault
@@ -2848,7 +3045,7 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         {
             return Err(SyncError::Paused(PauseReason::RelayHistoryRewritten));
         }
-        Ok(asset_bytes)
+        Ok((asset_bytes, prefetched))
     }
 
     fn read_cursor(&self) -> Result<Option<String>, SyncError> {

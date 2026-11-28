@@ -264,6 +264,8 @@ pub struct FinishReport {
     pub encrypted: usize,
     /// tail 推送结果。
     pub push: PushReport,
+    /// Finish 后顺带刷新的成员视图；`None` = 未请求或刷新失败（同步本身仍成功）。
+    pub members: Option<Vec<MemberView>>,
 }
 
 impl DevLocal {
@@ -785,6 +787,7 @@ impl DevLocal {
         transport: Option<TransportTimeouts>,
     ) -> Result<PrepareReport, SyncError> {
         let context = target.relay_context(transport)?;
+        let cache_before = context.cache_hit_totals();
         let root = root_of(identity);
         let signing_key = DeviceSigningKey::from_seed(identity.ed25519_seed.clone());
         let mut client = context.open(vault, identity)?.into_client();
@@ -795,9 +798,9 @@ impl DevLocal {
         let pins = crate::bootstrap::BootstrapPins::from_vault(vault)?;
         let catchup_config = crate::catchup::CatchUpConfig::default();
         // 近端同步不下载快照：只有强制过期或落后上界达到 N_min 才进入 prepare。
+        let state = client.state()?;
         let catchup = {
             let local = menghunote_storage::sync_cursor_state(vault)?;
-            let state = client.state()?;
             if crate::catchup::should_attempt(&state, local.received_seq, &catchup_config) {
                 crate::catchup::prepare(
                     vault,
@@ -824,11 +827,15 @@ impl DevLocal {
         // ADR 0012 两阶段路径的资产上传点：与完整 `sync_once` 同一阶段（正文之后、
         // pull 之前），保证自动同步（S3）也会增量上传新资产。
         let assets = engine.upload_pending_assets()?;
-        let pull = if catchup.is_some() {
+        let mut pull = if catchup.is_some() {
             PullReport::default()
         } else {
-            engine.pull()?
+            engine.pull_with_state(state)?
         };
+        drop(engine);
+        let cache_after = client.cache_hit_totals();
+        pull.control_cache_hits = cache_after.0.saturating_sub(cache_before.0);
+        pull.token_cache_hits = cache_after.1.saturating_sub(cache_before.1);
         Ok(PrepareReport {
             encrypted,
             push,
@@ -1001,6 +1008,29 @@ impl DevLocal {
         identity: &LocalIdentityV1,
         transport: Option<TransportTimeouts>,
     ) -> Result<FinishReport, SyncError> {
+        Self::finish_inner(target, vault, identity, transport, false)
+    }
+
+    /// 同 [`Self::sync_finish`]，并在 ACK 后**复用同一份 `/state`** 刷新成员视图。
+    ///
+    /// 这样 post-ack 不再额外发一次 `/state`；members 刷新失败只记日志，
+    /// 不影响已完成的 tail push/ACK（`members = None`）。
+    pub fn sync_finish_with_members<T: RelayTarget + ?Sized>(
+        target: &T,
+        vault: &Vault,
+        identity: &LocalIdentityV1,
+        transport: Option<TransportTimeouts>,
+    ) -> Result<FinishReport, SyncError> {
+        Self::finish_inner(target, vault, identity, transport, true)
+    }
+
+    fn finish_inner<T: RelayTarget + ?Sized>(
+        target: &T,
+        vault: &Vault,
+        identity: &LocalIdentityV1,
+        transport: Option<TransportTimeouts>,
+        collect_members: bool,
+    ) -> Result<FinishReport, SyncError> {
         let context = target.relay_context(transport)?;
         let root = root_of(identity);
         let signing_key = DeviceSigningKey::from_seed(identity.ed25519_seed.clone());
@@ -1016,11 +1046,27 @@ impl DevLocal {
         // 先推 tail（Held 窗口内新落库的本地意图），再上报 received/integrated 游标。
         let encrypted = engine.encrypt_pending(config.send_batch)?;
         let push = engine.push()?;
-        let ack = engine.ack()?;
+        let (ack, state) = engine.ack_with_state()?;
+        let members = if collect_members {
+            drop(engine);
+            match client.members_with_state(&state) {
+                Ok(members) => Some(members),
+                Err(error) => {
+                    crate::trace::warn(
+                        "finish",
+                        format!("ACK 后刷新成员视图失败（同步仍成功）：{error}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(FinishReport {
             ack,
             encrypted,
             push,
+            members,
         })
     }
 

@@ -11361,13 +11361,21 @@ impl AppShell {
         // 再交回调度器记账（退避/续批/状态行）；发布基线不参与。
         self.dev_sync_panel_task_state(cx, task, gate_still_held, line, Some(notice));
         self.dev_sync_auto_finish_round(&report);
+        let no_session = report.no_session;
         self.dev_sync_last_report = Some(report);
         // ADR 0010 切片 2a-2：同步成功后自动刷新一次设备列表（`auth_rev` 可能已被别的
         // 管理设备推进）。只置待办、由面板的 40 ms 泵在空闲时派发——不在这一帧发命令，
         // 免得和用户紧接着点的「同步」抢单操作串行位。
         if ok {
-            if let Some(panel) = self.dev_sync.clone() {
-                panel.update(cx, |panel, _cx| panel.request_device_refresh());
+            // 两阶段同步的 Finish 已用 ACK 的 `/state` 顺带刷新成员并下发
+            // `DevicesListed`，这里不再重复发 `ListDevices`（否则多一次 `/state`）。
+            // 无会话路径没有 Finish，仍按旧逻辑刷新。
+            let finish_refreshed_devices =
+                task == crate::dev_sync::GatedTask::SyncOnce && !no_session;
+            if !finish_refreshed_devices {
+                if let Some(panel) = self.dev_sync.clone() {
+                    panel.update(cx, |panel, _cx| panel.request_device_refresh());
+                }
             }
         }
         true

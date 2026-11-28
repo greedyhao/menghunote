@@ -73,8 +73,11 @@ pub const CONTENT_TYPE_OCTET: &str = "application/octet-stream";
 
 /// 时间源（token 刷新用；测试可注入 FakeClock）。
 pub trait Clock {
-    /// 当前 Unix 秒。
+    /// 当前 Unix 秒（协议里的 `server_time`/challenge 过期等绝对时间用）。
     fn now_secs(&self) -> u64;
+
+    /// 当前单调时刻（token TTL 用；不受系统墙钟偏移/回拨影响）。
+    fn now_instant(&self) -> std::time::Instant;
 }
 
 /// 系统时钟。
@@ -86,6 +89,10 @@ impl Clock for SystemClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs())
+    }
+
+    fn now_instant(&self) -> std::time::Instant {
+        std::time::Instant::now()
     }
 }
 
@@ -116,7 +123,9 @@ pub struct HttpRelayConfig {
 #[derive(Debug, Clone)]
 struct TokenState {
     token: String,
-    expires_at: u64,
+    /// 本机单调时钟过期点：由服务端 `expires_at - server_time` 的 TTL 推出，
+    /// 不受客户端墙钟偏移影响。
+    expires_at: std::time::Instant,
 }
 
 /// 控制链分页的安全上限：超过即 fail-stop，避免恶意 relay 用"每页 1 条 + 无限转发"
@@ -418,7 +427,7 @@ struct CachedToken {
     device_id: DeviceId,
     api_version: RelayApiVersion,
     token: String,
-    expires_at: u64,
+    expires_at: std::time::Instant,
     auth_rev: u64,
 }
 
@@ -665,18 +674,21 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         let Some(cached) = cache.load() else {
             return;
         };
-        let now = self.clock.now_secs();
+        let now = self.clock.now_instant();
         if cached.origin != self.origin()
             || cached.vault_id != self.config.vault_id
             || cached.device_id != self.config.device_id
             || cached.api_version != self.config.api_version
-            || cached.expires_at <= now.saturating_add(60)
+            || cached.expires_at <= now + std::time::Duration::from_secs(60)
         {
             return;
         }
         trace::info(
             "auth",
-            format!("跨轮 token 缓存命中（有效期到 {}）", cached.expires_at),
+            format!(
+                "跨轮 token 缓存命中（剩余 {}s）",
+                cached.expires_at.saturating_duration_since(now).as_secs()
+            ),
         );
         cache.record_hit();
         self.token = Some(TokenState {
@@ -1037,6 +1049,36 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         Ok(control.members().to_vec())
     }
 
+    /// 用刚由 ACK 读取的 `/state` 刷新成员视图，不再额外发 `/state`。
+    ///
+    /// `state` 必须来自**同一个 client** 刚完成的 `/state`（不能跨进程/跨轮缓存）；
+    /// 仍走 [`Self::accept_state`] 的回滚/auth_rev/control 校验。
+    pub fn members_with_state(&mut self, state: &RelayState) -> Result<Vec<MemberView>, SyncError> {
+        self.accept_state(state.clone())?;
+        if self.control.is_none() {
+            self.refresh_control_with_state(state)?;
+        }
+        let control = self
+            .control
+            .as_ref()
+            .ok_or(SyncError::RelayWire("control 缓存为空"))?;
+        Ok(control.members().to_vec())
+    }
+
+    /// 控制链/token 缓存的累计命中数（只读指标；不改变缓存状态）。
+    #[must_use]
+    pub(crate) fn cache_hit_totals(&self) -> (u64, u64) {
+        let control = self
+            .control_cache
+            .as_ref()
+            .map_or(0, |cache| u64::try_from(cache.hits()).unwrap_or(u64::MAX));
+        let token = self
+            .token_cache
+            .as_ref()
+            .map_or(0, |cache| u64::try_from(cache.hits()).unwrap_or(u64::MAX));
+        (control, token)
+    }
+
     /// 最近一次 `/state` 报告的控制链格式（1 = 基础；2 = 含 `device.profile`）。
     #[must_use]
     pub const fn control_format(&self) -> u64 {
@@ -1273,24 +1315,22 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     /// fork 前刷新 token 时使用更长的安全余量：预取线程可能在 fork 之后运行很久，
     /// 60s 余量不足以覆盖大资产/多分片下载，提前 5 分钟续期避免并发 401。
     fn ensure_token_for_fork(&mut self) -> Result<(), SyncError> {
-        let now = self.clock.now_secs();
         if let Some(token) = &self.token {
-            if token.expires_at > now.saturating_add(300) {
+            if token.expires_at > self.clock.now_instant() + std::time::Duration::from_secs(300) {
                 return Ok(());
             }
         }
-        self.authenticate(now)
+        self.authenticate(self.clock.now_secs())
     }
 
     fn ensure_token(&mut self) -> Result<String, SyncError> {
-        let now = self.clock.now_secs();
         if let Some(token) = &self.token {
             // 提前 60s 刷新（ADR §5：600s 有效）。
-            if token.expires_at > now.saturating_add(60) {
+            if token.expires_at > self.clock.now_instant() + std::time::Duration::from_secs(60) {
                 return Ok(token.token.clone());
             }
         }
-        self.authenticate(now)?;
+        self.authenticate(self.clock.now_secs())?;
         self.token
             .as_ref()
             .map(|token| token.token.clone())
@@ -1364,7 +1404,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         let fields = decode_ok(&response)?;
         let token = cbor::text_field(&fields, 0)?;
         let expires_at = cbor::uint_field(&fields, 1)?;
-        let _server_time = cbor::uint_field(&fields, 2)?;
+        let server_time = cbor::uint_field(&fields, 2)?;
         let realm = cbor::uint_field(&fields, 3)?;
         let auth_rev = cbor::uint_field(&fields, 4)?;
         if realm != u64::from(AuthRealm::Device as u8) {
@@ -1373,9 +1413,14 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
         if token.is_empty() {
             return Err(SyncError::RelayWire("token 为空"));
         }
+        let ttl = expires_at.saturating_sub(server_time);
+        if ttl == 0 {
+            return Err(SyncError::RelayWire("token 有效期非正"));
+        }
+        let local_expires_at = self.clock.now_instant() + std::time::Duration::from_secs(ttl);
         self.token = Some(TokenState {
             token: token.clone(),
-            expires_at,
+            expires_at: local_expires_at,
         });
         self.token_auth_rev = Some(auth_rev);
         if let Some(cache) = &self.token_cache {
@@ -1385,14 +1430,11 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
                 device_id: self.config.device_id,
                 api_version: self.config.api_version,
                 token,
-                expires_at,
+                expires_at: local_expires_at,
                 auth_rev,
             });
         }
-        trace::info(
-            "auth",
-            format!("设备认证完成（token 有效期到 {expires_at}）"),
-        );
+        trace::info("auth", format!("设备认证完成（token TTL={ttl}s）"));
         Ok(())
     }
 
@@ -1523,8 +1565,16 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     }
 
     fn refresh_control(&mut self) -> Result<(), SyncError> {
-        // §35.2/§35.4：消费 `/control` 前先做本地信任门禁，**失败时不发任何请求**。
-        // 1. 管理公钥来自本地 identity/pin，是 rev1/管理链之外唯一的信任根；
+        // **先过信任门禁，再发 `/state`**：无锚/无 pin 时一个请求都不能发。
+        self.control_trust_anchor()?;
+        // 管理签名输入绑定 relay `instance_id`（`/control` 本身不返回它），先读 `/state`。
+        let state = self.read_state()?;
+        self.refresh_control_with_state(&state)
+    }
+
+    /// 消费 `/control` 前的本地信任门禁（不发请求）。
+    fn control_trust_anchor(&self) -> Result<[u8; 32], SyncError> {
+        // §35.2/§35.4：1. 管理公钥来自本地 identity/pin，是 rev1/管理链之外唯一的信任根；
         // 2. 无 pin 只允许显式 bootstrap 或明文 loopback 开发场景。
         let manager_pub = self.config.manager_pub.ok_or(SyncError::Unsupported(
             "控制链缺管理公钥信任锚：拒绝消费 /control（ADR §35.2）",
@@ -1537,8 +1587,11 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
                 "控制链缺本地 ControlPin：拒绝消费 /control（仅显式 bootstrap/local-dev 可跳过）",
             ));
         }
-        // 管理签名输入绑定 relay `instance_id`（`/control` 本身不返回它），先读 `/state`。
-        let state = self.read_state()?;
+        Ok(manager_pub)
+    }
+
+    fn refresh_control_with_state(&mut self, state: &RelayState) -> Result<(), SyncError> {
+        let manager_pub = self.control_trust_anchor()?;
         // ADR 0028：格式比本客户端新时在 replay 前明确拒绝（给"请升级客户端"而不是
         // 撞未知 kind 的笼统错误）。旧 relay 不返回字段 16 → 按 1。
         if self.control_format > SUPPORTED_CONTROL_FORMAT {
@@ -1616,7 +1669,7 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
             return Err(SyncError::RelayWire("/control 的 control_rev 低于 /state"));
         }
         if let Some(pin) = self.control_pin {
-            verify_control_pin(&pin, &state, &control)?;
+            verify_control_pin(&pin, state, &control)?;
         }
         // ADR 0013 §2：已验证 head 必须在**消费授权事实之前** durable 提交。
         // 这里（`self.control = Some(..)` 之前）是唯一时机：控制链缓存一旦安装，
@@ -1773,9 +1826,13 @@ impl HttpRelayClient<StdTcpTransport, SystemClock> {
     }
 }
 
-impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayClient<T, C> {
-    fn state(&mut self) -> Result<RelayState, SyncError> {
-        let state = self.read_state()?;
+impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
+    /// 校验并应用一份已读到的 `/state`（回滚、token/auth_rev、控制链缓存失效）。
+    ///
+    /// 抽出来给 [`Self::members_with_state`] 复用：Finish 的 ACK 已经读过 state，
+    /// 紧接着刷新成员视图时不该再发一次 `/state`；但**必须**走同一套校验，
+    /// 不能为了省请求跳过 auth_rev/epoch/回滚检查。
+    fn accept_state(&mut self, state: RelayState) -> Result<RelayState, SyncError> {
         // 已认证的 head 只能前进：`/state` 更低即 relay 回滚，fail-stop。
         //
         // 这一步必须在任何 `clear_auth_cache()` **之前**：清缓存会把 `self.control`
@@ -1813,6 +1870,13 @@ impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayCl
         // 本轮 `/state` 已经校验过当前 control（或已丢弃）；后续同轮消费不再重复读。
         self.control_from_cache = false;
         Ok(state)
+    }
+}
+
+impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayClient<T, C> {
+    fn state(&mut self) -> Result<RelayState, SyncError> {
+        let state = self.read_state()?;
+        self.accept_state(state)
     }
 
     fn log(&mut self, cursor: Option<&str>, limit: u32) -> Result<RelayLogPage, SyncError> {
@@ -3872,21 +3936,33 @@ mod tests {
         }
     }
 
-    struct FakeClock(Cell<u64>);
+    struct FakeClock {
+        now: Cell<u64>,
+        start: u64,
+        base: std::time::Instant,
+    }
 
     impl FakeClock {
         fn new(now: u64) -> Self {
-            Self(Cell::new(now))
+            Self {
+                now: Cell::new(now),
+                start: now,
+                base: std::time::Instant::now(),
+            }
         }
 
         fn set(&self, now: u64) {
-            self.0.set(now);
+            self.now.set(now);
         }
     }
 
     impl Clock for FakeClock {
         fn now_secs(&self) -> u64 {
-            self.0.get()
+            self.now.get()
+        }
+
+        fn now_instant(&self) -> std::time::Instant {
+            self.base + std::time::Duration::from_secs(self.now.get().saturating_sub(self.start))
         }
     }
 
@@ -4618,10 +4694,12 @@ mod tests {
     #[test]
     fn state_authenticates_reuses_token_and_refreshes_before_expiry() {
         let clock = FakeClock::new(900);
-        let mut responses = auth_responses(1200);
+        // 服务端绝对过期时间远离本机时钟：只有 `expires_at - server_time` 的 TTL
+        // 才能让本机在 1450 时正确判断"剩余 <60s"并刷新。
+        let mut responses = auth_responses(100_000);
         responses.push(cbor_response(state_fields(1, 9)));
         responses.push(cbor_response(state_fields(1, 9)));
-        responses.extend(auth_responses(1500));
+        responses.extend(auth_responses(200_000));
         responses.push(cbor_response(state_fields(1, 9)));
         let mut client = client_with(responses, clock, Some([0x33; 32]));
 
@@ -4649,7 +4727,7 @@ mod tests {
         assert_eq!(client.transport.requests.len(), 4);
 
         // 剩余 <60s：刷新（challenge/token 各一次）。
-        client.clock.set(1150);
+        client.clock.set(1450);
         client.state().unwrap();
         assert_eq!(client.transport.requests.len(), 7);
         assert_eq!(client.transport.requests[4].path, "/v1/auth/challenges");
@@ -4921,7 +4999,7 @@ mod tests {
         vault_id: VaultId,
         device_id: DeviceId,
         api_version: RelayApiVersion,
-        expires_at: u64,
+        ttl_secs: u64,
     ) -> Arc<RelayTokenCache> {
         let cache = Arc::new(RelayTokenCache::default());
         cache.store(CachedToken {
@@ -4930,7 +5008,7 @@ mod tests {
             device_id,
             api_version,
             token: "stale-token".to_owned(),
-            expires_at,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
             auth_rev: 1,
         });
         cache
@@ -4994,7 +5072,7 @@ mod tests {
                 "wrong-api",
                 (valid.0, valid.1, valid.2, RelayApiVersion::V2, valid.4),
             ),
-            ("near-expiry", (valid.0, valid.1, valid.2, valid.3, 950)),
+            ("near-expiry", (valid.0, valid.1, valid.2, valid.3, 50)),
         ];
         for (label, (origin, vault_id, device_id, api_version, expires_at)) in cases {
             let cache = cached_token(origin, vault_id, device_id, api_version, expires_at);

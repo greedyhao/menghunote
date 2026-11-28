@@ -167,6 +167,9 @@ impl Clock for SharedClock {
     fn now_secs(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+    fn now_instant(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 fn relay_now(relay: &DevRelay) -> u64 {

@@ -72,6 +72,119 @@ pub(crate) fn spawn_asset_prefetch<C: RelayClient + ?Sized>(
     }))
 }
 
+/// UPDATE 预取的固定 worker 池：每个 worker 持一条独立 keep-alive 连接。
+///
+/// 关键点：**不是每个对象新建 TLS**。99 条单分片 UPDATE 若每条都 fork 一次，会产生
+/// 99 次握手（每条约 110ms）；4 个长驻 worker 复用 4 条连接，握手降到 4 次。
+pub(crate) struct UpdatePrefetchPool {
+    jobs: std::sync::mpsc::Sender<UpdatePrefetchJob>,
+    receivers: std::collections::HashMap<ObjectId, std::sync::mpsc::Receiver<UpdatePrefetchResult>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    in_flight: usize,
+}
+
+struct UpdatePrefetchJob {
+    object_id: ObjectId,
+    part_count: u32,
+    response: std::sync::mpsc::Sender<UpdatePrefetchResult>,
+}
+
+pub(crate) type UpdatePrefetchResult = Result<Vec<Vec<u8>>, SyncError>;
+
+impl UpdatePrefetchPool {
+    /// 已排队/在途、但主线程尚未取走的对象数。
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// 入队一个对象；池已关闭/worker 全退出时返回 `false`，调用方回退串行。
+    pub(crate) fn queue(&mut self, object_id: ObjectId, part_count: u32) -> bool {
+        let (response, receiver) = std::sync::mpsc::channel();
+        let job = UpdatePrefetchJob {
+            object_id,
+            part_count,
+            response,
+        };
+        if self.jobs.send(job).is_err() {
+            return false;
+        }
+        self.receivers.insert(object_id, receiver);
+        self.in_flight = self.in_flight.saturating_add(1);
+        true
+    }
+
+    /// 阻塞等待指定对象；worker 异常退出（发送端关闭）按 Transport 错误回退。
+    pub(crate) fn take(&mut self, object_id: &ObjectId) -> Option<UpdatePrefetchResult> {
+        let receiver = self.receivers.remove(object_id)?;
+        self.in_flight = self.in_flight.saturating_sub(1);
+        Some(
+            receiver
+                .recv()
+                .unwrap_or_else(|_| Err(SyncError::Transport("UPDATE 预取 worker 未返回结果"))),
+        )
+    }
+
+    /// 正常页结束：关闭队列并等 worker 退出（复用连接池随 fork 一起释放）。
+    pub(crate) fn shutdown(mut self) {
+        drop(self.jobs);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// 创建 UPDATE 预取 worker 池；每个 worker 一条独立连接，跨对象复用。
+///
+/// 只有具体 `HttpRelayClient` 能 fork，fake / 其它实现返回 `None`，调用方串行。
+pub(crate) fn spawn_update_prefetch_pool<C: RelayClient + ?Sized>(
+    client: &mut C,
+    workers: usize,
+    cancel: Arc<AtomicBool>,
+) -> Option<UpdatePrefetchPool> {
+    let http = client
+        .as_prefetch_client()
+        .and_then(|any| any.downcast_mut::<HttpRelayClient<StdTcpTransport, SystemClock>>())?;
+    let forks = http.forks_for_prefetch(workers).ok()?;
+    if forks.is_empty() {
+        return None;
+    }
+    let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<UpdatePrefetchJob>();
+    let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+    let mut handles = Vec::with_capacity(forks.len());
+    for mut fork in forks {
+        let jobs_rx = Arc::clone(&jobs_rx);
+        let cancel = Arc::clone(&cancel);
+        handles.push(std::thread::spawn(move || loop {
+            let job = {
+                let rx = jobs_rx.lock().expect("UPDATE 预取队列");
+                rx.recv()
+            };
+            let Ok(job) = job else { break };
+            if cancel.load(Ordering::Relaxed) {
+                let _ = job
+                    .response
+                    .send(Err(SyncError::Transport("跨对象 UPDATE 预取已取消")));
+                continue;
+            }
+            let result = fetch_parts(
+                &mut fork,
+                &job.object_id,
+                job.part_count,
+                ObjectType::Update,
+                Some(cancel.as_ref()),
+            );
+            // 主线程错误路径可能已丢弃 receiver；丢弃结果即可，不 panic。
+            let _ = job.response.send(result);
+        }));
+    }
+    Some(UpdatePrefetchPool {
+        jobs: jobs_tx,
+        receivers: std::collections::HashMap::new(),
+        workers: handles,
+        in_flight: 0,
+    })
+}
+
 /// 在独立线程里预取**下一页日志**（页级预取，ADR 0029 后续）。
 ///
 /// 只有具体 `HttpRelayClient` 能提供只读 fork；fake / 其它实现返回 `None`，调用方
