@@ -517,6 +517,29 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > `dump_recent(40)` 打印最近轨迹（30s 节流），`MENGHUNOTE_TRACE_SYNC=1` 实时打印 Info。
 > 只记公开事实（方法/路径/耗时/字节/错误文本），不含 token/明文/密钥。详见
 > `docs/notes/dev-sync-manual-test.md` §3.1。
+> **同步 UI 可观测性（2026-11-25）**：设置 →「同步」新增「同步日志…」覆盖层
+> （`settings-sync-log`/`sync-log-panel`）：快照进程内 trace（最近 256 条，默认全部），
+> 支持 `INFO/WARN/ERROR` 筛选、刷新、复制全部（与 stderr dump 同形）；Esc 先关日志再关设置。
+> 同一分类新增只读「仓库大小」行（`settings-vault-size`）：主库+WAL、`assets.byte_len`
+> 之和、未 ACK 的 outbox 行数、待应用 inbox 行数；口径见 `crates/app/src/dev_sync/vault_size.rs`。
+> **设备名随控制链（ADR 0028，S0–S3 完成）**：用户选 A（V1 控制链新 kind
+> `device.profile`，协调升级）。`DeviceProfileV1`（trim 1..=64 字符、`updated_at` 单调）
+> + 专用签名域 `MN/v1/device-profile\0 || instance || vault || CDE`；relay schema **v15**
+> （`devices.display_name`/`profile_updated_at`，14→15 纯新增列）+ `POST /device-profiles`
+> （管理签名 + CAS + 幂等）+ 管理页设备表；客户端 replay 验签投影 `MemberView.display_name`；
+> 管理设备在设备行「改名…」内联提交（`Command::RenameDevice`）。
+> **旧客户端 replay 到未知 kind 会 fail-stop：relay 必须先升级、所有设备随后一起升级**；
+> `/state` 字段 16 `control_format`（1/2）已实现：新客户端在 replay 前拒绝更高格式，
+> 旧 relay 不返回该字段按 1。回归：`dev_local::rename_device_*`、
+> `renamed_device_name_is_visible_on_the_other_device`、`migration_v15`。
+> 详见 `docs/adr/0028-device-profile-on-control-chain.md`。
+> **同步分片并发预取（ADR 0029，2026-11-26）**：`fetch_object_inner` /
+> `verify_update_event` 先并发取分片（≤4，读路径 only），再串行验签/解密/落库；
+> 只有具体 `HttpRelayClient` 提供只读 fork（共享已刷新 bearer token，不共享控制链/
+> pin），fake 自动回退串行；wire/schema 未变，trace 增 `prefetch` scope。
+> 回归：`multipart_asset_download_uses_parallel_prefetch_and_stays_byte_exact`
+> （9 MiB / 3 片）；页级预取与跨对象预取仍后置。详见
+> `docs/adr/0029-parallel-part-prefetch.md`。
 > **图片对象交互（2026-11-17）**：悬浮/选中显示 Obsidian 式两按钮「放大」「编辑源码」；
 > 放大按钮或已选中图片再次单击打开遮罩（点击/Esc 关闭）；图片 hitbox 悬停手形；
 > 原「复制 Markdown」按钮移除以保持两按钮。

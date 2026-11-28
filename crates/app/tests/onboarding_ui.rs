@@ -1910,6 +1910,25 @@ async fn settings_lists_public_instance_without_secret_fields(cx: &mut TestAppCo
         "公开信息必须在同步面板下方：info={info:?} sync={sync_content:?}"
     );
     expect_bounds(cx, "app-root-main");
+    // 同步日志覆盖层：入口在同步分类；打开后可见面板/筛选；关闭后卸载。
+    expect_bounds(cx, "settings-vault-size");
+    let log_open = expect_bounds(cx, "settings-sync-log");
+    menghunote_sync::trace::error("test", "headless 同步诊断行");
+    cx.simulate_click(log_open.center(), Modifiers::default());
+    cx.run_until_parked();
+    expect_bounds(cx, "sync-log-panel");
+    expect_bounds(cx, "sync-log-list");
+    for key in ["all", "info", "warn", "error"] {
+        let selector: &'static str = Box::leak(format!("sync-log-filter-{key}").into_boxed_str());
+        expect_bounds(cx, selector);
+    }
+    let close = expect_bounds(cx, "sync-log-close");
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("sync-log-panel").is_none(),
+        "关闭后日志覆盖层必须卸载"
+    );
     // 设置里不存在秘密输入控件（setup secret/恢复码/root/manager seed）。
     for absent in [
         "settings-secret-input",

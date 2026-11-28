@@ -557,6 +557,14 @@ pub trait RelayClient {
     /// `GET P/objects/{o}/parts/{n}`：返回 exact MNE1 envelope 字节。
     fn part(&mut self, object_id: &ObjectId, part_no: u32) -> Result<Vec<u8>, SyncError>;
 
+    /// 并发预取探测（ADR 0029）：返回 `Self` 以便 crate 内 downcast 到具体客户端。
+    ///
+    /// 默认 `None`（测试 fake / 不支持并发的实现）；只有 [`crate::http_relay::HttpRelayClient`]
+    /// 覆盖。**只用于只读分片 GET**，绝不并发刷新 token 或写控制链。
+    fn as_prefetch_client(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     /// `PUT P/objects/{o}/parts/{n}`：exact 字节幂等上传。
     fn put_part(
         &mut self,

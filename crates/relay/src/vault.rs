@@ -424,6 +424,21 @@ pub fn append_control(conn: &ScopeConn, now: i64, signed_record: &[u8]) -> Resul
     Ok(next_rev)
 }
 
+/// 控制链格式（ADR 0028）：1 = 基础 rotation/epoch；2 = 已包含 `device.profile`。
+///
+/// 用 `devices.profile_updated_at` 是否非空判断（设备行不删除；profile 一旦应用就永久
+/// 可回放）。返回给 `/state` 的字段 16，供**新客户端**在 replay 前拒绝更晚的格式；
+/// 旧客户端忽略该字段（它们会在未知 kind 上 fail-stop，见 ADR）。
+pub fn control_format(conn: &ScopeConn) -> Result<u64> {
+    let has_profile: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices \
+         WHERE vault_id = ?1 AND profile_updated_at IS NOT NULL)",
+        [conn.scope().as_slice()],
+        |row| row.get(0),
+    )?;
+    Ok(if has_profile == 0 { 1 } else { 2 })
+}
+
 /// 当前管理公钥（作用域内 `manager_keys` 的最大 rev）。
 pub fn manager_pubkey(conn: &ScopeConn) -> Result<Option<[u8; 32]>> {
     let mut stmt = conn

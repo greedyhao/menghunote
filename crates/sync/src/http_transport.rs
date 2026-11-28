@@ -209,6 +209,7 @@ struct ParsedUrl {
 /// 3. **整次请求**（[`StdTcpTransport::with_request_deadline`]）：`send` 的总预算，覆盖
 ///    重定向的各跳、连接与全部读写；每跳的 socket 超时取 `min(剩余预算, 读写超时)`，
 ///    预算耗尽立即返回 [`SyncError::Transport`]。
+#[derive(Clone)]
 pub struct StdTcpTransport {
     scheme: Scheme,
     host: String,

@@ -45,7 +45,9 @@ use crate::registry;
 use crate::rotations::{self, AbortRequest, ActivateRequest, BeginRequest, GrantInput, NewManager};
 use crate::scope::ScopeConn;
 use crate::scope::VaultScope;
-use crate::sig::SignatureHook;
+use crate::sig::{
+    require as require_signature, Expectation, SignDomain, SignatureCheck, SignatureHook,
+};
 use crate::slots::{self, SlotKind};
 use crate::vault::{self, Vault};
 use crate::wire;
@@ -301,6 +303,7 @@ fn tenant_routes(prefix: &str) -> Router<Arc<AppState>> {
     Router::new()
         .route(&path("/state"), get(get_state))
         .route(&path("/control"), get(get_control))
+        .route(&path("/device-profiles"), post(put_device_profile))
         .route(&path("/log"), get(get_log))
         .route(&path("/acks"), post(post_acks))
         .route(&path("/updates"), post(post_updates))
@@ -1342,9 +1345,10 @@ async fn state_payload(
         let vault = require_vault(conn, &vault_id)?;
         let usage = crate::quota::usage(conn)?;
         let available = crate::quota::maintenance_available(conn, clock.now_secs())?;
-        Ok((vault, usage, available))
+        let control_format = crate::vault::control_format(conn)?;
+        Ok((vault, usage, available, control_format))
     })?;
-    let (vault, usage, available) = payload;
+    let (vault, usage, available, control_format) = payload;
     let mut fields = vec![
         (0, cbor_bytes(vault.vault_id)),
         (1, cbor_bytes(vault.log_id)),
@@ -1370,6 +1374,8 @@ async fn state_payload(
         ),
         (13, cbor_uint(u64::try_from(available).unwrap_or(0))),
         (14, wire::text(crate::log::cursor_at(&vault, 0)?)),
+        // ADR 0028：控制链格式（1=基础；2=含 device.profile）。旧客户端忽略未知字段。
+        (16, cbor_uint(control_format)),
     ];
     // §28.1 条目 10（评审 §三 1）：当前正在进行的 rotation（让响应丢失的客户端先查询）。
     if let Some(rotation) = state
@@ -2947,6 +2953,149 @@ async fn begin_rotation(
                 )?;
                 Ok(vec![(0, rotation_fields(conn, clock.now_secs(), &view)?)])
             })
+        })
+        .await?;
+    state.notify();
+    Ok(managed_response(outcome, StatusCode::OK))
+}
+
+/// `POST /{v1|v2}/vaults/{vault}/device-profiles`：写一条设备展示名（ADR 0028）。
+///
+/// 请求体 `{0: CDE(DeviceProfileV1), 1: signature, 2: request_id, 3: expected_control_rev}`。
+/// 管理签名走专用域（`MN/v1/device-profile\0 || instance || vault || CDE(profile)`）；
+/// 成功后同一事务追加控制链 `device.profile` 记录并更新 `devices.display_name`。
+async fn put_device_profile(
+    State(state): State<Arc<AppState>>,
+    face: ApiFace,
+    Path(vault_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response> {
+    state.check_v2_data_rate(face)?;
+    let vault_id = parse_id16(&vault_id)?;
+    // 只要求"已鉴权的设备"（任何 active 设备都能提交，但必须持有管理密钥才能签名；
+    // 签名本身由下面的专用域验签保证）。
+    let _actor = require_device_face(&state, &headers, vault_id.into(), face)?;
+    let fields = parse_body(&state, &body)?;
+    let profile_bytes = wire::bytes_field(&fields, 0)?;
+    let signature = wire::bytes_field(&fields, 1)?;
+    let request_id = wire::id16_field(&fields, 2)?;
+    let expected_control_rev = wire::uint_field(&fields, 3)?;
+    let profile = proto::DeviceProfileV1::decode(&profile_bytes)
+        .map_err(|_| Error::api(ErrorCode::InvalidRequest))?;
+    if profile.vault_id != vault_id {
+        return Err(Error::api(ErrorCode::InvalidRequest));
+    }
+    let hook = state.hook.clone();
+    let outcome = state
+        .write(vault_id.into(), move |conn, clock| {
+            require_vault(conn, &vault_id)?;
+            let instance_id = vault::load(conn)?.instance_id;
+            let manager_pub = vault::manager_pubkey(conn)?
+                .ok_or_else(|| Error::api(ErrorCode::ManagementRequired))?;
+            let check = SignatureCheck {
+                domain: SignDomain::DeviceProfile,
+                vault_id: &vault_id,
+                device_id: None,
+                public_key: &manager_pub,
+                message: &profile_bytes,
+                signature: &signature,
+                expect: &Expectation::DeviceProfile {
+                    instance_id: &instance_id,
+                    profile: &profile,
+                },
+            };
+            require_signature(hook.as_ref(), &check, ErrorCode::ManagementRequired)?;
+
+            // 目标设备必须是该 vault 的 active 设备（不能给不存在/已吊销设备写名字）。
+            let status: Option<String> = conn
+                .prepare("SELECT status FROM devices WHERE device_id = ?1 AND vault_id = ?2")?
+                .query_row(
+                    (profile.device_id.as_slice(), conn.scope().as_slice()),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if status.as_deref() != Some("active") {
+                return Err(Error::api(ErrorCode::Forbidden));
+            }
+            auth::require_control_rev(conn, expected_control_rev)?;
+
+            // 同设备只接受严格更大的 updated_at（毫秒）；NULL 视为 0。
+            let updated_at = i64::try_from(profile.updated_at)
+                .map_err(|_| Error::api(ErrorCode::InvalidRequest))?;
+            let current: Option<i64> = conn
+                .prepare(
+                    "SELECT profile_updated_at FROM devices \
+                     WHERE device_id = ?1 AND vault_id = ?2",
+                )?
+                .query_row(
+                    (profile.device_id.as_slice(), conn.scope().as_slice()),
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if current.unwrap_or(0) >= updated_at {
+                return Err(Error::api(ErrorCode::CasConflict));
+            }
+
+            // 幂等：request_id + (profile||signature) 摘要；同 id 不同 body → IdConflict。
+            let mut hash_input = profile_bytes.clone();
+            hash_input.extend_from_slice(&signature);
+            let request_hash = sha256(&hash_input);
+            if let Some((stored, response)) =
+                management::lookup(conn, "device-profile", &request_id)?
+            {
+                if stored != request_hash {
+                    return Err(Error::api(ErrorCode::IdConflict));
+                }
+                return Ok(ManagedOutcome::Replayed(response));
+            }
+
+            let manager_rev: i64 = conn.query_row(
+                "SELECT MAX(rev) FROM manager_keys WHERE vault_id = ?1",
+                [conn.scope().as_slice()],
+                |row| row.get(0),
+            )?;
+            let manager_rev = u64::try_from(manager_rev)
+                .map_err(|_| Error::Invariant("device-profile manager rev"))?;
+            let rev = control::append(
+                conn,
+                clock.now_secs(),
+                &control::SignedControlRecord {
+                    kind: control::ControlKind::DeviceProfile,
+                    request_id,
+                    manager_rev,
+                    expected_control_rev,
+                    signed_body: profile_bytes.clone(),
+                    signature: signature.clone(),
+                    event: None,
+                },
+            )?;
+            conn.execute(
+                "UPDATE devices SET display_name = ?1, profile_updated_at = ?2 \
+                 WHERE device_id = ?3 AND vault_id = ?4",
+                (
+                    profile.name.clone(),
+                    updated_at,
+                    profile.device_id.as_slice(),
+                    conn.scope().as_slice(),
+                ),
+            )?;
+            let response = vec![(0, wire::uint(rev))];
+            let encoded = wire::encode(response.clone())?;
+            conn.execute(
+                "INSERT INTO dedup(vault_id, scope, id, request_hash, accepted_seq, response, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+                (
+                    conn.scope().as_slice(),
+                    "device-profile",
+                    request_id.as_slice(),
+                    request_hash.as_slice(),
+                    encoded.as_slice(),
+                    clock.now_secs(),
+                ),
+            )?;
+            Ok(ManagedOutcome::Fresh(response))
         })
         .await?;
     state.notify();

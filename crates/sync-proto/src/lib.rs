@@ -56,9 +56,9 @@ pub use records::{
     management_signing_input as management_request_signing_input, object_digest_input,
     refs_digest_input, Argon2idParams, AssetPrefix, AuthRealm, Challenge, ChallengeId,
     CheckpointCommit, CheckpointId, CheckpointValidationV2, DeviceCertV1, DeviceId,
-    Ed25519PublicKey, GrantAadV1, HttpMethod, Kdf, ManifestAsset, ManifestDoc, ManifestV1,
-    MessageId, ObjectCommit, ObjectId, ObjectRefV1, ObjectType, RelayInstanceId, Rights,
-    RootSecretV1, Sha256, SlotDescriptorV1, SlotKind, SnapshotV1, UpdateV1, VaultId,
+    DeviceProfileV1, Ed25519PublicKey, GrantAadV1, HttpMethod, Kdf, ManifestAsset, ManifestDoc,
+    ManifestV1, MessageId, ObjectCommit, ObjectId, ObjectRefV1, ObjectType, RelayInstanceId,
+    Rights, RootSecretV1, Sha256, SlotDescriptorV1, SlotKind, SnapshotV1, UpdateV1, VaultId,
     X25519PublicKey,
 };
 pub use rotation_records::{

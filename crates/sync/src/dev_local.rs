@@ -209,6 +209,15 @@ pub struct RevokedDevice {
     pub members: Vec<MemberView>,
 }
 
+/// [`DevLocal::rename_device`] 的结果：控制链新 rev + 刷新后的成员视图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamedDevice {
+    /// 新控制链 rev（`device.profile` 记录追加后的 `control_rev`）。
+    pub control_rev: u64,
+    /// 改名**之后**重新拉取的成员视图（已按 `device_id` 稳定升序）。
+    pub members: Vec<MemberView>,
+}
+
 /// 两阶段同步 **Prepare** 阶段的报告（encrypt/push/pull；不含 integrate/ack）。
 #[derive(Debug, Default)]
 pub struct PrepareReport {
@@ -1101,6 +1110,39 @@ impl DevLocal {
         Ok(RevokedDevice { outcome, members })
     }
 
+    /// 发布一条设备展示名（ADR 0028；V1 控制链 `device.profile`）。
+    ///
+    /// - 必须有管理密钥（`manager_seed`），Join 设备明确拒绝；
+    /// - `updated_at` 由调用方给（Unix 毫秒，必须严格大于 relay 已存值）；
+    /// - 成功后重新拉一次成员视图，调用方直接投影到设备列表。
+    pub fn rename_device<T: RelayTarget + ?Sized>(
+        relay: &T,
+        vault: &Vault,
+        identity: &LocalIdentityV1,
+        target: DeviceId,
+        name: String,
+        updated_at: u64,
+    ) -> Result<RenamedDevice, SyncError> {
+        let Some(seed) = identity.manager_seed.clone() else {
+            return Err(SyncError::Unsupported(
+                "本机没有管理密钥（Join 设备）：无法修改设备名；请用 Create 设备或最新恢复码操作",
+            ));
+        };
+        let manager = ManagementKey::from_seed(seed);
+        let context = relay.relay_context(None)?;
+        let mut client = context.open(vault, identity)?.into_client();
+        let state = client.state()?;
+        if state.instance_id != identity.pinned_instance {
+            return Err(SyncError::RelayWire("relay instance 与本地 pin 不符"));
+        }
+        let control_rev = client.publish_device_profile(&manager, target, name, updated_at)?;
+        let members = Self::members(&context, vault, identity)?;
+        Ok(RenamedDevice {
+            control_rev,
+            members,
+        })
+    }
+
     /// 读 dev-local 实例标签（[`VAULT_LABEL_META`]；Join 的库没有，返回 `None`）。
     pub fn vault_label(vault: &Vault) -> Result<Option<String>, SyncError> {
         match vault.get_meta(VAULT_LABEL_META)? {
@@ -1195,7 +1237,7 @@ pub(crate) fn peer_bytes_of(peer_id: u64) -> [u8; 16] {
 }
 
 /// 缺 `sync.relay_cursor` 时用 relay `GET /state` 键 14 兜底（genesis 键 5 的旧 relay 兼容）。
-fn ensure_cursor<T: HttpTransport>(
+fn ensure_cursor<T: HttpTransport + 'static>(
     client: &mut HttpRelayClient<T>,
     vault: &Vault,
 ) -> Result<(), SyncError> {

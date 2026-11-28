@@ -57,6 +57,7 @@ pub mod invite_link;
 pub mod kdf;
 pub mod keys;
 pub mod management_v2;
+pub(crate) mod prefetch;
 pub mod random;
 pub mod recovery;
 pub mod recovery_enroll;

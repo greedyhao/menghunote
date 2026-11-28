@@ -323,6 +323,16 @@ fn sample_cert() -> DeviceCertV1 {
     }
 }
 
+fn sample_device_profile() -> DeviceProfileV1 {
+    DeviceProfileV1 {
+        version: 1,
+        vault_id: [1; 16],
+        device_id: [2; 16],
+        name: "我的笔记本".to_owned(),
+        updated_at: 1_700_000_000_000,
+    }
+}
+
 fn sample_challenge() -> Challenge {
     Challenge {
         pv: 1,
@@ -417,6 +427,11 @@ fn all_records_roundtrip_and_are_canonical() {
         RootSecretV1::decode,
     );
     roundtrip(&sample_cert(), DeviceCertV1::encode, DeviceCertV1::decode);
+    roundtrip(
+        &sample_device_profile(),
+        DeviceProfileV1::encode,
+        DeviceProfileV1::decode,
+    );
     roundtrip(&sample_challenge(), Challenge::encode, Challenge::decode);
     roundtrip(&sample_commit(), ObjectCommit::encode, ObjectCommit::decode);
     roundtrip(
@@ -1023,4 +1038,45 @@ fn checkpoint_validation_v2_digest_input_is_deterministic_and_complete() {
     let mut changed = evidence;
     changed.coverage_proof_digest = [13; 32];
     assert_ne!(input, checkpoint_validation_input(&changed).unwrap());
+}
+
+#[test]
+fn device_profile_validates_name_and_updated_at() {
+    let profile = sample_device_profile();
+    let mut bad = profile.clone();
+    bad.version = 2;
+    assert!(bad.validate().is_err(), "版本必须冻结为 1");
+    let mut bad = profile.clone();
+    bad.updated_at = 0;
+    assert!(bad.validate().is_err(), "updated_at 必须 >0");
+    for name in ["", "  x", "x  ", "a\nb", "a\u{0}b", &"中".repeat(65)] {
+        let mut bad = profile.clone();
+        bad.name = name.to_owned();
+        assert!(
+            bad.validate().is_err(),
+            "非法名字必须 fail-closed：{name:?}"
+        );
+    }
+    // 边界：恰好 64 个字符合法。
+    let mut ok = profile;
+    ok.name = "中".repeat(64);
+    ok.validate().expect("64 字符名字合法");
+}
+
+#[test]
+fn device_profile_signing_input_binds_domain_instance_vault_and_profile() {
+    let profile = sample_device_profile();
+    let input = device_profile_signing_input(&[9; 16], &[1; 16], &profile).expect("签名输入");
+    assert!(input.starts_with(b"MN/v1/device-profile\0"));
+    let cde = profile.encode().expect("CDE");
+    assert!(input.ends_with(&cde), "签名输入必须绑定完整 CDE");
+    assert_eq!(
+        ControlKind::DeviceProfile.as_str(),
+        "device.profile",
+        "wire 文本冻结"
+    );
+    assert_eq!(
+        ControlKind::parse("device.profile").expect("parse"),
+        ControlKind::DeviceProfile
+    );
 }

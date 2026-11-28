@@ -49,9 +49,10 @@ use crate::trace;
 use crate::{DeviceId, ObjectId, VaultId};
 use menghunote_sync_proto::{
     activation_t_signing_input, auth_signing_input, device_cert_signed_bytes,
-    management_request_cde, management_signing_input, ActivationTV1, AuthRealm, Challenge,
-    CheckpointCommit, ControlEvent, ControlKind, DeviceCertV1, EpochActivated, HttpMethod,
-    ManifestV1, RotationAbortBodyV1, RotationBeginBodyV1, SignedControlRecord,
+    device_profile_signing_input, management_request_cde, management_signing_input, ActivationTV1,
+    AuthRealm, Challenge, CheckpointCommit, ControlEvent, ControlKind, DeviceCertV1,
+    DeviceProfileV1, EpochActivated, HttpMethod, ManifestV1, RotationAbortBodyV1,
+    RotationBeginBodyV1, SignedControlRecord,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -119,6 +120,12 @@ struct TokenState {
 /// 控制链分页的安全上限：超过即 fail-stop，避免恶意 relay 用"每页 1 条 + 无限转发"
 /// 拖死客户端（正常轮换历史远小于此值）。
 const MAX_CONTROL_PAGES: usize = 4096;
+
+/// 本客户端支持的最高控制链格式（ADR 0028：2 = 含 `device.profile`）。
+///
+/// `/state` 字段 16 大于此值时，**在 replay 之前**明确拒绝（而不是 replay 到一半
+/// 撞未知 kind）；旧 relay 不返回该字段，按 1 处理。
+pub const SUPPORTED_CONTROL_FORMAT: u64 = 2;
 /// 控制链最多接受的记录数（fail-stop，防分页内存放大）。
 const MAX_CONTROL_COMMITS: u64 = 65_536;
 
@@ -274,6 +281,11 @@ pub struct MemberView {
     pub hpke_pk: [u8; 32],
     /// 证书里的 `issued_manager_rev`（历史证书保留其签发管理版本）；pending 空证书为 `None`。
     pub issued_manager_rev: Option<u64>,
+    /// 控制链 `device.profile` 里的展示名（管理签名；公开元数据）。
+    ///
+    /// `None` = 链上还没有该设备的 profile（UI 回退短 id）。名字不是授权事实，
+    /// 不参与 active/revoked 判定。
+    pub display_name: Option<String>,
 }
 
 impl core::fmt::Debug for MemberView {
@@ -358,6 +370,10 @@ struct SignedMemberFacts {
     joined_certs: HashMap<DeviceId, Vec<u8>>,
     /// 已签吊销事件命中的设备（永久，单调累积）。
     revoked: HashSet<DeviceId>,
+    /// 控制链 `device.profile` 的展示名（管理签名；`updated_at` 只增）。
+    ///
+    /// 只读投影：名字不参与授权，也不影响 active/revoked 的判定。
+    names: HashMap<DeviceId, (String, u64)>,
 }
 
 impl SignedMemberFacts {
@@ -390,6 +406,24 @@ impl SignedMemberFacts {
     fn is_revoked(&self, device_id: &DeviceId) -> bool {
         self.revoked.contains(device_id)
     }
+
+    /// 应用一条已验签的 `device.profile`；同设备只接受更大的 `updated_at`。
+    ///
+    /// 恶意 relay 重放旧 profile 时，旧名字不会覆盖新名字（与 relay 的单调校验同向）。
+    fn apply_profile(&mut self, profile: DeviceProfileV1) {
+        match self.names.get(&profile.device_id) {
+            Some((_, current)) if *current >= profile.updated_at => {}
+            _ => {
+                self.names
+                    .insert(profile.device_id, (profile.name, profile.updated_at));
+            }
+        }
+    }
+
+    /// 该设备在链上的展示名（`None` = 还没写过 profile）。
+    fn display_name(&self, device_id: &DeviceId) -> Option<&str> {
+        self.names.get(device_id).map(|(name, _)| name.as_str())
+    }
 }
 
 /// relay 的 HTTP 实现。
@@ -400,6 +434,8 @@ pub struct HttpRelayClient<T: HttpTransport, C: Clock = SystemClock> {
     clock: C,
     token: Option<TokenState>,
     control: Option<ControlState>,
+    /// 最近一次 `/state` 报告的控制链格式（默认 1；旧 relay 不返回字段 16）。
+    control_format: u64,
     /// 本地控制链 pin（可选；由调用方从 identity/`sync.pinned_*` 注入）。
     ///
     /// **生产路径必须注入**：`None` 且不是显式 bootstrap/local-dev 时，
@@ -421,14 +457,14 @@ pub struct HttpRelayClient<T: HttpTransport, C: Clock = SystemClock> {
     root: Option<RootSecretV1>,
 }
 
-impl<T: HttpTransport> HttpRelayClient<T, SystemClock> {
+impl<T: HttpTransport + 'static> HttpRelayClient<T, SystemClock> {
     /// 用系统时钟构造。
     pub fn new(transport: T, config: HttpRelayConfig, signing_key: DeviceSigningKey) -> Self {
         Self::with_clock(transport, config, signing_key, SystemClock)
     }
 }
 
-impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
+impl<T: HttpTransport + 'static, C: Clock + 'static> HttpRelayClient<T, C> {
     /// 注入当前 epoch 根，使 `checkpoint_manifest` 能按 manifest_oid 解密 MANIFEST。
     ///
     /// 不注入时 `checkpoint_manifest` 明确返回 `Unsupported`（而不是把 OID 当明文）。
@@ -452,6 +488,7 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
             clock,
             token: None,
             control: None,
+            control_format: 1,
             control_pin: None,
             allow_unpinned_control: false,
             control_committer: None,
@@ -761,6 +798,57 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
             .as_ref()
             .ok_or(SyncError::RelayWire("control 缓存为空"))?;
         Ok(control.members().to_vec())
+    }
+
+    /// 最近一次 `/state` 报告的控制链格式（1 = 基础；2 = 含 `device.profile`）。
+    #[must_use]
+    pub const fn control_format(&self) -> u64 {
+        self.control_format
+    }
+
+    /// 发布一条设备展示名（ADR 0028），返回控制链新 `control_rev`。
+    ///
+    /// 要求调用方持有**管理密钥**（`manager_seed`）；名字是公开元数据，不能放 token/
+    /// 恢复码/密钥。`updated_at` 必须严格大于 relay 已存值（毫秒，调用方取当前时间）。
+    /// 成功后会丢弃控制链缓存，下一次 `members()`/`refresh_control` 重新验证并拿到新名字。
+    pub fn publish_device_profile(
+        &mut self,
+        manager: &crate::device::ManagementKey,
+        device_id: DeviceId,
+        name: String,
+        updated_at: u64,
+    ) -> Result<u64, SyncError> {
+        let profile = DeviceProfileV1 {
+            version: DeviceProfileV1::VERSION,
+            vault_id: self.config.vault_id,
+            device_id,
+            name,
+            updated_at,
+        };
+        profile.validate().map_err(SyncError::Proto)?;
+        // 先读 `/state`：需要 instance/vault 绑定与当前 control_rev（CAS 基准）。
+        let state = self.state()?;
+        let input =
+            device_profile_signing_input(&state.instance_id, &self.config.vault_id, &profile)?;
+        let signature = manager.sign(&input);
+        let request_id: [u8; 16] = crate::random::array(&mut crate::random::OsRandom)?;
+        let body = cbor::encode(vec![
+            (0, cbor::bytes(profile.encode()?)),
+            (1, cbor::bytes(signature.to_vec())),
+            (2, cbor::bytes(request_id.to_vec())),
+            (3, cbor::uint(state.control_rev)),
+        ])?;
+        let response = self.send(
+            "POST",
+            self.vault_path("/device-profiles"),
+            Some(CONTENT_TYPE_CBOR),
+            body,
+        )?;
+        let fields = decode_ok(&response)?;
+        let rev = cbor::uint_field(&fields, 0)?;
+        // 控制链已推进：丢弃缓存，下一次 refresh 重新验证（含新 profile 记录）。
+        self.control = None;
+        Ok(rev)
     }
 
     /// §35.4：完整 staged/active grant leaf 集合（设备 realm 可读）。
@@ -1084,6 +1172,11 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
         let auth_rev = cbor::uint_field(&fields, 6)?;
         let head_seq = cbor::uint_field(&fields, 7)?;
         let gc_floor = cbor::uint_field(&fields, 8)?;
+        let control_format = cbor::opt_uint_field(&fields, 16)?.unwrap_or(1);
+        if control_format == 0 {
+            return Err(SyncError::RelayWire("state.control_format 必须 >=1"));
+        }
+        self.control_format = control_format;
         let current_rotation_id = cbor::opt_bytes_field(&fields, 15)?
             .map(|bytes| {
                 bytes
@@ -1125,6 +1218,13 @@ impl<T: HttpTransport, C: Clock> HttpRelayClient<T, C> {
         }
         // 管理签名输入绑定 relay `instance_id`（`/control` 本身不返回它），先读 `/state`。
         let state = self.read_state()?;
+        // ADR 0028：格式比本客户端新时在 replay 前明确拒绝（给"请升级客户端"而不是
+        // 撞未知 kind 的笼统错误）。旧 relay 不返回字段 16 → 按 1。
+        if self.control_format > SUPPORTED_CONTROL_FORMAT {
+            return Err(SyncError::Unsupported(
+                "relay 控制链格式比本客户端新（可能包含未支持的管理记录）；请升级客户端后重试",
+            ));
+        }
         // instance pin 先查：换实例（哪怕控制链自洽）也不接受。
         if let Some(pin) = self.control_pin {
             if pin.instance_id != state.instance_id {
@@ -1309,7 +1409,35 @@ fn verify_bootstrap_anchor(
     Ok(())
 }
 
-impl<T: HttpTransport, C: Clock> RelayClient for HttpRelayClient<T, C> {
+impl HttpRelayClient<StdTcpTransport, SystemClock> {
+    /// 构造 `count` 个只读预取 fork（ADR 0029）。
+    ///
+    /// 共享当前 bearer token 与传输配置；**不共享**控制链缓存、pin、committer、root，
+    /// 因此 fork 只能做分片 GET，不能刷新 token/控制链。token 先由主客户端刷新一次，
+    /// fork 在 token 过期前完成本对象的分片请求；过期后的 401 由调用方整轮重试。
+    pub(crate) fn forks_for_prefetch(&mut self, count: usize) -> Result<Vec<Self>, SyncError> {
+        self.ensure_token()?;
+        let mut forks = Vec::with_capacity(count);
+        for _ in 0..count {
+            forks.push(Self {
+                transport: self.transport.clone(),
+                config: self.config.clone(),
+                signing_key: self.signing_key.clone(),
+                clock: SystemClock,
+                token: self.token.clone(),
+                control: None,
+                control_format: self.control_format,
+                control_pin: None,
+                allow_unpinned_control: false,
+                control_committer: None,
+                root: None,
+            });
+        }
+        Ok(forks)
+    }
+}
+
+impl<T: HttpTransport + 'static, C: Clock + 'static> RelayClient for HttpRelayClient<T, C> {
     fn state(&mut self) -> Result<RelayState, SyncError> {
         let state = self.read_state()?;
         let Some(control) = &self.control else {
@@ -1392,6 +1520,10 @@ impl<T: HttpTransport, C: Clock> RelayClient for HttpRelayClient<T, C> {
             epoch: cbor::uint_field(&fields, 4)?,
             gc_floor: cbor::uint_field(&fields, 5)?,
         })
+    }
+
+    fn as_prefetch_client(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn part(&mut self, object_id: &ObjectId, part_no: u32) -> Result<Vec<u8>, SyncError> {
@@ -2028,7 +2160,7 @@ impl<T: HttpTransport, C: Clock> RelayClient for HttpRelayClient<T, C> {
     }
 }
 
-fn bootstrap_impl<T: HttpTransport, C: Clock>(
+fn bootstrap_impl<T: HttpTransport + 'static, C: Clock + 'static>(
     client: &mut HttpRelayClient<T, C>,
     degraded: bool,
 ) -> Result<BootstrapBundle, SyncError> {
@@ -2467,6 +2599,7 @@ fn parse_control(
                     sign_pk,
                     hpke_pk,
                     issued_manager_rev: None,
+                    display_name: None,
                 });
                 continue;
             }
@@ -2541,6 +2674,7 @@ fn parse_control(
             sign_pk,
             hpke_pk,
             issued_manager_rev: Some(cert.issued_manager_rev),
+            display_name: verifier.members.display_name(&device_id).map(str::to_owned),
         });
         if status == "active" && signed_active {
             member_cert_inputs.push(menghunote_sync_proto::MemberCertDigestInputV1 {
@@ -2736,6 +2870,9 @@ impl ControlVerifier<'_> {
                     }
                     // 只有携带完整 T 的 `epoch.activated` 才推进管理权；历史无 T 记录
                     // 最多推进 epoch（见 `EffectiveAuthority`）。
+                    if let Some(profile) = effects.profile {
+                        self.members.apply_profile(profile);
+                    }
                     if let Some(authority) = effects.next_authority {
                         self.authority = authority;
                     }
@@ -2923,6 +3060,8 @@ struct VerifiedControlEffects {
     /// 本记录验证通过后推进到的有效管理权/epoch（仅 `epoch.activated` 产生；
     /// 无 T 的历史记录只推进 epoch，不推进管理 rev/pubkey）。
     next_authority: Option<EffectiveAuthority>,
+    /// `device.profile`：已验签的展示名事实（只读投影，不参与授权）。
+    profile: Option<DeviceProfileV1>,
 }
 
 /// 校验一条 typed 控制记录：expected_rev 连续、由**当时有效**的管理权签名，签名覆盖
@@ -2969,11 +3108,33 @@ fn verify_typed_control_record(
         .as_slice()
         .try_into()
         .map_err(|_| SyncError::RelayWire("控制记录管理签名长度非法"))?;
+    // ADR 0028：device.profile 用专用签名域（不绑定 method/path/request_id），
+    // 不能走 rotation 的 `management_signing_input` 重建；单独验签后直接返回。
+    if record.kind == ControlKind::DeviceProfile {
+        let profile = DeviceProfileV1::decode(&record.signed_body)
+            .map_err(|_| SyncError::RelayWire("device.profile body 不是合法 DeviceProfileV1"))?;
+        if profile.vault_id != *vault_id {
+            return Err(SyncError::RelayWire("device.profile 的 vault 不符"));
+        }
+        let input = device_profile_signing_input(instance_id, vault_id, &profile)
+            .map_err(SyncError::Proto)?;
+        verify_signature(manager_key, &input, &signature)?;
+        let effects = VerifiedControlEffects {
+            profile: Some(profile),
+            ..VerifiedControlEffects::default()
+        };
+        return Ok(effects);
+    }
     // 管理签名覆盖完整 path；该 path 由本 vault 固定的 API 面重建（v1/v2 不混用）。
     let vault_path = RelayApi::new("", api_version).vault_path(vault_id, "");
     let event = record.decoded_event()?;
     let mut effects = VerifiedControlEffects::default();
     let path = match record.kind {
+        ControlKind::DeviceProfile => {
+            return Err(SyncError::RelayWire(
+                "device.profile 必须走专用签名域，不能进入 rotation 验签",
+            ));
+        }
         ControlKind::RotationBegin => {
             // 冻结时的吊销事实在**已签** canonical body 的 `revoke[]` 里；空 body 是
             // 历史/测试形态（等价于本次不吊销），签名覆盖 body，因此无法被 relay 截断。

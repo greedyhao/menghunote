@@ -42,6 +42,8 @@ pub enum SignDomain {
     Rotation,
     /// `MN/v1/activation-t\0`：完整 activation T 的旧/新管理 key 双签（ADR §34）。
     ActivationT,
+    /// `MN/v1/device-profile\0`：设备展示名（ADR 0028，管理密钥签名）。
+    DeviceProfile,
 }
 
 impl SignDomain {
@@ -61,6 +63,7 @@ impl SignDomain {
             Self::SlotActivate => b"MN/v1/slot-activate\0",
             Self::Rotation => b"MN/v1/rotation\0",
             Self::ActivationT => proto::SIGN_ACTIVATION_T_DOMAIN,
+            Self::DeviceProfile => proto::SIGN_DEVICE_PROFILE_DOMAIN,
         }
     }
 
@@ -83,6 +86,7 @@ impl SignDomain {
             Self::SlotActivate => "slot-activate",
             Self::Rotation => "rotation",
             Self::ActivationT => "activation-t",
+            Self::DeviceProfile => "device-profile",
         }
     }
 }
@@ -169,6 +173,13 @@ pub enum Expectation<'a> {
         expected_control_rev: u64,
         instance_id: &'a Id16,
     },
+    /// 设备名：`MN/v1/device-profile\0 || instance || vault || CDE(DeviceProfileV1)`。
+    ///
+    /// `message` 与 `profile.encode()` 必须一致（endpoint 已解码并校验过一次）。
+    DeviceProfile {
+        instance_id: &'a Id16,
+        profile: &'a proto::DeviceProfileV1,
+    },
 }
 
 /// 验签 hook。生产实现必须同时负责 CDE 解析与字段一致性（见模块文档）。
@@ -233,6 +244,7 @@ mod tests {
             SignDomain::ObjectCommit,
             SignDomain::Checkpoint,
             SignDomain::ActivationT,
+            SignDomain::DeviceProfile,
         ] {
             assert!(domain.tag_ends_with_nul(), "{domain:?}");
             assert_eq!(domain.tag().last(), Some(&0u8));

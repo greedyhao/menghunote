@@ -908,30 +908,9 @@ fn fetch_object_inner<C: RelayClient>(
     digests
         .try_reserve_exact(part_count as usize)
         .map_err(|_| SyncError::Object("读回对象分片数超出可分配容量"))?;
-    let object_hex = crate::ids::hex_of(object_id);
-    for index in 0..part_count {
-        let part_started = Instant::now();
-        let bytes = match client.part(object_id, index) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                trace::error(
-                    "object",
-                    format!(
-                        "{object_type:?} 分片 {index}/{part_count} 下载失败（object={}）：{error}",
-                        &object_hex[..16]
-                    ),
-                );
-                return Err(error);
-            }
-        };
-        trace::info(
-            "object",
-            format!(
-                "{object_type:?} 分片 {index}/{part_count} {}B（{:.1}ms）",
-                bytes.len(),
-                part_started.elapsed().as_secs_f64() * 1000.0
-            ),
-        );
+    let mut raw_parts = crate::prefetch::fetch_parts(client, object_id, part_count, object_type)?;
+    for (position, bytes) in raw_parts.drain(..).enumerate() {
+        let index = u32::try_from(position).map_err(|_| SyncError::Object("分片下标溢出"))?;
         let envelope = Envelope::decode(&bytes)?;
         if envelope.header.object_type != object_type
             || envelope.header.object_id != *object_id

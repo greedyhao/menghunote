@@ -458,6 +458,17 @@ pub struct VaultListEntry {
     pub delete_progress: u64,
 }
 
+/// 设备公开投影（vault 详情页用；不含证书/密钥）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultDeviceEntry {
+    pub device_id: Id16,
+    pub status: String,
+    /// 控制链 `device.profile` 的名字（NULL = 还没写）。
+    pub display_name: Option<String>,
+    /// 名字的 `updated_at`（Unix 毫秒；NULL = 还没写）。
+    pub profile_updated_at: Option<i64>,
+}
+
 /// 详情（S4 Web；同样只读、不迁移）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultDetail {
@@ -495,6 +506,8 @@ pub struct VaultDetail {
     pub usage_normal_bytes: Option<u64>,
     /// 维护配额已用字节（`usage.maintenance_bytes`；无行 = `None`）。
     pub usage_maintenance_bytes: Option<u64>,
+    /// 设备公开投影（`device_id` 升序；只读）。
+    pub devices: Vec<VaultDeviceEntry>,
 }
 
 /// `RESERVED` 的有效状态推导（读时；不写库）。
@@ -674,6 +687,29 @@ pub fn vault_detail(conn: &Connection, vault_id: &Id16, now: i64) -> Result<Opti
             Some(u64::try_from(value).map_err(|_| Error::Invariant("usage.maintenance_bytes"))?)
         }
     };
+    let mut stmt = conn.prepare(
+        "SELECT device_id, status, display_name, profile_updated_at FROM devices
+         WHERE vault_id = ?1 ORDER BY device_id ASC",
+    )?;
+    let device_list = stmt
+        .query_map([vault_id.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (device_id, status, display_name, profile_updated_at) = row?;
+            Ok(VaultDeviceEntry {
+                device_id: id16_from_blob(device_id, "devices.device_id")?,
+                status,
+                display_name,
+                profile_updated_at,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(Some(VaultDetail {
         entry: VaultListEntry {
             vault_id,
@@ -706,6 +742,7 @@ pub fn vault_detail(conn: &Connection, vault_id: &Id16, now: i64) -> Result<Opti
         control_rev,
         usage_normal_bytes,
         usage_maintenance_bytes,
+        devices: device_list,
     }))
 }
 

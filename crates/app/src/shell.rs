@@ -8765,6 +8765,14 @@ impl AppShell {
         auto.status().error_line()
     }
 
+    /// 本地仓库大小（只读；设置页「仓库大小」用）。
+    ///
+    /// 查询失败只返回 `None`（UI 显示"暂不可用"），不影响同步/设置页。
+    #[must_use]
+    pub fn dev_sync_vault_size(&self) -> Option<crate::dev_sync::VaultSizeReport> {
+        crate::dev_sync::VaultSizeReport::measure(&self.vault).ok()
+    }
+
     /// 当前安全暂停的脱敏类别（设置页「错误类别」用；`None` = 没有安全暂停）。
     #[must_use]
     pub fn dev_sync_security_category(&self) -> Option<crate::dev_sync::SecurityCategory> {

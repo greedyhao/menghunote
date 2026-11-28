@@ -24,9 +24,13 @@ use menghunote_sync::dev_local::{
     PUBLISHED_BASELINE_META,
 };
 use menghunote_sync::engine::{IntegrateConfig, RELAY_CURSOR_META};
+use menghunote_sync::http_transport::DEFAULT_TRANSPORT_TIMEOUTS;
 use menghunote_sync::random::OsRandom;
 use menghunote_sync::recovery::RecoverySeed;
+use menghunote_sync::relay::RelayClient;
+use menghunote_sync::relay_context::RelayContext;
 use menghunote_sync::SyncError;
+use sha2::Digest;
 use tempfile::{Builder as TempDirBuilder, TempDir};
 
 /// 在 `target/tmp` 下建一个独立测试根目录（**不用** `%TEMP%`）。
@@ -1175,6 +1179,38 @@ fn stale_authorization_keeps_inbox_and_retry_delivers_without_data_loss() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn multipart_asset_download_uses_parallel_prefetch_and_stays_byte_exact() {
+    let fixture = establish("asset-multipart-prefetch");
+    let note_id = note_id_for_body(&fixture.a.vault, &fixture.note.doc_id);
+    // 大于单片上限 → 至少 3 片，走并发预取路径（workers = min(4, part_count)）。
+    let data = vec![0x5Au8; 9 * 1024 * 1024];
+    let hash = insert_referenced_asset(&fixture.a.vault, &note_id, &data);
+
+    DevLocal::sync_once(
+        fixture.relay.base_url(),
+        &fixture.a.vault,
+        &fixture.a.identity,
+    )
+    .expect("A 上传多片资产失败");
+    DevLocal::sync_once(
+        fixture.relay.base_url(),
+        &fixture.b.vault,
+        &fixture.b.identity,
+    )
+    .expect("B 下载多片资产失败");
+
+    let downloaded = asset_bytes(&fixture.b.vault, hash)
+        .expect("读 B 资产失败")
+        .expect("B 必须有资产字节");
+    assert_eq!(downloaded.len(), data.len());
+    assert_eq!(
+        <[u8; 32]>::from(sha2::Sha256::digest(&downloaded)),
+        hash,
+        "并发预取必须逐字节一致"
+    );
+}
+
+#[test]
 fn ordinary_sync_uploads_new_asset_and_peer_gets_bytes_without_publish() {
     let fixture = establish("asset-ordinary-sync");
     let note_id = note_id_for_body(&fixture.a.vault, &fixture.note.doc_id);
@@ -1275,5 +1311,118 @@ fn two_phase_prepare_uploads_incremental_asset_and_peer_gets_bytes() {
     assert_eq!(
         asset_bytes(&fixture.b.vault, hash).expect("读 B 资产"),
         Some(data.to_vec())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6b) ADR 0028：设备名控制链记录（发布 → replay → 成员视图）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn renamed_device_name_is_visible_on_the_other_device() {
+    let relay = DevRelay::start().expect("起进程内 dev relay 失败");
+    let dir = temp_root("rename-two-devices");
+    let a_path = dir.path().join("a").join("vault.sqlite3");
+    let a = DevLocal::create(relay.base_url(), relay.setup_secret(), &a_path, "A 实例")
+        .expect("A create 失败");
+    DevLocal::publish_initial_pair_with_identity(relay.base_url(), &a.vault, &a.identity)
+        .expect("A 发布初始基线");
+    let b_path = dir.path().join("b").join("vault.sqlite3");
+    let b = DevLocal::join(relay.base_url(), &a.vault_id, &a.recovery_code, &b_path)
+        .expect("B join 失败");
+
+    // 写入前：控制链格式 1（只有基础 rotation/epoch 记录）。
+    let ctx = RelayContext::local_dev(relay.base_url(), DEFAULT_TRANSPORT_TIMEOUTS)
+        .expect("local_dev context");
+    {
+        let mut client = ctx
+            .open(&a.vault, &a.identity)
+            .expect("open client")
+            .into_client();
+        client.state().expect("read state");
+        assert_eq!(client.control_format(), 1, "写入 profile 前必须是格式 1");
+    }
+
+    // 管理设备 A 给 B 改名；B 端必须通过控制链 replay 看到同一个名字。
+    let renamed = DevLocal::rename_device(
+        relay.base_url(),
+        &a.vault,
+        &a.identity,
+        b.identity.device_id,
+        "B 的笔记本".to_owned(),
+        1_700_000_000_100,
+    )
+    .expect("A 给 B 改名必须成功");
+    assert!(
+        renamed
+            .members
+            .iter()
+            .any(|member| member.device_id == b.identity.device_id
+                && member.display_name.as_deref() == Some("B 的笔记本")),
+        "A 端成员视图必须立即看到 B 的新名字"
+    );
+
+    // 写入后：格式 2（relay `/state` 字段 16）。
+    {
+        let mut client = ctx
+            .open(&a.vault, &a.identity)
+            .expect("open client")
+            .into_client();
+        client.state().expect("read state");
+        assert_eq!(client.control_format(), 2, "写入 profile 后必须是格式 2");
+    }
+
+    let members =
+        DevLocal::members(relay.base_url(), &b.vault, &b.identity).expect("B 重新拉控制链必须成功");
+    let target = members
+        .iter()
+        .find(|member| member.device_id == b.identity.device_id)
+        .expect("B 的成员视图必须包含自己");
+    assert_eq!(
+        target.display_name.as_deref(),
+        Some("B 的笔记本"),
+        "另一台设备必须通过控制链看到名字"
+    );
+}
+
+#[test]
+fn rename_device_publishes_profile_and_members_expose_the_name() {
+    let relay = DevRelay::start().expect("起进程内 dev relay 失败");
+    let dir = temp_root("rename-profile");
+    let a_path = dir.path().join("a").join("vault.sqlite3");
+    let a = DevLocal::create(relay.base_url(), relay.setup_secret(), &a_path, "A 实例")
+        .expect("A create 失败");
+    let target = a.identity.device_id;
+    let updated_at = 1_700_000_000_000u64;
+    let renamed = DevLocal::rename_device(
+        relay.base_url(),
+        &a.vault,
+        &a.identity,
+        target,
+        "我的笔记本".to_owned(),
+        updated_at,
+    )
+    .expect("设备名发布必须成功");
+    assert!(renamed.control_rev >= 2, "必须追加一条控制记录");
+    let member = renamed
+        .members
+        .iter()
+        .find(|member| member.device_id == target)
+        .expect("成员视图必须包含本机");
+    assert_eq!(member.display_name.as_deref(), Some("我的笔记本"));
+
+    // 同设备旧 updated_at 必须被 relay 拒绝（单调校验；不是静默成功）。
+    let error = DevLocal::rename_device(
+        relay.base_url(),
+        &a.vault,
+        &a.identity,
+        target,
+        "旧名字".to_owned(),
+        updated_at,
+    )
+    .expect_err("回退时间戳必须拒绝");
+    assert!(
+        matches!(&error, SyncError::RelayApi { code, .. } if code == "CAS_CONFLICT"),
+        "旧 updated_at 必须映射为 CAS 冲突，实际：{error:?}"
     );
 }

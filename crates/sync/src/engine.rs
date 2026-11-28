@@ -2323,12 +2323,17 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             return Err(SyncError::Object("ObjectCommit 与日志事件不一致"));
         }
 
-        let mut raw_parts = Vec::with_capacity(commit.part_count as usize);
+        let raw_parts = crate::prefetch::fetch_parts(
+            &mut *self.client,
+            &object_id,
+            commit.part_count,
+            ObjectType::Update,
+        )?;
         let mut envelopes = Vec::with_capacity(commit.part_count as usize);
-        for part_no in 0..commit.part_count {
-            let bytes = self.client.part(&object_id, part_no)?;
+        for (position, bytes) in raw_parts.iter().enumerate() {
+            let part_no = u32::try_from(position).map_err(|_| SyncError::Object("分片下标溢出"))?;
             let envelope =
-                Envelope::decode(&bytes).map_err(|_| SyncError::Object("信封解码失败"))?;
+                Envelope::decode(bytes).map_err(|_| SyncError::Object("信封解码失败"))?;
             let header = &envelope.header;
             if header.object_type != ObjectType::Update
                 || header.vault_id != self.vault_id
@@ -2342,7 +2347,6 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
             {
                 return Err(SyncError::Object("信封 header 与 ObjectCommit 不一致"));
             }
-            raw_parts.push(bytes);
             envelopes.push(envelope);
         }
 

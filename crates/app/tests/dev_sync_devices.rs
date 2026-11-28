@@ -122,6 +122,7 @@ fn member(device_id: DeviceId, status: MemberStatus, fingerprint: Option<&str>) 
         sign_pk: [0x11; 32],
         hpke_pk: [0x22; 32],
         issued_manager_rev: (status == MemberStatus::Active).then_some(1),
+        display_name: None,
     }
 }
 

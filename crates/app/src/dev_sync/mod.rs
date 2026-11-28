@@ -84,6 +84,7 @@ pub mod service;
 pub mod setup;
 pub mod state;
 pub mod sync_once;
+pub mod vault_size;
 
 pub use autosync::{
     classify_failure, classify_sync_error, durable_backlog, hhmm_local, AutoSync, AutoSyncConfig,
@@ -128,6 +129,7 @@ pub use sync_once::{
     release_gate_allowed, ActiveSyncOnce, GatedTask, RotateRequest, SyncOnceReport, SyncOnceStage,
     SyncOnceTarget, SYNC_PUMP_INTERVAL,
 };
+pub use vault_size::{format_bytes, VaultSizeReport};
 
 /// Create 写进本机 meta 的实例标签（非 wire，仅本机展示；Join 不导入）。
 ///

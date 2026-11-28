@@ -168,6 +168,21 @@ impl SignatureHook for Ed25519Hook {
                 verify_raw(check, &input)
             }
 
+            Expectation::DeviceProfile {
+                instance_id,
+                profile,
+            } => {
+                if profile.vault_id != *check.vault_id {
+                    return Err(reject());
+                }
+                // endpoint 已把 `profile.encode()` 交给 check.message；这里独立重算签名输入，
+                // 不复用客户端提供的字节，避免"签了 A、存了 B"。
+                let input =
+                    proto::device_profile_signing_input(instance_id, check.vault_id, profile)
+                        .map_err(|_| reject())?;
+                verify_raw(check, &input)
+            }
+
             Expectation::Management {
                 method_tag,
                 path,

@@ -591,6 +591,7 @@ impl SyncRunner for DevLocalRunner {
             }
             Command::ListDevices => self.list_devices(events),
             Command::RevokeDevice { target } => self.revoke_device(target, events),
+            Command::RenameDevice { target, name } => self.rename_device(target, name, events),
             // 邀请（ADR 0014 S1）：只生成链接 / 批准 pending 设备；都不 integrate。
             Command::CreateInvite => self.create_invite(events),
             Command::ApproveDevice { device } => self.approve_device(device, events),
@@ -856,6 +857,63 @@ impl DevLocalRunner {
             self_device,
             can_manage,
             published_baseline,
+        });
+        Ok(OpOutcome::new(summary))
+    }
+
+    /// 修改设备展示名（ADR 0028；管理签名 + 控制链 `device.profile`）。
+    ///
+    /// 守卫：必须有管理密钥、名字 trim 后 1..=64 个可见字符；成功后重新拉成员视图。
+    fn rename_device(
+        &mut self,
+        target: DeviceId,
+        name: String,
+        events: &mut dyn FnMut(Event),
+    ) -> Result<OpOutcome, String> {
+        events(Event::Progress {
+            op_id: OpId::UNASSIGNED,
+            phase: Phase::Preparing,
+            detail: "读取持久身份并打开本地库".to_owned(),
+        });
+        let vault = self.open_vault()?;
+        let context = self.relay_context()?;
+        let identity = self.load_identity()?;
+        if identity.manager_seed.is_none() {
+            return Err(
+                "修改设备名被拒绝：本机没有管理密钥（Join 设备）；请用 Create 设备或最新恢复码"
+                    .to_owned(),
+            );
+        }
+        let name = name.trim().to_owned();
+        let chars = name.chars().count();
+        if chars == 0 || chars > 64 || name.chars().any(char::is_control) {
+            return Err("设备名必须为 1..=64 个可见字符（不能含换行/控制字符）".to_owned());
+        }
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |duration| {
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+            })
+            .max(1);
+        events(Event::Progress {
+            op_id: OpId::UNASSIGNED,
+            phase: Phase::Transport,
+            detail: format!("发布设备名（目标 {}）", short_device_id(&target)),
+        });
+        let renamed =
+            DevLocal::rename_device(&context, &vault, identity, target, name.clone(), updated_at)
+                .map_err(|error| format!("修改设备名失败：{error}"))?;
+        let summary = format!(
+            "已把 {} 改名为「{}」（control_rev {}）",
+            short_device_id(&target),
+            name,
+            renamed.control_rev
+        );
+        events(Event::DevicesListed {
+            members: renamed.members,
+            self_device: identity.device_id,
+            can_manage: true,
+            published_baseline: read_published_baseline(&vault),
         });
         Ok(OpOutcome::new(summary))
     }

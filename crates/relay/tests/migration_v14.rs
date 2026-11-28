@@ -241,15 +241,15 @@ fn v13_database_migrates_to_v14_additively_preserving_every_fact() {
     let snapshot = seeded_vault("migration-v14-full");
     assert_eq!(
         schema::SCHEMA_VERSION,
-        14,
-        "本切片必须使用 schema 14（13 已被 web admin 的 vault_registry 占用）"
+        15,
+        "当前最新 schema（13→14→15；本测试关注 13→14 的纯新增事实）"
     );
 
     // 改回 13 形状后重新打开：必须升级且只**新增**收件箱对象。
     strip_to_v13_shape(&snapshot.path);
     let db = open_db(&snapshot.path).expect("open triggers 13 -> 14");
     db.read_instance(|conn| {
-        assert_eq!(version(conn).as_deref(), Some("14"), "必须升到 schema 14");
+        assert_eq!(version(conn).as_deref(), Some("15"), "必须升到 schema 14");
         assert_preserved(conn, &snapshot);
         assert_approval_shape(conn);
         Ok(())
@@ -273,7 +273,7 @@ fn v13_database_migrates_to_v14_additively_preserving_every_fact() {
     };
     let db = open_db(&snapshot.path).expect("reopen is idempotent");
     db.read_instance(|conn| {
-        assert_eq!(version(conn).as_deref(), Some("14"));
+        assert_eq!(version(conn).as_deref(), Some("15"));
         assert_eq!(non_approval_schema(conn), snapshot_after);
         assert_approval_shape(conn);
         Ok(())
@@ -313,7 +313,7 @@ fn interrupted_migration_rolls_back_and_retry_succeeds() {
 
     // 重试（正常路径）成功。
     schema::apply(&mut conn).expect("retry succeeds");
-    assert_eq!(version(&conn).as_deref(), Some("14"));
+    assert_eq!(version(&conn).as_deref(), Some("15"));
     assert_approval_shape(&conn);
     assert_preserved(&conn, &snapshot);
     drop(conn);
@@ -335,7 +335,7 @@ fn missing_metadata_is_inferred_from_shape_and_never_guesses() {
     db.read_instance(|conn| {
         assert_eq!(
             version(conn).as_deref(),
-            Some("14"),
+            Some("15"),
             "14 形状必须写回版本且不再迁移"
         );
         assert_eq!(non_approval_schema(conn), snapshot.schema);
@@ -357,7 +357,7 @@ fn missing_metadata_is_inferred_from_shape_and_never_guesses() {
     }
     let db = open_db(&snapshot.path).expect("13 shape must upgrade");
     db.read_instance(|conn| {
-        assert_eq!(version(conn).as_deref(), Some("14"));
+        assert_eq!(version(conn).as_deref(), Some("15"));
         assert_approval_shape(conn);
         assert_preserved(conn, &snapshot);
         Ok(())
@@ -392,10 +392,10 @@ fn newer_schema_is_rejected_without_touching_data() {
     let snapshot = seeded_vault("migration-v14-newer");
     {
         let conn = Connection::open(&snapshot.path).expect("open raw");
-        // 15 > 当前 14：与"13 的旧 binary 看到 14"走**同一条**版本门禁。
+        // 16 > 当前 15：与"旧 binary 看到更高版本"走**同一条**版本门禁。
         conn.execute(
             "UPDATE relay_meta SET value = ?1 WHERE key = 'schema_version'",
-            [b"15".as_slice()],
+            [b"16".as_slice()],
         )
         .expect("bump");
     }
@@ -406,7 +406,7 @@ fn newer_schema_is_rejected_without_touching_data() {
     );
     // 拒绝时不得改写版本/数据（等运维恢复快照）。
     let conn = Connection::open(&snapshot.path).expect("open raw");
-    assert_eq!(version(&conn).as_deref(), Some("15"));
+    assert_eq!(version(&conn).as_deref(), Some("16"));
     assert_eq!(non_approval_schema(&conn), snapshot.schema);
     assert_approval_shape(&conn);
     drop(conn);

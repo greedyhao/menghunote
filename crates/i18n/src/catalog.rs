@@ -161,6 +161,32 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.public.title",
         "公开信息（可复制；不要分享 setup secret、恢复码或主密钥）",
     ),
+    ("settings.sync_log.open", "同步日志…"),
+    ("settings.sync_log.title", "同步日志"),
+    (
+        "settings.sync_log.hint",
+        "最近 256 条（当前进程，已脱敏）；同步失败时也会自动打印到 stderr",
+    ),
+    (
+        "settings.sync_log.empty",
+        "暂无日志：先同步一次，或等本轮同步开始后再打开",
+    ),
+    ("settings.sync_log.level_all", "全部"),
+    ("settings.sync_log.level_info", "信息"),
+    ("settings.sync_log.level_warn", "警告"),
+    ("settings.sync_log.level_error", "错误"),
+    ("settings.sync_log.refresh", "刷新"),
+    ("settings.sync_log.copy", "复制全部"),
+    ("settings.sync_log.copied", "已复制"),
+    ("settings.sync_log.close", "关闭"),
+    (
+        "settings.vault_size.line",
+        "仓库大小：主库 {db}（WAL {wal}）· 资产 {assets} · 待同步 {outbox} · 待应用 {inbox}",
+    ),
+    (
+        "settings.vault_size.unavailable",
+        "仓库大小暂不可用：打开实例后重试",
+    ),
     (
         "settings.relay.auto_mode",
         "relay 模式：按地址自动识别（https:// → remote_tls；http:// loopback → local_dev，仅 dev-sync 构建）；不再手动选择模式。",
@@ -688,6 +714,32 @@ pub const EN: &[(&str, &str)] = &[
         "settings.public.title",
         "Public information (copyable; never share setup secrets, recovery codes or the master key)",
     ),
+    ("settings.sync_log.open", "Sync log…"),
+    ("settings.sync_log.title", "Sync log"),
+    (
+        "settings.sync_log.hint",
+        "Last 256 entries (this process, redacted); failures also print to stderr",
+    ),
+    (
+        "settings.sync_log.empty",
+        "No log yet: sync once, or open again after this round starts",
+    ),
+    ("settings.sync_log.level_all", "All"),
+    ("settings.sync_log.level_info", "Info"),
+    ("settings.sync_log.level_warn", "Warn"),
+    ("settings.sync_log.level_error", "Error"),
+    ("settings.sync_log.refresh", "Refresh"),
+    ("settings.sync_log.copy", "Copy all"),
+    ("settings.sync_log.copied", "Copied"),
+    ("settings.sync_log.close", "Close"),
+    (
+        "settings.vault_size.line",
+        "Vault size: DB {db} (WAL {wal}) · assets {assets} · pending {outbox} · ready {inbox}",
+    ),
+    (
+        "settings.vault_size.unavailable",
+        "Vault size unavailable: open an instance and retry",
+    ),
     (
         "settings.relay.auto_mode",
         "Relay mode: inferred from the address (https:// -> remote_tls; http:// loopback -> local_dev, dev-sync builds only); no manual mode selection.",
@@ -1195,9 +1247,10 @@ mod tests {
     /// 占位符必须成对、只允许已知名字（防止模板拼写错误静默留在 UI 上）。
     #[test]
     fn placeholders_are_balanced_and_known() {
-        const ALLOWED: [&str; 16] = [
+        const ALLOWED: [&str; 21] = [
             "count", "mode", "theme", "language", "status", "role", "id", "path", "folder", "name",
-            "title", "example", "reason", "format", "build", "version",
+            "title", "example", "reason", "format", "build", "version", "db", "wal", "assets",
+            "outbox", "inbox",
         ];
         for locale in Locale::ALL {
             for (key, text) in entries(locale) {

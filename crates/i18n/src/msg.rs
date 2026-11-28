@@ -138,6 +138,22 @@ define_messages! {
         VAULT_ID = "settings.vault_id";
         DEVICE_ID = "settings.device_id";
         VAULT_PATH = "settings.vault_path";
+        // 同步日志覆盖层（进程内最近 256 条诊断轨迹；打开/筛选/复制）。
+        SYNC_LOG_OPEN = "settings.sync_log.open";
+        SYNC_LOG_TITLE = "settings.sync_log.title";
+        SYNC_LOG_HINT = "settings.sync_log.hint";
+        SYNC_LOG_EMPTY = "settings.sync_log.empty";
+        SYNC_LOG_LEVEL_ALL = "settings.sync_log.level_all";
+        SYNC_LOG_LEVEL_INFO = "settings.sync_log.level_info";
+        SYNC_LOG_LEVEL_WARN = "settings.sync_log.level_warn";
+        SYNC_LOG_LEVEL_ERROR = "settings.sync_log.level_error";
+        SYNC_LOG_REFRESH = "settings.sync_log.refresh";
+        SYNC_LOG_COPY = "settings.sync_log.copy";
+        SYNC_LOG_COPIED = "settings.sync_log.copied";
+        SYNC_LOG_CLOSE = "settings.sync_log.close";
+        // 仓库大小（只读统计；数字/单位动态，不翻译）。
+        VAULT_SIZE_LINE = "settings.vault_size.line";
+        VAULT_SIZE_UNAVAILABLE = "settings.vault_size.unavailable";
     }
 
     sidebar {

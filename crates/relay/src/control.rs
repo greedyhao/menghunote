@@ -43,6 +43,8 @@ pub enum ControlKind {
     EpochActivated,
     RotationRestarted,
     RotationRevokedMore,
+    /// 设备展示名（ADR 0028；专用管理签名域，body=DeviceProfileV1）。
+    DeviceProfile,
 }
 
 impl ControlKind {
@@ -53,6 +55,7 @@ impl ControlKind {
             Self::EpochActivated => "epoch.activated",
             Self::RotationRestarted => "rotation.restarted",
             Self::RotationRevokedMore => "rotation.revoked-more",
+            Self::DeviceProfile => "device.profile",
         }
     }
 
@@ -63,6 +66,7 @@ impl ControlKind {
             "epoch.activated" => Some(Self::EpochActivated),
             "rotation.restarted" => Some(Self::RotationRestarted),
             "rotation.revoked-more" => Some(Self::RotationRevokedMore),
+            "device.profile" => Some(Self::DeviceProfile),
             _ => None,
         }
     }

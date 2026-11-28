@@ -84,6 +84,11 @@ pub enum ControlKind {
     EpochActivated,
     RotationRestarted,
     RevocationsAdded,
+    /// 设备展示名（管理密钥签名；relay 存明文并在管理面展示）。
+    ///
+    /// 见 ADR 0028：body 是 `DeviceProfileV1`，签名域 `MN/v1/device-profile\0`
+    /// （`instance || vault || CDE(profile)`），不复用 rotation 的 path/body_digest。
+    DeviceProfile,
 }
 
 impl ControlKind {
@@ -95,6 +100,7 @@ impl ControlKind {
             Self::EpochActivated => "epoch.activated",
             Self::RotationRestarted => "rotation.restarted",
             Self::RevocationsAdded => "rotation.revoked-more",
+            Self::DeviceProfile => "device.profile",
         }
     }
 
@@ -105,6 +111,7 @@ impl ControlKind {
             "epoch.activated" => Ok(Self::EpochActivated),
             "rotation.restarted" => Ok(Self::RotationRestarted),
             "rotation.revoked-more" => Ok(Self::RevocationsAdded),
+            "device.profile" => Ok(Self::DeviceProfile),
             _ => Err(ProtoError::Invalid(format!("未知控制记录 kind {value}"))),
         }
     }
@@ -187,6 +194,11 @@ impl SignedControlRecord {
             ControlKind::RotationBegin => {
                 return Err(ProtoError::Invalid(
                     "rotation.begin 不应带 typed event".to_owned(),
+                ));
+            }
+            ControlKind::DeviceProfile => {
+                return Err(ProtoError::Invalid(
+                    "device.profile 不应带 typed event".to_owned(),
                 ));
             }
         };

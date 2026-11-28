@@ -125,7 +125,7 @@ use gpui::{
 };
 
 use crate::editor::theme;
-use crate::onboarding::input::FormInput;
+use crate::onboarding::input::{FormInput, FormInputEvent};
 
 use menghunote_sync::http_relay::{MemberStatus, MemberView};
 use menghunote_sync::DeviceId;
@@ -346,6 +346,12 @@ pub struct DevSyncPanel {
     /// 当前邀请链接是否已复制过：复制成功后邀请块折叠为「已复制；关闭面板即失效」，
     /// 不再展示链接/复制按钮（再生成走「邀请设备…」）。
     invite_copied: bool,
+    /// 正在改名的设备（`None` = 没有编辑行）；输入框内容在 `rename_input`。
+    renaming: Option<DeviceId>,
+    /// 设备名输入（公开字段，不遮罩；1..=64 字符）。
+    rename_input: Entity<FormInput>,
+    /// 输入框 Enter 提交（随面板一起释放）。
+    _rename_sub: gpui::Subscription,
 }
 
 impl DevSyncPanel {
@@ -368,6 +374,19 @@ impl DevSyncPanel {
                 .selector("dev-sync-rotate-recovery")
                 .click_to_focus()
         });
+        let rename_input = cx.new(|cx| {
+            FormInput::new("设备名（1–64 个字符）", false, cx)
+                .selector("dev-sync-rename-input")
+                .click_to_focus()
+        });
+        let rename_sub = cx.subscribe(
+            &rename_input,
+            |panel, _input, event: &FormInputEvent, cx| {
+                if matches!(event, FormInputEvent::Submit) {
+                    panel.submit_rename(cx);
+                }
+            },
+        );
         let panel = Self {
             service,
             relay,
@@ -390,6 +409,9 @@ impl DevSyncPanel {
             // 面板打开即读一次设备列表（ADR 0010 切片 2a-2）：由 40 ms 泵在空闲时派发。
             refresh_pending: true,
             invite_copied: false,
+            renaming: None,
+            rename_input,
+            _rename_sub: rename_sub,
         };
         panel.spawn_pump(cx);
         panel
@@ -951,6 +973,15 @@ impl DevSyncPanel {
                         .flex_row()
                         .gap_1()
                         .items_center()
+                        .when_some(member.display_name.clone(), |row, name| {
+                            row.child(
+                                div()
+                                    .debug_selector(move || format!("dev-sync-member-{index}-name"))
+                                    .text_size(px(11.0))
+                                    .text_color(theme::text_color())
+                                    .child(SharedString::from(name)),
+                            )
+                        })
                         .child(
                             div()
                                 .debug_selector(move || format!("dev-sync-member-{index}-status"))
@@ -996,7 +1027,65 @@ impl DevSyncPanel {
                     move |panel, cx| panel.request_revoke(target, cx),
                 ));
             }
+            // 改名：Active 设备（含本机）且本机有管理密钥；名字是公开元数据。
+            if member.status == MemberStatus::Active && can_manage {
+                let target = member.device_id;
+                let dimmed = busy || self.snapshot.state.is_busy();
+                row = row.child(self.action_button(
+                    format!("dev-sync-rename-{index}"),
+                    "改名…",
+                    false,
+                    dimmed,
+                    cx,
+                    move |panel, cx| panel.request_rename(target, cx),
+                ));
+            }
             list = list.child(row);
+        }
+
+        // 改名编辑行：输入框 + 保存/取消（Enter 由输入框 Submit 事件提交）。
+        if let Some(target) = self.renaming {
+            let dimmed = busy || self.snapshot.state.is_busy();
+            list = list.child(
+                div()
+                    .debug_selector(|| "dev-sync-rename-row".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(format!(
+                                "修改 {} 的名字（1–64 字符；公开元数据，不要填秘密）",
+                                short_device_id(&target)
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(self.rename_input.clone()))
+                            .child(self.action_button(
+                                "dev-sync-rename-save",
+                                "保存",
+                                true,
+                                dimmed,
+                                cx,
+                                |panel, cx| panel.submit_rename(cx),
+                            ))
+                            .child(self.action_button(
+                                "dev-sync-rename-cancel",
+                                "取消",
+                                false,
+                                false,
+                                cx,
+                                |panel, cx| panel.cancel_rename(cx),
+                            )),
+                    ),
+            );
         }
 
         // 二次确认区：显示目标短 id + 同一段固定警告；确认后才真正发命令。
@@ -1449,6 +1538,53 @@ impl DevSyncPanel {
                     cx.stop_propagation();
                 }),
             )
+    }
+
+    /// 点击「改名…」：展开编辑行并清空输入（管理设备才可见）。
+    fn request_rename(&mut self, target: DeviceId, cx: &mut Context<Self>) {
+        if !self.snapshot.can_manage_devices {
+            self.notice = Some(
+                "本机没有管理密钥（Join 设备）：无法修改设备名；请用 Create 设备或最新恢复码"
+                    .to_owned(),
+            );
+            return;
+        }
+        self.renaming = Some(target);
+        self.rename_input.update(cx, |input, _| input.clear());
+        self.notice = Some(format!(
+            "正在修改 {} 的名字（1–64 字符）",
+            short_device_id(&target)
+        ));
+        cx.notify();
+    }
+
+    /// 取消改名（不写库、不发命令）。
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.rename_input.update(cx, |input, _| input.clear());
+        cx.notify();
+    }
+
+    /// 提交改名：本地校验（trim/1..=64/无控制字符）后发命令。
+    fn submit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.renaming else {
+            return;
+        };
+        let name = self.rename_input.read(cx).text().trim().to_owned();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            self.notice = Some("设备名必须为 1..=64 个可见字符（不能含换行/控制字符）".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.snapshot.in_flight.is_some() || self.host_busy {
+            self.notice = Some("修改设备名：已有操作在途（单操作串行），等空闲再试".to_owned());
+            cx.notify();
+            return;
+        }
+        self.send(Command::RenameDevice { target, name }, cx);
+        self.renaming = None;
+        self.rename_input.update(cx, |input, _| input.clear());
+        cx.notify();
     }
 
     /// 点击「移除」：只在有管理密钥时进入二次确认（否则给明确原因）。

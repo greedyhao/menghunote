@@ -71,6 +71,7 @@ pub mod join;
 pub mod layout;
 pub mod lock;
 pub mod settings;
+pub(crate) mod sync_log;
 
 pub use app_root::{
     AppRoot, AppRootOptions, FormCreateMode, RootStateLabel, DEFAULT_OPERATION_BUDGET,

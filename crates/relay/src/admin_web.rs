@@ -1670,6 +1670,33 @@ fn detail_page_body(web: &AdminWeb, detail: &VaultDetail, session: &ActiveSessio
     ));
     body.push_str("</table>");
 
+    // ADR 0028：设备名来自控制链 `device.profile`（管理签名），relay 只读展示。
+    body.push_str("<h2>设备</h2>");
+    if detail.devices.is_empty() {
+        body.push_str("<p class=\"muted\">暂无设备</p>");
+    } else {
+        body.push_str(
+            "<table>\n<tr><th>名字</th><th>状态</th><th>设备 id（短）</th>\
+             <th>名字更新时间</th></tr>\n",
+        );
+        for device in &detail.devices {
+            let short: String = hex_lower(&device.device_id).chars().take(8).collect();
+            let name = device.display_name.as_deref().unwrap_or("—");
+            let updated = match device.profile_updated_at {
+                Some(ms) => format_utc(ms / 1000),
+                None => "—".to_owned(),
+            };
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>\n",
+                escape_html(name),
+                escape_html(&device.status),
+                escape_html(&short),
+                escape_html(&updated),
+            ));
+        }
+        body.push_str("</table>");
+    }
+
     body.push_str("<h2>用量</h2><table>");
     body.push_str(&detail_row(
         "普通配额已用（字节）",

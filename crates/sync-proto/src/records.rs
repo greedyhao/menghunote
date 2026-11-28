@@ -1022,6 +1022,90 @@ impl DeviceCertV1 {
     }
 }
 
+/// 设备展示名（V1 控制链 `device.profile` 记录；管理密钥签名）。
+///
+/// 公开元数据：relay 需要读明文才能在管理面区分设备；**不得**写入 token/恢复码/
+/// 密钥等秘密。`updated_at` 是 Unix 毫秒，同一设备必须严格递增（relay 拒绝 <=）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceProfileV1 {
+    pub version: u16,
+    pub vault_id: VaultId,
+    pub device_id: DeviceId,
+    pub name: String,
+    pub updated_at: u64,
+}
+
+impl DeviceProfileV1 {
+    /// 当前 wire 版本。
+    pub const VERSION: u16 = 1;
+    /// 名字最大字符数（Unicode scalar）。
+    pub const MAX_NAME_CHARS: usize = 64;
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        encode(&self.to_cde()?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let fields = into_record_fields(decode(bytes)?, 5)?;
+        let value = Self {
+            version: expect_u16(fields[0].clone(), "DeviceProfileV1.version")?,
+            vault_id: expect_bytes_n::<16>(fields[1].clone(), "DeviceProfileV1.vault_id")?,
+            device_id: expect_bytes_n::<16>(fields[2].clone(), "DeviceProfileV1.device_id")?,
+            name: expect_text(fields[3].clone(), "DeviceProfileV1.name")?,
+            updated_at: expect_uint(fields[4].clone(), "DeviceProfileV1.updated_at")?,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn to_cde(&self) -> Result<CdeValue, ProtoError> {
+        self.validate()?;
+        Ok(CdeValue::Map(vec![
+            (0, CdeValue::UInt(u64::from(self.version))),
+            (1, CdeValue::Bytes(self.vault_id.to_vec())),
+            (2, CdeValue::Bytes(self.device_id.to_vec())),
+            (3, CdeValue::Text(self.name.clone())),
+            (4, CdeValue::UInt(self.updated_at)),
+        ]))
+    }
+
+    /// 名字约束（trim 后 1..=64 个字符、无控制字符；`updated_at` 非 0）。
+    ///
+    /// 调用方必须先 trim 再签名：这里拒绝"带首尾空白"的名字，避免两端对同一份
+    /// 记录显示不同名字。
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.version != Self::VERSION {
+            return Err(ProtoError::Invalid(format!(
+                "DeviceProfileV1.version 必须为 {}",
+                Self::VERSION
+            )));
+        }
+        if self.updated_at == 0 {
+            return Err(ProtoError::Invalid(
+                "DeviceProfileV1.updated_at 必须 >0".to_owned(),
+            ));
+        }
+        if self.name.trim() != self.name {
+            return Err(ProtoError::Invalid(
+                "DeviceProfileV1.name 不能带首尾空白（签名前先 trim）".to_owned(),
+            ));
+        }
+        let chars = self.name.chars().count();
+        if chars == 0 || chars > Self::MAX_NAME_CHARS {
+            return Err(ProtoError::Invalid(format!(
+                "DeviceProfileV1.name 长度必须为 1..={} 个字符",
+                Self::MAX_NAME_CHARS
+            )));
+        }
+        if self.name.chars().any(char::is_control) {
+            return Err(ProtoError::Invalid(
+                "DeviceProfileV1.name 不能包含控制字符".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 鉴权 challenge。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Challenge {

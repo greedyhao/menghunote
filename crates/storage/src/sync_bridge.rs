@@ -1183,6 +1183,37 @@ pub fn count_inbox_ready(vault: &Vault) -> Result<u64, StorageError> {
         })
 }
 
+/// 资产原始字节总量（`assets.byte_len` 可空：历史占位/损坏行按 0 计）。
+///
+/// 只统计本地 `assets` 表里的原始字节，不含 SQLite 页开销/索引；给设置页
+/// 「仓库大小」展示用，不做配额判断。
+pub fn asset_bytes_total(vault: &Vault) -> Result<u64, StorageError> {
+    let rows = vault.query("SELECT COALESCE(SUM(byte_len), 0) FROM assets", &[])?;
+    rows.first()
+        .map(|row| u64_of(row, 0, "assets.sum(byte_len)"))
+        .transpose()?
+        .ok_or_else(|| StorageError::Corrupt {
+            context: "assets 字节统计缺失".to_owned(),
+        })
+}
+
+/// 未 ACK 的 outbox 行数（`pending`/`encrypted`/`sent`；`acked` 不计）。
+///
+/// 这是「待同步」的近似值：`sent` 已上传但还没拿到 durable ACK，同样算未完成。
+pub fn count_outbox_pending(vault: &Vault) -> Result<u64, StorageError> {
+    let rows = vault.query(
+        "SELECT COUNT(*) FROM sync_outbox \
+         WHERE state IN ('pending','encrypted','sent')",
+        &[],
+    )?;
+    rows.first()
+        .map(|row| u64_of(row, 0, "sync_outbox.count"))
+        .transpose()?
+        .ok_or_else(|| StorageError::Corrupt {
+            context: "sync_outbox 计数缺失".to_owned(),
+        })
+}
+
 /// 带调用方依赖判断的 ready 选择器；不满足的项保持 durable verified。
 ///
 /// 底层走 [`take_inbox_ready`]，因此同样只选择当前 `sync.log_id` 的行。

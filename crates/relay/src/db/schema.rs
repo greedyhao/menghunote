@@ -79,7 +79,7 @@ use crate::time::{Clock, SystemClock};
 /// 13 → 14：ADR 0016 §收件箱 B 的 relay 审批收件箱（`approval_jobs`/`approval_signatures`）。
 ///          **纯新增**两张租户表 + 索引，不改任何既有表/数据；收件箱只是协调记录，
 ///          不改控制链/门限，也不持有任何管理私钥。
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// relay_meta 中保存本实例 id 的键（cursor 的 `instance16`）。
 pub const META_INSTANCE_ID: &str = "instance_id";
@@ -237,6 +237,10 @@ pub fn apply_at(conn: &mut Connection, now: Option<i64>) -> Result<()> {
             13 => {
                 migrate_v13_to_v14(conn)?;
                 14
+            }
+            14 => {
+                migrate_v14_to_v15(conn)?;
+                15
             }
             _ => return Err(Error::Invariant("unsupported relay schema version")),
         };
@@ -1108,6 +1112,30 @@ pub fn migrate_v13_to_v14_with_fault(
     migrate_v13_to_v14_impl(conn, fault)
 }
 
+/// v14 → v15：设备展示名（ADR 0028）。
+///
+/// 纯新增两列（旧行 NULL）：`devices.display_name`、`devices.profile_updated_at`。
+/// 与既有迁移一致，只做 `ALTER TABLE ADD COLUMN`，不重建表、不改数据。
+fn migrate_v14_to_v15(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !column_exists(&tx, "devices", "display_name")? {
+        tx.execute("ALTER TABLE devices ADD COLUMN display_name TEXT", [])?;
+    }
+    if !column_exists(&tx, "devices", "profile_updated_at")? {
+        tx.execute(
+            "ALTER TABLE devices ADD COLUMN profile_updated_at INTEGER",
+            [],
+        )?;
+    }
+    verify_migration(&tx)?;
+    tx.execute(
+        "UPDATE relay_meta SET value = ?1 WHERE key = ?2",
+        ("15".as_bytes(), META_SCHEMA_VERSION),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_v13_to_v14_impl(conn: &mut Connection, fault: MigrationFaultV14) -> Result<()> {
     backup_before_v14(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1726,6 +1754,8 @@ const TENANT_TABLES: &[(&str, &str, &[&str])] = &[
   created_at            INTEGER NOT NULL,
   revoked_at            INTEGER,
   last_seen             INTEGER,
+  display_name          TEXT,
+  profile_updated_at    INTEGER CHECK(profile_updated_at IS NULL OR profile_updated_at >= 1),
   approval_control_rev  INTEGER CHECK(approval_control_rev IS NULL OR approval_control_rev >= 1),
   issued_authz_rev      INTEGER CHECK(issued_authz_rev IS NULL OR issued_authz_rev >= 0),
   PRIMARY KEY(vault_id, device_id),

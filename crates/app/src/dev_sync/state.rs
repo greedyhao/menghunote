@@ -129,6 +129,15 @@ pub enum Command {
         /// 目标设备 ID（公开标识；本机/非 Active 目标由 UI + worker 双重拒绝）。
         target: DeviceId,
     },
+    /// 修改设备展示名（ADR 0028；V1 控制链 `device.profile`，管理签名）。
+    ///
+    /// 名字是公开元数据；只有持有管理密钥的设备能发。`target` 可以是本机。
+    RenameDevice {
+        /// 目标设备 ID。
+        target: DeviceId,
+        /// 已 trim、1..=64 个字符的展示名。
+        name: String,
+    },
     /// 轮换密钥（ADR 0009 Phase 2 切片 6a）：新 epoch / 新根 / 全 active 设备 grant。
     ///
     /// **必须**带 [`HeldGate`] 派发（整段持闸，与旧 `SyncOnce` 相同）：轮换内部会先
@@ -184,6 +193,7 @@ impl Command {
             Self::PublishInitialPair => CommandKind::PublishInitialPair,
             Self::ListDevices => CommandKind::ListDevices,
             Self::RevokeDevice { .. } => CommandKind::RevokeDevice,
+            Self::RenameDevice { .. } => CommandKind::RenameDevice,
             Self::CreateInvite => CommandKind::CreateInvite,
             Self::ApproveDevice { .. } => CommandKind::ApproveDevice,
             Self::Rotate { .. } => CommandKind::Rotate,
@@ -248,6 +258,8 @@ pub enum CommandKind {
     ListDevices,
     /// 见 [`Command::RevokeDevice`]。
     RevokeDevice,
+    /// 见 [`Command::RenameDevice`]。
+    RenameDevice,
     /// 见 [`Command::CreateInvite`]。
     CreateInvite,
     /// 见 [`Command::ApproveDevice`]。
@@ -277,6 +289,7 @@ impl CommandKind {
             Self::PublishInitialPair => "PublishInitialPair",
             Self::ListDevices => "ListDevices",
             Self::RevokeDevice => "RevokeDevice",
+            Self::RenameDevice => "RenameDevice",
             Self::CreateInvite => "CreateInvite",
             Self::ApproveDevice => "ApproveDevice",
             Self::Rotate => "Rotate",
@@ -299,6 +312,7 @@ impl CommandKind {
             Self::PublishInitialPair => "发布初始基线",
             Self::ListDevices => "刷新设备",
             Self::RevokeDevice => "移除设备",
+            Self::RenameDevice => "修改设备名",
             Self::CreateInvite => "生成邀请",
             Self::ApproveDevice => "批准设备",
             Self::Rotate => "轮换",

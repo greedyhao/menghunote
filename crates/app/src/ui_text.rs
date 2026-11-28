@@ -434,6 +434,107 @@ pub fn settings_security_retry() -> String {
     t(msg::settings::SECURITY_RETRY)
 }
 
+/// 同步分类里的「同步日志…」入口（打开日志覆盖层）。
+#[must_use]
+pub fn settings_sync_log_open() -> String {
+    t(msg::settings::SYNC_LOG_OPEN)
+}
+
+/// 同步日志覆盖层标题。
+#[must_use]
+pub fn settings_sync_log_title() -> String {
+    t(msg::settings::SYNC_LOG_TITLE)
+}
+
+/// 同步日志覆盖层说明（进程内/脱敏/stderr）。
+#[must_use]
+pub fn settings_sync_log_hint() -> String {
+    t(msg::settings::SYNC_LOG_HINT)
+}
+
+/// 同步日志空态。
+#[must_use]
+pub fn settings_sync_log_empty() -> String {
+    t(msg::settings::SYNC_LOG_EMPTY)
+}
+
+/// 日志等级筛选：全部。
+#[must_use]
+pub fn settings_sync_log_level_all() -> String {
+    t(msg::settings::SYNC_LOG_LEVEL_ALL)
+}
+
+/// 日志等级筛选：信息。
+#[must_use]
+pub fn settings_sync_log_level_info() -> String {
+    t(msg::settings::SYNC_LOG_LEVEL_INFO)
+}
+
+/// 日志等级筛选：警告。
+#[must_use]
+pub fn settings_sync_log_level_warn() -> String {
+    t(msg::settings::SYNC_LOG_LEVEL_WARN)
+}
+
+/// 日志等级筛选：错误。
+#[must_use]
+pub fn settings_sync_log_level_error() -> String {
+    t(msg::settings::SYNC_LOG_LEVEL_ERROR)
+}
+
+/// 日志覆盖层「刷新」。
+#[must_use]
+pub fn settings_sync_log_refresh() -> String {
+    t(msg::settings::SYNC_LOG_REFRESH)
+}
+
+/// 日志覆盖层「复制全部」。
+#[must_use]
+pub fn settings_sync_log_copy() -> String {
+    t(msg::settings::SYNC_LOG_COPY)
+}
+
+/// 复制成功提示。
+#[must_use]
+pub fn settings_sync_log_copied() -> String {
+    t(msg::settings::SYNC_LOG_COPIED)
+}
+
+/// 日志覆盖层「关闭」。
+#[must_use]
+pub fn settings_sync_log_close() -> String {
+    t(msg::settings::SYNC_LOG_CLOSE)
+}
+
+/// 仓库大小行（数字/单位由调用方格式化，固定标签走 i18n）。
+#[must_use]
+pub fn settings_vault_size_line(
+    db: &str,
+    wal: &str,
+    assets: &str,
+    outbox: u64,
+    inbox: u64,
+) -> String {
+    let outbox = outbox.to_string();
+    let inbox = inbox.to_string();
+    t_with(
+        msg::settings::VAULT_SIZE_LINE,
+        &[
+            ("db", db),
+            ("wal", wal),
+            ("assets", assets),
+            ("outbox", &outbox),
+            ("inbox", &inbox),
+        ],
+    )
+}
+
+/// 仓库大小不可用时的占位文案。
+#[must_use]
+pub fn settings_vault_size_unavailable() -> String {
+    t(msg::settings::VAULT_SIZE_UNAVAILABLE)
+}
+
 /// 实例未打开时的指纹占位。
 #[must_use]
 pub fn settings_fingerprint_instance_closed() -> String {

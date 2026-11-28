@@ -103,6 +103,11 @@
 //! | `settings-fingerprint` / `settings-fingerprint-headline` / `settings-copy-fingerprint` | 安全指纹只读区 / 标题 / 复制公开值 |
 //! | `settings-security-category` | 当前安全暂停类别（无则「无安全暂停」） |
 //! | `settings-security-retry` | 安全暂停后「我已核对，重试同步」（只清内存暂停，不清 pin/信任；仅暂停时渲染） |
+//! | `settings-sync-log` | 「同步日志…」入口（打开日志覆盖层；在「同步」分类顶部） |
+//! | `sync-log-panel` / `sync-log-list` / `sync-log-empty` | 同步日志覆盖层：最近 256 条轨迹、空态 |
+//! | `sync-log-filter-{all,info,warn,error}` | 日志等级筛选按钮 |
+//! | `sync-log-refresh` / `sync-log-copy` / `sync-log-close` / `sync-log-count` / `sync-log-notice` | 刷新/复制全部/关闭/条数/「已复制」提示 |
+//! | `settings-vault-size` | 「仓库大小」一行（主库+WAL/资产/待同步/待应用；只读快照） |
 //! | `settings-close` | 非 relay 分类的关闭按钮（即时设置已保存） |
 //! | `settings-error` / `settings-notice` | relay 分类的内联错误 / 提示（含「重启后生效」） |
 //! | `settings-public-info` | 「同步」分类底部的 active 实例**公开**信息（vault_id/device_id/路径） |
@@ -128,10 +133,11 @@ use zeroize::{Zeroize, Zeroizing};
 use menghunote_storage::{SyncContext, Vault};
 use menghunote_sync::create_link::{CreateLink, CreateTicket};
 use menghunote_sync::http_relay::Clock as _;
+use menghunote_sync::trace::Level as TraceLevel;
 
 use crate::dev_sync::gate::DEFAULT_RELAY;
 use crate::dev_sync::service::ServiceConfig;
-use crate::dev_sync::{DevIdentityStore, DevSyncConfig};
+use crate::dev_sync::{DevIdentityStore, DevSyncConfig, VaultSizeReport};
 use crate::dev_vault;
 use crate::editor::theme;
 use crate::shell::{AppShell, RIBBON_WIDTH};
@@ -157,6 +163,7 @@ use super::sanitize_error;
 use super::settings::{
     infer_relay_mode, local_option_available, short_public_id, validate_relay_edit, SettingsState,
 };
+use super::sync_log::{SyncLogFilter, SyncLogState};
 
 /// 操作预算（ADR 0011：沿用 120s；逻辑超时 ≠ 停止）。
 pub const DEFAULT_OPERATION_BUDGET: Duration = Duration::from_secs(120);
@@ -600,6 +607,10 @@ pub struct AppRoot {
     plugin_settings_subs: Vec<gpui::Subscription>,
     /// 设置面板（overlay；Main/Welcome 都可用，关闭后回到原状态）。
     settings: Option<SettingsState>,
+    /// 同步日志覆盖层（挂在设置页之上；`None` = 关闭）。
+    sync_log: Option<SyncLogState>,
+    /// 打开设置页时的本地仓库大小快照（切到「同步」分类/重新打开时重算）。
+    vault_size: Option<VaultSizeReport>,
     /// 设置页里的「管理（V2 控制面）」区是否展开（默认收起；展开时才触发网络刷新）。
     settings_management_open: bool,
     /// 设置页当前分类（本机 `settings-ui.json` 记忆；缺失/损坏/未知 key 回退「外观」）。
@@ -725,6 +736,8 @@ impl AppRoot {
             pending_focus_daily_template: false,
             plugin_settings_subs: Vec::new(),
             settings: None,
+            sync_log: None,
+            vault_size: None,
             settings_management_open: false,
             settings_section: SettingsSection::default(),
             shortcut_capture: None,
@@ -1573,6 +1586,7 @@ impl AppRoot {
         self.daily_template_picker_events = None;
         self.pending_daily_template_picker = false;
         self.pending_focus_daily_template = false;
+        self.sync_log = None;
         // 设置页/左下角切换菜单/管理仓库三选一：打开设置时收起另外两个覆盖层。
         self.clear_vault_overlays();
         let mut error = None;
@@ -1640,6 +1654,11 @@ impl AppRoot {
             .main
             .as_ref()
             .and_then(|shell| shell.read(cx).dev_sync_security_category());
+        // 仓库大小：只读统计，失败显示"暂不可用"，不阻塞设置页。
+        self.vault_size = self
+            .main
+            .as_ref()
+            .and_then(|shell| shell.read(cx).dev_sync_vault_size());
         // Enter 与「保存」同一条路径（输入框里直接回车即可试保存；失败留在面板）。
         let subscription = cx.subscribe(&relay, |root, _input, event: &FormInputEvent, cx| {
             if matches!(event, FormInputEvent::Submit) {
@@ -1719,9 +1738,62 @@ impl AppRoot {
         self.daily_template_picker_events = None;
         self.pending_daily_template_picker = false;
         self.pending_focus_daily_template = false;
+        // 日志覆盖层是设置页的子层：设置关闭时一起卸载（轨迹本身仍在 sync crate）。
+        self.sync_log = None;
         if self.state == State::Main {
             // 下一帧把焦点还给编辑器（设置打开时焦点在 relay 输入框）。
             self.pending_focus_restore = true;
+        }
+        self.sync_log = None;
+        cx.notify();
+    }
+
+    /// 打开同步日志覆盖层（挂在设置页之上；只快照，不触发同步）。
+    fn open_sync_log(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            return;
+        }
+        self.sync_log = Some(SyncLogState::capture());
+        cx.notify();
+    }
+
+    /// 关闭同步日志覆盖层（设置页保持打开）。
+    fn close_sync_log(&mut self, cx: &mut Context<Self>) {
+        if self.sync_log.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 用当前轨迹刷新日志快照（保留筛选；清掉「已复制」提示）。
+    fn refresh_sync_log(&mut self, cx: &mut Context<Self>) {
+        if let Some(log) = &mut self.sync_log {
+            log.refresh();
+            log.notice = None;
+            cx.notify();
+        }
+    }
+
+    /// 切换日志等级筛选（`All/Info/Warn/Error`）。
+    fn set_sync_log_filter(&mut self, filter: SyncLogFilter, cx: &mut Context<Self>) {
+        if let Some(log) = &mut self.sync_log {
+            log.filter = filter;
+            log.notice = None;
+            cx.notify();
+        }
+    }
+
+    /// 复制当前筛选下的日志（与 stderr dump 同形；只含脱敏字段）。
+    fn copy_sync_log(&mut self, cx: &mut Context<Self>) {
+        let Some(log) = self.sync_log.as_ref() else {
+            return;
+        };
+        let text = log.copy_text();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(log) = &mut self.sync_log {
+            log.notice = Some(crate::ui_text::settings_sync_log_copied());
         }
         cx.notify();
     }
@@ -1864,6 +1936,12 @@ impl AppRoot {
             // 切换分类 = 离开快捷键页：录制态必须取消（不能把按键录到看不见的行上）。
             self.shortcut_cancel_capture(cx);
             self.settings_section = section;
+            if section == SettingsSection::Sync {
+                self.vault_size = self
+                    .main
+                    .as_ref()
+                    .and_then(|shell| shell.read(cx).dev_sync_vault_size());
+            }
             // 本机 `settings-ui.json`（只存分类短名；失败只记日志，本会话仍然生效）。
             save_settings_section(&self.options.layout.settings_ui_path(), section);
             cx.notify();
@@ -5898,6 +5976,8 @@ impl Render for AppRoot {
         let vault_manager = self.render_vault_manager(window, cx);
         // 日记模板选择器：覆盖层，挂在设置页**之上**（设置页关闭时会被清理）。
         let daily_template_picker = self.daily_template_picker.clone();
+        // 同步日志覆盖层：挂在设置页之上（设置页关闭时会被清理）。
+        let sync_log = self.render_sync_log(window, cx);
         div()
             .relative()
             .size_full()
@@ -5966,6 +6046,7 @@ impl Render for AppRoot {
             .when_some(vault_manager, |this, manager| this.child(manager))
             .when_some(settings, |this, settings| this.child(settings))
             .when_some(daily_template_picker, |this, picker| this.child(picker))
+            .when_some(sync_log, |this, log| this.child(log))
     }
 }
 
@@ -7214,6 +7295,237 @@ impl AppRoot {
         )
     }
 
+    /// 同步日志覆盖层：进程内 trace 快照 + 等级筛选 + 复制全部。
+    ///
+    /// 挂在设置页之上；日志行只展示已脱敏字段（与 stderr 的失败诊断同形）。
+    /// 轨迹本身在 `menghunote_sync::trace`，关闭面板不会清空。
+    fn render_sync_log(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let log = self.sync_log.as_ref()?;
+        let filtered: Vec<_> = log.filtered().collect();
+        let total = log.events.len();
+        let shown = log.filtered_len();
+        let height = (window.bounds().size.height.as_f32() - 160.0).clamp(260.0, 620.0);
+
+        let mut list = div()
+            .id("sync-log-list")
+            .debug_selector(|| "sync-log-list".to_string())
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pr(px(4.0))
+            .on_scroll(
+                cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+        for event in &filtered {
+            let color = match event.level {
+                TraceLevel::Info => theme::status_bar_text(),
+                TraceLevel::Warn => theme::search_warn_text(),
+                TraceLevel::Error => theme::danger_text(),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(64.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(format!(
+                                "+{:.3}s",
+                                event.at.as_secs_f64()
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(44.0))
+                            .text_size(px(11.0))
+                            .text_color(color)
+                            .child(SharedString::from(event.level.label())),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(56.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::link_color())
+                            .child(SharedString::from(event.scope)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::text_color())
+                            .child(SharedString::from(event.message.clone())),
+                    ),
+            );
+        }
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .debug_selector(|| "sync-log-empty".to_string())
+                    .text_size(px(11.0))
+                    .text_color(theme::status_bar_text())
+                    .child(SharedString::from(crate::ui_text::settings_sync_log_empty())),
+            );
+        }
+
+        let mut filters = div().flex().flex_row().gap_1();
+        for filter in SyncLogFilter::ALL {
+            let active = log.filter == filter;
+            let key = format!("sync-log-filter-{}", filter.key());
+            let label = match filter {
+                SyncLogFilter::All => crate::ui_text::settings_sync_log_level_all(),
+                SyncLogFilter::Info => crate::ui_text::settings_sync_log_level_info(),
+                SyncLogFilter::Warn => crate::ui_text::settings_sync_log_level_warn(),
+                SyncLogFilter::Error => crate::ui_text::settings_sync_log_level_error(),
+            };
+            filters = filters.child(
+                div()
+                    .id(SharedString::from(key.clone()))
+                    .debug_selector(move || key.clone())
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme::input_border())
+                    .bg(if active {
+                        theme::window_bg()
+                    } else {
+                        theme::menu_bg()
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        theme::link_color()
+                    } else {
+                        theme::text_color()
+                    })
+                    .cursor_pointer()
+                    .child(SharedString::from(label))
+                    .on_click(
+                        cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
+                            root.set_sync_log_filter(filter, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
+        let panel = div()
+            .id("sync-log-panel")
+            .debug_selector(|| "sync-log-panel".to_string())
+            .w(px(760.0))
+            .h(px(height))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(14.0))
+            .bg(theme::menu_bg())
+            .border_1()
+            .border_color(theme::sidebar_border())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(
+                cx.listener(|_root, _event: &gpui::ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(title_text(crate::ui_text::settings_sync_log_title()))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .debug_selector(|| "sync-log-count".to_string())
+                            .text_size(px(11.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(format!("{shown} / {total}"))),
+                    )
+                    .child(action_button(
+                        "sync-log-refresh",
+                        crate::ui_text::settings_sync_log_refresh(),
+                        false,
+                        false,
+                        cx,
+                        |root, cx| root.refresh_sync_log(cx),
+                    ))
+                    .child(action_button(
+                        "sync-log-copy",
+                        crate::ui_text::settings_sync_log_copy(),
+                        false,
+                        false,
+                        cx,
+                        |root, cx| root.copy_sync_log(cx),
+                    ))
+                    .child(action_button(
+                        "sync-log-close",
+                        crate::ui_text::settings_sync_log_close(),
+                        false,
+                        false,
+                        cx,
+                        |root, cx| root.close_sync_log(cx),
+                    )),
+            )
+            .child(hint_text(crate::ui_text::settings_sync_log_hint()))
+            .child(filters)
+            .child(list)
+            .when_some(log.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .debug_selector(|| "sync-log-notice".to_string())
+                        .text_size(px(11.0))
+                        .text_color(theme::link_color())
+                        .child(SharedString::from(notice)),
+                )
+            });
+
+        Some(
+            div()
+                .id("app-root-sync-log-backdrop")
+                .debug_selector(|| "app-root-sync-log-backdrop".to_string())
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme::overlay_scrim())
+                .occlude()
+                .on_scroll(
+                    cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
+                    root.close_sync_log(cx);
+                    cx.stop_propagation();
+                }))
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
     /// 设置面板（overlay）：左侧分类导航 + 右侧**只渲染当前分类**的内容区。
     ///
     /// 只投影公开配置；不持有 setup secret/恢复码/root/manager seed（类型上也没有）。
@@ -7488,6 +7800,34 @@ impl AppRoot {
                 // 进入「同步」分类就直接渲染面板内容：不再有展开/收起状态与标题行。
                 // `settings-toggle-sync` 保留为**同步内容容器**（兼容测试/selector 契约）。
                 content = content.child(section_text(crate::ui_text::settings_nav_sync()));
+                // 同步日志入口：数据源是进程内 trace（最近 256 条，已脱敏）。
+                content = content.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(action_button(
+                            "settings-sync-log",
+                            crate::ui_text::settings_sync_log_open(),
+                            false,
+                            false,
+                            cx,
+                            |root, cx| root.open_sync_log(cx),
+                        )),
+                );
+                content = content.child(
+                    div()
+                        .debug_selector(|| "settings-vault-size".to_string())
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(theme::status_bar_text())
+                        .child(SharedString::from(match &self.vault_size {
+                            Some(report) => report.line(),
+                            None => crate::ui_text::settings_vault_size_unavailable(),
+                        })),
+                );
                 let mut sync_content = div()
                     .id("settings-toggle-sync")
                     .debug_selector(|| "settings-toggle-sync".to_string())
@@ -7667,7 +8007,12 @@ impl AppRoot {
                         .on_key_down(cx.listener(
                             |root, event: &gpui::KeyDownEvent, _window, cx| {
                                 if event.keystroke.key == "escape" {
-                                    root.close_settings(cx);
+                                    // 日志覆盖层在设置页之上：Esc 先关日志，再关设置。
+                                    if root.sync_log.take().is_some() {
+                                        cx.notify();
+                                    } else {
+                                        root.close_settings(cx);
+                                    }
                                     cx.stop_propagation();
                                 }
                             },

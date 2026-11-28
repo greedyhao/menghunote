@@ -297,7 +297,7 @@ impl RelayContext {
     /// [`Self::open`] 的泛型主体（测试注入传输/构造计数用）。
     ///
     /// `build_transport` 在 pin 决议**之后**调用：测试可以断言"坏 pin 时工厂从未被调用"。
-    pub(crate) fn open_with<T: HttpTransport>(
+    pub(crate) fn open_with<T: HttpTransport + 'static>(
         &self,
         vault: &Vault,
         identity: &LocalIdentityV1,
