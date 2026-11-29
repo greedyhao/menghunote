@@ -1,0 +1,124 @@
+[package]
+name = "gpui-pre-mobile"
+version = "0.1.0"
+edition = "2021"
+authors = ["Balamurali Pandranki <balamurali@live.com>"]
+# ADR 0036 P1：上游三选一（GPL / AGPL / Apache-2.0），本仓 MIT，
+# 显式选 Apache-2.0 分支（LICENSE-APACHE 随 vendor 入库）。
+license = "Apache-2.0"
+description = "Mobile platform support for GPUI — iOS (wgpu/Metal) and Android (wgpu/Vulkan)"
+repository = "https://github.com/longbridge/gpui-mobile"
+keywords = ["gui", "mobile", "ios", "android", "gpui"]
+categories = ["gui", "os"]
+readme = "README.md"
+
+# ---------------------------------------------------------------------------
+# Vendored from longbridge/gpui-mobile main @ 7548ebc (2026-11-03), see ADR 0036.
+# Changes vs upstream:
+#   1. gpui-pre / gpui-pre-wgpu pins: =0.3.10 -> =0.3.14 (matches gpui-kit 0.11.0)
+#   2. dropped [patch.crates-io] on vendor/gpui-pre-wgpu (only needed by `offscreen`)
+#   3. `offscreen` no longer references the removed gpui_wgpu/offscreen feature
+#   4. src/android/window.rs: WgpuContext::new gains &WgpuSurfaceConfig (0.3.14 API)
+#   5. license field narrowed to Apache-2.0; homepage removed as redundant
+# Upstream license text GPL/AGPL kept alongside Apache for provenance only.
+# ---------------------------------------------------------------------------
+
+[features]
+default = ["url_launcher", "shared_preferences", "path_provider",
+           "package_info", "device_info", "connectivity", "network_info", "vibration",
+           "battery", "share", "sensors", "webview", "file_selector", "image_picker", "camera",
+           "permission_handler", "notifications", "location", "audio", "video_player",
+           "clipboard", "local_auth", "in_app_review", "contacts", "maps_launcher",
+           "calendar", "deeplink", "microphone", "maps", "media_session"]
+url_launcher = []
+shared_preferences = []
+path_provider = []
+package_info = []
+device_info = []
+connectivity = []
+network_info = []
+vibration = []
+battery = []
+share = []
+sensors = []
+webview = []
+file_selector = []
+image_picker = []
+camera = []
+permission_handler = []
+notifications = []
+location = []
+audio = []
+video_player = []
+clipboard = []
+local_auth = []
+in_app_review = []
+contacts = []
+maps_launcher = []
+maps = []
+calendar = []
+deeplink = []
+microphone = []
+media_session = []
+# `offscreen` needs the vendored gpui-pre-wgpu headless renderer; P0 disables it.
+offscreen = ["dep:image"]
+
+[lib]
+name = "gpui_mobile"
+crate-type = ["staticlib", "cdylib", "rlib"]
+# vendored 上游的文档示例有 2 处缺 import / 占位类型（MyVideoFactory），
+# 不是本项目的 API 契约；禁用 doctest，避免把第三方示例当成回归门禁。
+# 上游 93 个 doctest 本就标了 ignore，只有这 2 个未标且编译不过。
+doctest = false
+
+# -- shared deps (all platforms) ---------------------------------------------
+
+[dependencies]
+anyhow       = "1"
+log          = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
+parking_lot  = "0.12"
+futures      = "0.3"
+raw-window-handle = "0.6"
+image        = { version = "0.25", default-features = false, optional = true }
+
+# GPUI core crate (provides Platform trait, event types, geometry, etc.)
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
+
+# -- iOS ---------------------------------------------------------------------
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+core-foundation     = "0.10"
+core-foundation-sys = "0.8"
+core-graphics       = "0.24"
+core-text           = "=21.0.0"
+uuid                = { version = "1", features = ["v4", "v5"] }
+block2              = "0.6"
+libc = "=0.2.189"
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.14", features = ["font-kit"] }
+wgpu = "30.0.1"
+pathfinder_geometry = "0.5"
+smallvec            = { version = "1.6", features = ["union", "const_new"] }
+font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
+
+# -- Android -----------------------------------------------------------------
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni         = "0.22"
+libc        = "0.2"
+ndk         = { version = "0.9", features = ["nativewindow"] }
+ndk-context = "0.1"
+ndk-sys     = "0.6"
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.14" }
+accesskit_android = "0.7.5"
+rustc-hash = "2"
+uuid       = { version = "1", features = ["v5"] }
+
+# -- dev ---------------------------------------------------------------------
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false, features = ["test-support"] }
+
+# Profiles are inherited from the menghunote workspace root (non-root profiles ignored).

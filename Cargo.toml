@@ -22,6 +22,12 @@ members = [
     "crates/relay",
     # 仅测试使用的进程内 relay harness（publish = false）；只允许出现在 [dev-dependencies]。
     "crates/dev-relay",
+    # ADR 0036 P0：Android 宿主工程的 JNI cdylib。依赖全部挂在
+    # [target.'cfg(target_os = "android")'] 下，桌面构建不拉 jni / NDK 相关包。
+    "crates/android-bridge",
+    # ADR 0036 P1：vendored longbridge/gpui-mobile（license 选 Apache-2.0），
+    # 提供 Android 的 gpui::Platform 实现；桌面目标只编共享模块。
+    "crates/gpui-mobile",
 ]
 
 [workspace.package]

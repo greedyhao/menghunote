@@ -852,7 +852,7 @@ mod imp {
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)
                     .map_err(|error| format!("CoCreateInstance: {error}"))?;
             manager
-                .Deactivate(WindowsHwnd(hwnd as *mut core::ffi::c_void))
+                .Deactivate(WindowsHwnd(hwnd))
                 .map_err(|error| format!("Deactivate: {error}"))
         }
     }

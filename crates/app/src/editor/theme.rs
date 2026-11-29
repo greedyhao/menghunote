@@ -28,7 +28,13 @@ use super::code_highlight::CodeHighlightClass;
 ///
 /// Windows 自带 Microsoft YaHei UI（拉丁与中文同一族，避免逐字回退导致的
 /// 基线/字宽漂移）；Linux/macOS 缺失时由 GPUI 的平台回退链接管。
+/// 只有 Android 换字体族，其它桌面平台保持原值（AGENTS.md §4 平台分支收敛）。
+#[cfg(not(target_os = "android"))]
 pub const FONT_FAMILY: &str = "Microsoft YaHei UI";
+/// Android 没有 Windows 字体；gpui-mobile 的 `CosmicTextSystem::new("Roboto")`
+/// 注册的就是 Roboto 族（/system/fonts/Roboto-Regular.ttf）。
+#[cfg(target_os = "android")]
+pub const FONT_FAMILY: &str = "Roboto";
 /// 正文字号（像素）。
 pub const FONT_SIZE: f32 = 15.0;
 /// 行高（像素）：固定值，视觉行高度一律等于它，命中可以直接用 `y / 行高` 定位。
@@ -45,7 +51,10 @@ pub fn font() -> Font {
 }
 
 /// 等宽字体族（行内代码用）；找不到时退回编辑器主字体。
+#[cfg(not(target_os = "android"))]
 pub const MONO_FAMILY: &str = "Consolas";
+#[cfg(target_os = "android")]
+pub const MONO_FAMILY: &str = "Noto Sans Mono";
 
 /// 行高系数：`line_height = font_size * LINE_HEIGHT_FACTOR`（四舍五入到整像素）。
 pub const LINE_HEIGHT_FACTOR: f32 = 1.5;

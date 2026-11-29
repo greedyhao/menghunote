@@ -1,0 +1,26 @@
+[package]
+name = "menghunote-android-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# ADR 0036 P0：Android 宿主工程加载的 JNI 动态库。
+# 产物名 libmenghunote_android.so 对应 Java 侧 System.loadLibrary("menghunote_android")。
+[lib]
+name = "menghunote_android"
+crate-type = ["cdylib"]
+
+# 只在 Android 目标下引入依赖；桌面构建这个 crate 是空 cdylib，
+# 不把 jni / NDK / GPUI 移动后端带进 Windows 依赖图。
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+# ADR 0036 P1：GPUI 平台入口。与 gpui-kit 0.11.0 共享同一个 gpui-pre 0.3.14。
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
+gpui-kit = { package = "gpui-kit", version = "=0.11.0" }
+gpui-pre-mobile = { path = "../gpui-mobile", version = "0.1.0", default-features = false }
+menghunote-app = { path = "../app" }
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"

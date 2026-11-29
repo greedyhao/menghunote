@@ -1,0 +1,5 @@
+# ADR 0036 P1：vendored gpui-mobile 要求这个开关，避免 Android 交叉编译时
+# yeslogic-fontconfig-sys 尝试链接桌面 fontconfig（Android 上没有）。
+# 只对构建脚本生效，桌面构建里 fontconfig 仍按正常路径链接。
+[env]
+RUST_FONTCONFIG_DLOPEN = "on"

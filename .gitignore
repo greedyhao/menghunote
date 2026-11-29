@@ -27,3 +27,6 @@ desktop.ini
 
 # 一次性评审材料（喂模型的代码快照/分片/索引），用完即删，不入库
 /.review-tmp/
+
+# Android 宿主包构建产物（ADR 0036 P0）：未签名/对齐/签名 APK、dex、class
+/android/build/
