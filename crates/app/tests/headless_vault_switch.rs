@@ -1768,7 +1768,9 @@ async fn sidebar_context_menu_stays_above_bottom_actions(cx: &mut TestAppContext
     assert_eq!(state_of(&root, cx), RootStateLabel::Main);
 
     // 矮窗口：内容仍装得下 6 行，但菜单按旧逻辑必然伸进动作行带。
-    cx.simulate_resize(size(px(420.0), px(300.0)));
+    // 宽度保持 > 紧凑布局断点（720）：本用例验的是**高度**方向的遮挡，
+    // 窄到断点以下会把侧栏收进抽屉（ADR 0035），与这里要验的东西无关。
+    cx.simulate_resize(size(px(900.0), px(300.0)));
     cx.run_until_parked();
 
     let row = expect_bounds(cx, "tree-row-5");

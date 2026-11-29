@@ -1062,9 +1062,25 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   （`PEN_NEAR`）时自动开启，平台层先进入保护再等 `AppShell` 同步编辑器状态。
   模式开启后画布只放行笔（以及不产生线条的 Selection/Hand）；鼠标在画布内不能
   落笔，笔在画布范围内时触摸不 pan/zoom（手掌抑制），画布外鼠标/触摸仍正常。
-  手动关闭后笔未离开画布前不会反复自动开启。压感/倾斜/橡皮擦/笔按钮仍后置；
-  触摸只驱动画布。见 `docs/adr/0034-stylus-input-reservation.md` 与
-  `docs/notes/canvas-touch-input.md`。
+  手动关闭后笔未离开画布前不会反复自动开启。压感/倾斜/橡皮擦/笔按钮仍后置。
+  见 `docs/adr/0034-stylus-input-reservation.md` 与 `docs/notes/canvas-touch-input.md`。
+  **触摸优先输入 + 窄屏紧凑布局（ADR 0035，2026-11-29）**：平台层安装时用 COM
+  `IDirectManipulationManager::Deactivate` 停用 gpui 自带的 DirectManipulation
+  （否则触摸被它整体截走、坐标还取鼠标位置），自己接 `WM_POINTER`：画布矩形内仍是
+  单指平移/双指捏合/轻触合成左键；矩形外把 `gpui::TouchEvent` 喂给 gpui 的跨平台
+  触摸识别器（轻触 → 合成鼠标按下+抬起，拖动 → 像素级滚动 + 惯性，长按 →
+  `LongPressEvent`）。界面上的**双指轻触**（两指都不拖动、900ms 内全部抬起）由
+  `TouchRouter` 判定为**右键菜单**（两指中点；拖动/超时/三指/先拖动过都不弹，
+  画布内两指仍是捏合），经 `request_context_menu` 队列交给 app 合成右键按下。
+  `AppShell::pump_touch_input` 用 **`window.defer`** 分发
+  （render 期间实体被 lease，直接分发会 double-lease panic）；长按监听挂在根的
+  1×1 `canvas` 的 paint 上（`Window::on_mouse_event` 只能在 paint 期间注册），
+  下一帧合成右键按下复用既有右键菜单。物理鼠标/键盘/IME 路径逐字节不变；
+  `MENGHUNOTE_TOUCH=pointer|dmanip|off` 可回退。窄于 **720** 逻辑像素时图标栏+侧栏
+  收进左侧抽屉（标题栏「☰」/点遮罩收起，打开笔记自动收起）。headless：
+  `headless_touch` 10（轻触打开/落 caret、拖动滚动、长按菜单、双指轻触菜单、
+  鼠标与键盘回归、420×860 抽屉开合）+ `platform::touch` 单测 19。Android 原生后端仍不存在
+  （需 GPUI 平台后端 + 存储根目录 + 软键盘 IME），见 `docs/adr/0035-touch-first-input.md`。
   **画布改名联动内嵌 + 缺失块编辑（2026-11-27 真机反馈）**：重命名画布笔记后，
   全库正文里的 `![[旧名.excalidraw]]` / `.base` 自动改写成新标题（storage
   `drawing_embed_sources_for_title` 扫全库正文，活动笔记走

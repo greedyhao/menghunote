@@ -113,6 +113,14 @@ menghunote-dev-relay = { path = "../dev-relay" }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+# 触摸接入（ADR 0035）：停用 gpui 为窗口创建的 DirectManipulation 需要 COM 接口。
+# `windows` 0.62 早已在依赖图里（gpui-pre-windows 用同一版本、同一组 feature），
+# 这里只是把用到的 feature 显式声明，**不新增版本解算、不新增下载**。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectManipulation",
+    "Win32_System_Com",
+] }
 # 启动时读回进程 DPI 感知级别（GetThreadDpiAwarenessContext / GetDpiForSystem）。
 # 0.61 已在依赖图里（gpui 的 Windows 后端在用），特性只要 HiDpi。
 windows-sys = { version = "0.61", features = [

@@ -154,6 +154,12 @@ use crate::editor::view::EditorView;
 
 /// 侧栏宽度（逻辑像素）。固定宽度：7b 不做可拖拽分栏。
 const SIDEBAR_WIDTH: f32 = 220.0;
+/// 紧凑布局断点（逻辑像素）：窗口比这窄时，侧栏/图标栏收进左侧抽屉。
+///
+/// 手机竖屏（360–430dp）与竖屏平板都落在这个区间；桌面窗口默认 1024 宽，不受影响。
+const COMPACT_BREAKPOINT: f32 = 720.0;
+/// 紧凑抽屉宽度上限（逻辑像素；ribbon 44 + 侧栏 220 = 264，留一点余量）。
+const COMPACT_DRAWER_WIDTH: f32 = 296.0;
 /// 底部状态栏高度（逻辑像素）。
 ///
 /// `AppRoot` 的底部动作行（vault 切换器 + 设置）是绝对定位在侧栏底部的：
@@ -256,6 +262,50 @@ impl Render for RibbonTooltip {
             .shadow_lg()
             .child(self.label.clone())
     }
+}
+
+/// 在窗口里合成一次右键按下（长按 / 双指轻触共用）。
+///
+/// 只发 down：本应用的右键菜单在 `on_mouse_down(MouseButton::Right, …)` 上打开，
+/// 后续的 up 会被遮罩吞掉；补发 up 反而可能触发"点外部关闭"的守卫。
+fn dispatch_touch_context_menu(window: &mut Window, cx: &mut gpui::App, position: Point<Pixels>) {
+    window.dispatch_event(
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+}
+
+/// 紧凑布局（窄窗口/移动端）的侧栏抽屉开关：标题栏左侧的「☰」。
+///
+/// 36×36 的点击区与 ribbon 按钮同量级；触摸的命中容差由平台层的手势阈值兜底
+///（见 `platform::touch`），不需要额外放大。
+fn compact_sidebar_button(cx: &mut Context<AppShell>) -> AnyElement {
+    div()
+        .id("compact-sidebar-toggle")
+        .debug_selector(|| "compact-sidebar-toggle".to_string())
+        .size(px(36.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::sidebar_selected_bg()))
+        .text_size(px(18.0))
+        .text_color(theme::text_color())
+        .child(SharedString::from("☰"))
+        .on_click(cx.listener(|shell, _event: &ClickEvent, _window, cx| {
+            shell.compact_sidebar_open = !shell.compact_sidebar_open;
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 /// ribbon 里的一个图标按钮。
@@ -903,6 +953,15 @@ pub struct AppShell {
     pending_focus_rename: bool,
     /// 新建笔记后需要把焦点送到大标题输入框（延后到 `EditorView` 首帧聚焦之后）。
     pending_focus_title: bool,
+    /// 紧凑布局（窗口窄于 [`COMPACT_BREAKPOINT`]）时，左侧抽屉是否展开。
+    ///
+    /// 宽窗口下这个字段被忽略（侧栏常驻）；改窗口宽度不需要迁移状态。
+    compact_sidebar_open: bool,
+    /// 触摸长按识别的结果：下一帧在窗口里合成一次右键按下（打开右键菜单）。
+    ///
+    /// 长按监听是 `window.on_mouse_event(&LongPressEvent)`（每帧重建），监听回调里
+    /// 不能重入分发事件，所以只记位置，由 [`Self::pump_touch_input`] 在下一帧派发。
+    pending_long_press: Option<Point<Pixels>>,
     /// 菜单打开的时刻（写日志、以及"同一次手势不关菜单"的守卫用）。
     menu_opened_at: Option<std::time::Instant>,
     /// 最近一次点中菜单动作的时刻（吞掉紧跟着的 mouse-up 落到下层行）。
@@ -2280,6 +2339,8 @@ impl AppShell {
             graph_focus: cx.focus_handle(),
             pending_focus_rename: false,
             pending_focus_title: false,
+            compact_sidebar_open: false,
+            pending_long_press: None,
             menu_opened_at: None,
             menu_action_at: None,
             row_click_armed: true,
@@ -3278,6 +3339,44 @@ impl AppShell {
             });
         }
         cx.notify();
+    }
+
+    /// 把平台触摸点喂给 GPUI 自带的触摸识别器（ADR 0035）。
+    ///
+    /// 平台层只做「原始触点 → 窗口逻辑坐标」；轻触/拖动/长按的识别、阈值、惯性与
+    /// 滚动语义全部由 gpui 的跨平台识别器负责，因此：
+    ///
+    /// - 轻触 = 合成鼠标按下 + 抬起（侧栏行、按钮、复选框、链接、落 caret、
+    ///   双击选词全部复用既有鼠标逻辑，不需要给每个控件再写触摸分支）；
+    /// - 拖动 = 逐像素滚动（`ScrollDelta::Pixels`，带松手惯性），编辑器、侧栏、
+    ///   设置/搜索/回收站等 `overflow_y_scroll` 容器统一生效；
+    /// - 长按 = `LongPressEvent`（见 [`Self::register_touch_listeners`]）。
+    ///
+    /// 鼠标/键盘不经过这里：物理鼠标仍是 `PlatformInput::Mouse*`，键盘仍是按键事件。
+    fn pump_touch_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let touches = crate::platform::touch::drain_gpui();
+        // 右键菜单的两个触摸入口：长按（GPUI 识别器）与双指轻触（平台层）。
+        let mut context_menus = crate::platform::touch::drain_context_menu();
+        if let Some(position) = self.pending_long_press.take() {
+            context_menus.push(position);
+        }
+        if touches.is_empty() && context_menus.is_empty() {
+            return;
+        }
+        // **不能在 render 里直接分发**：这一帧 `AppShell` 正被 lease 着（`update` 中），
+        // 事件命中的 `cx.listener`（例如侧栏行右键）会再 update 同一个实体 →
+        // gpui 的 double-lease panic。`window.defer` 的回调在帧结束后跑，那时才安全。
+        window.defer(cx, move |window, cx| {
+            for event in touches {
+                window.dispatch_event(gpui::PlatformInput::Touch(event), cx);
+            }
+            // 右键菜单：合成一次右键按下。元素级的
+            // `on_mouse_down(MouseButton::Right, …)`（侧栏行、编辑器正文…）全部复用，
+            // 菜单的几何/守卫/失焦关闭逻辑不用改。
+            for position in context_menus {
+                dispatch_touch_context_menu(window, cx, position);
+            }
+        });
     }
 
     /// 当前活动笔记是否是画布笔记。
@@ -5499,6 +5598,11 @@ impl AppShell {
 
     /// 打开一篇笔记（或切换目录折叠）；选中态由 [`Self::on_row_click`] 负责。
     fn open_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        // 紧凑布局：从抽屉里点开一篇笔记就把抽屉收起（否则挡住正文）。
+        // 目录只是折叠/展开，保持抽屉打开。
+        if self.tree.get(index).is_some_and(TreeEntry::is_note) {
+            self.compact_sidebar_open = false;
+        }
         let _ = self.open_entry_with_history(index, true, cx);
     }
 
@@ -8811,7 +8915,7 @@ impl AppShell {
     }
 
     /// 编辑器顶部：历史前进/后退 + 路径面包屑 + 可编辑大标题。
-    fn render_note_header(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_note_header(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active = self.active.as_ref()?;
         let entry = self
             .tree
@@ -8910,6 +9014,7 @@ impl AppShell {
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .when(compact, |this| this.child(compact_sidebar_button(cx)))
                         .child(back)
                         .child(forward)
                         .child(
@@ -8930,11 +9035,11 @@ impl AppShell {
         )
     }
 
-    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.active.as_ref().map(|active| active.view.clone());
         let base = self.active.as_ref().and_then(|active| active.base.clone());
         let base_mode = base.as_ref().map(|base| base.read(cx).document().mode());
-        let header = self.render_note_header(cx);
+        let header = self.render_note_header(compact, cx);
         // 画布笔记的正文是 JSON：**永远不把源码铺到编辑区**。
         // 覆盖层实际渲染时它盖住整窗；关闭/让位时这里用占位页盖住 EditorView。
         let canvas_placeholder = self.active_is_drawing()
@@ -8971,11 +9076,27 @@ impl AppShell {
                     div()
                         .size_full()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .text_color(theme::status_bar_text())
-                        .child(SharedString::from(ui_text::editor_empty_no_note())),
+                        .flex_col()
+                        .when(compact, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_2()
+                                    .child(compact_sidebar_button(cx)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .text_color(theme::status_bar_text())
+                                .child(SharedString::from(ui_text::editor_empty_no_note())),
+                        ),
                 )
             });
         let drawing = self.render_drawing_overlay();
@@ -12786,13 +12907,15 @@ enum SyncOnceFinish {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 触摸/手写笔平台适配：安装窗口子类（幂等），消费上一帧累积的触摸手势。
-        // 只把画布矩形内的 pointer 当触摸/笔；矩形外继续走鼠标，侧栏/设置不受影响。
+        // 画布矩形内的 pointer 走画布平移/捏合/笔；矩形外的触点交给 GPUI 的触摸
+        // 识别器（见 `pump_touch_input`）。鼠标/键盘完全不经过这层。
         crate::platform::touch::install(window);
         self.auto_enter_handwriting(cx);
         crate::platform::touch::set_handwriting_mode(self.drawing_handwriting_mode(cx));
         let canvas_rect = self.canvas_touch_rect(cx);
         crate::platform::touch::set_canvas_rect(canvas_rect);
         self.drain_touch_gestures(cx);
+        self.pump_touch_input(window, cx);
         // ADR 0021 P2：系统外观（浅色/深色）变化 → 全局主题 + 重绘；只订阅一次。
         self.observe_appearance_once(window, cx);
         // 输入框刚创建时拿不到 `&mut Window`（订阅回调里没有），在这一帧补一次焦点。
@@ -12919,17 +13042,68 @@ impl Render for AppShell {
             }
         }
 
+        // 紧凑布局（移动端/窄窗口）：侧栏 + 图标栏收进左侧抽屉，正文占满宽度。
+        let compact = window.bounds().size.width.as_f32() < COMPACT_BREAKPOINT;
         let ribbon = self.render_ribbon(cx);
         let sidebar = self.render_sidebar(cx);
-        let main = self.render_main(cx);
-        let content = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(ribbon)
-            .child(sidebar)
-            .child(main);
+        let main = self.render_main(compact, cx);
+        let (content, drawer) = if compact {
+            let main = div().flex().flex_row().flex_1().min_h(px(0.0)).child(main);
+            let drawer = self.compact_sidebar_open.then(|| {
+                let drawer_width =
+                    COMPACT_DRAWER_WIDTH.min(window.bounds().size.width.as_f32() * 0.86);
+                div()
+                    .debug_selector(|| "compact-sidebar-drawer".to_string())
+                    .absolute()
+                    .inset_0()
+                    // 遮罩：点/触抽屉以外的任何地方都关抽屉（吞掉这次点击，不漏给正文）。
+                    .child(
+                        div()
+                            .id("compact-sidebar-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                                    shell.compact_sidebar_open = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(drawer_width))
+                            .flex()
+                            .flex_row()
+                            .bg(theme::sidebar_bg())
+                            .border_r(px(1.0))
+                            .border_color(theme::sidebar_border())
+                            .shadow_lg()
+                            .child(ribbon)
+                            .child(sidebar),
+                    )
+            });
+            (main.into_any_element(), drawer)
+        } else {
+            (
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(ribbon)
+                    .child(sidebar)
+                    .child(main)
+                    .into_any_element(),
+                None,
+            )
+        };
         let status_bar = self.render_status_bar(cx);
         // 浮层同样渲染在根层（侧栏会裁剪子元素）。
         let search = self.search.clone();
@@ -13008,8 +13182,48 @@ impl Render for AppShell {
                     }
                 }),
             )
+            // 触摸长按 → 右键菜单（ADR 0035）：`Window::on_mouse_event` 的契约是
+            // **每帧在 paint 期间注册**，所以挂在一个 1×1 的 `canvas` 上（绝对定位，
+            // 不参与布局、不加 hitbox）；回调里只记位置，由 `pump_touch_input` 在
+            // 下一帧合成右键按下（监听回调内不能重入分发）。
+            .child(
+                canvas(|_bounds, _window, _cx| {}, {
+                    let shell = cx.entity().downgrade();
+                    move |_bounds, _state, window: &mut Window, _cx: &mut gpui::App| {
+                        let shell = shell.clone();
+                        window.on_mouse_event(
+                            move |event: &gpui::LongPressEvent,
+                                  phase: gpui::DispatchPhase,
+                                  window,
+                                  cx| {
+                                // 只认长按开始；元素若已消费（例如按钮的悬浮
+                                // 提示调了 `prevent_default`），就不再弹菜单。
+                                if !phase.bubble()
+                                    || event.phase != gpui::TouchPhase::Started
+                                    || window.default_prevented()
+                                {
+                                    return;
+                                }
+                                let position = event.start_position;
+                                shell
+                                    .update(cx, |shell, cx| {
+                                        shell.pending_long_press = Some(position);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            },
+                        );
+                    }
+                })
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(1.0))
+                .h(px(1.0)),
+            )
             .child(content)
             .child(status_bar)
+            .when_some(drawer, |this, drawer| this.child(drawer))
             .when_some(sort_menu, |this, menu| this.child(menu))
             .when_some(popup, |this, popup| this.child(popup))
             .when_some(search, |this, search| this.child(search));
