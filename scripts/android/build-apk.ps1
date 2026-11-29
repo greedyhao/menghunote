@@ -132,15 +132,29 @@ if ($LASTEXITCODE -ne 0) { throw "d8 failed with exit code $LASTEXITCODE" }
 $dex = Join-Path $dexDir "classes.dex"
 if (-not (Test-Path $dex)) { throw "d8 did not produce classes.dex" }
 
+$resDir = Join-Path $androidDir "app\src\main\res"
+$compiledRes = Join-Path $outDir "resources.zip"
+if (Test-Path $resDir) {
+    Write-Host "[3/6] aapt2 compile (res) -> resources.zip ..."
+    & $aapt2 compile --dir $resDir -o $compiledRes
+    if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed with exit code $LASTEXITCODE" }
+}
+
 Write-Host "[3/6] aapt2 link -> unsigned APK ..."
-& $aapt2 link `
-    -o $unsigned `
-    -I $androidJar `
-    --manifest $manifest `
-    --min-sdk-version 26 `
-    --target-sdk-version 34 `
-    --version-code 1 `
-    --version-name "0.2.0"
+$linkArgs = @(
+    "-o", $unsigned,
+    "-I", $androidJar,
+    "--manifest", $manifest,
+    "--min-sdk-version", "26",
+    "--target-sdk-version", "34",
+    "--version-code", "1",
+    "--version-name", "0.2.0",
+    # Compiled res/ arrives as an overlay package; without this aapt2 rejects
+    # values/*.arsc.flat with "does not override an existing resource".
+    "--auto-add-overlay"
+)
+if (Test-Path $compiledRes) { $linkArgs += @("-R", $compiledRes) }
+& $aapt2 link @linkArgs
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed with exit code $LASTEXITCODE" }
 
 $stripNote = if ($soToInject -ne $so) { "(stripped copy)" } else { "" }

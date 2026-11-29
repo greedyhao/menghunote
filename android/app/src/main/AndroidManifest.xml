@@ -15,13 +15,17 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:required="false" />
 
     <application
-        android:label="menghunote"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <!-- ADR 0036 P1：NativeActivity 宿主 + 多级 IME InputConnection。 -->
         <activity
             android:name="dev.gpui.mobile.GpuiInputActivity"
+            android:label="@string/app_name"
+            android:icon="@mipmap/ic_launcher"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize"
             android:windowSoftInputMode="adjustNothing">

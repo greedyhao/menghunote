@@ -366,6 +366,12 @@ impl AndroidPlatform {
                 "/system/fonts/NotoSansArabic-Regular.ttf",
                 "/system/fonts/NotoSansHebrew-Regular.ttf",
                 "/system/fonts/NotoSansThai-Regular.ttf",
+                // Symbols — 侧栏/设置/目录树用到的 Unicode 图形字符（⚙ ▾ ✕ ▸ ⋯
+                // ● ○ ⌘ ⇧ ⏎ 等）。Roboto 与 Droid Sans Mono 都不含这些码位，
+                // 不装这两张子集字体时它们会渲染成"方框叉"缺字形占位。
+                // 两张文件同名族（"Noto Sans Symbols"），覆盖的码位互补。
+                "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+                "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
                 // Emoji fonts — loaded so glyphs like 🦀 ✅ ❤️ render.
                 // NOTE: On Android 13+ (API 33+) the system NotoColorEmoji.ttf
                 // uses COLR v1 color outlines which swash cannot render.  We

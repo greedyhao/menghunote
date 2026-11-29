@@ -17,7 +17,7 @@ use crate::{
     i18n::{I18n, Language},
     render::bucket_fill::BucketFillError,
     state::{Document, DragMode, History, ResizeHandle, Tool, screen_to_world, selection_bounds},
-    ui::input,
+    ui::{fonts, input},
 };
 
 const CLICK_DEFAULT_SIZE: f64 = 100.0;
@@ -4221,7 +4221,10 @@ fn mermaid_description_runs(text: &str) -> (String, Vec<std::ops::Range<usize>>)
 /// `monospace`; GPUI's generic `monospace` maps to a ligature-capable family
 /// here, which would draw `-->` as a single arrow, so name the font that
 /// fontconfig resolves for `monospace` instead.
+#[cfg(not(target_os = "android"))]
 const MERMAID_CODE_FONT: &str = "Noto Sans Mono";
+#[cfg(target_os = "android")]
+const MERMAID_CODE_FONT: &str = "Droid Sans Mono";
 
 /// Colours for the Mermaid source editor, mirroring `CodeMirrorEditor.tsx`
 /// (VS light theme in light mode, VS dark theme in dark mode).
@@ -5736,7 +5739,7 @@ impl Editor {
                 .mr(px(2.0))
                 .rounded(px(6.0))
                 .bg(tokens.accent())
-                .font_family("monospace")
+                .font_family(fonts::MONO_FAMILY)
                 .text_size(px(9.0))
                 .text_color(tokens.surface_lowest())
                 .child("AI");
@@ -10264,7 +10267,7 @@ impl Editor {
                 .border_1()
                 .border_color(rgb(0x808080))
                 .text_size(px(d::SHORTCUT_FONT))
-                .font_family("monospace")
+                .font_family(fonts::MONO_FAMILY)
                 .text_color(tokens.surface_text())
                 .child(SharedString::from(label.to_string()))
                 .into_any_element()
@@ -10592,7 +10595,7 @@ impl Editor {
                     div()
                         .w_full()
                         .text_size(px(12.0))
-                        .font_family("monospace")
+                        .font_family(fonts::MONO_FAMILY)
                         .text_color(tokens.gray_60())
                         .child(SharedString::from(message.clone())),
                 )

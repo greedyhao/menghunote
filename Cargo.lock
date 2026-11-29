@@ -5758,6 +5758,7 @@ version = "0.2.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "gpui-excalidraw",
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-mobile",

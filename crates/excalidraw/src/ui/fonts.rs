@@ -6,6 +6,18 @@ pub const EXCALIFONT_FAMILY: &str = "Excalifont";
 
 pub const VIRGIL_FAMILY: &str = "Virgil";
 
+/// 画布 UI 里「等宽」元素（快捷键徽标、AI 标记、Mermaid 报错文本）的字体族。
+///
+/// 桌面直接用通用族名 `monospace`（fontconfig 会解析成平台等宽字体）；
+/// **Android 不能这么写**：cosmic-text 的字体数据库不认通用族名，`monospace`
+/// 既不在 GPUI 的固定回退链（`.ZedMono`/`Helvetica`/`Segoe UI`/…）里，也不在
+/// 设备字体清单里，首次排版即 panic。`Droid Sans Mono` 是 Android 系统自带的
+/// 等宽族，且被 `gpui-mobile` 显式装载（`/system/fonts/DroidSansMono.ttf`）。
+#[cfg(not(target_os = "android"))]
+pub const MONO_FAMILY: &str = "monospace";
+#[cfg(target_os = "android")]
+pub const MONO_FAMILY: &str = "Droid Sans Mono";
+
 pub const EXCALIFONT_TTF: &[u8] = include_bytes!("../../assets/fonts/Excalifont-Regular.ttf");
 
 pub const VIRGIL_TTF: &[u8] = include_bytes!("../../assets/fonts/Virgil-Regular.ttf");

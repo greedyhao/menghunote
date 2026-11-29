@@ -51,10 +51,16 @@ pub fn font() -> Font {
 }
 
 /// 等宽字体族（行内代码用）；找不到时退回编辑器主字体。
+///
+/// Android 上**必须是设备真实存在、且被 gpui-mobile 显式装载**的族名：
+/// 系统字体数据库只装了 `/system/fonts` 里的固定清单（见
+/// `gpui_mobile::android::platform`），`DroidSansMono.ttf` 是其中唯一的等宽字体，
+/// 族名 `Droid Sans Mono`。写错族名不会"退回主字体"，而是在首次排版时
+/// 触发 `failed to resolve font` panic（行内代码/代码块一出现就闪退）。
 #[cfg(not(target_os = "android"))]
 pub const MONO_FAMILY: &str = "Consolas";
 #[cfg(target_os = "android")]
-pub const MONO_FAMILY: &str = "Noto Sans Mono";
+pub const MONO_FAMILY: &str = "Droid Sans Mono";
 
 /// 行高系数：`line_height = font_size * LINE_HEIGHT_FACTOR`（四舍五入到整像素）。
 pub const LINE_HEIGHT_FACTOR: f32 = 1.5;

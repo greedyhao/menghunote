@@ -20,6 +20,9 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
 gpui-kit = { package = "gpui-kit", version = "=0.11.0" }
 gpui-pre-mobile = { path = "../gpui-mobile", version = "0.1.0", default-features = false }
+# 画布笔记的字体注册（register_hand_drawn_fonts）与 AppAssets 图标源；
+# 与 app 使用同一 path 依赖，不引入新的版本解算。
+gpui-excalidraw = { path = "../excalidraw" }
 menghunote-app = { path = "../app" }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"

@@ -179,6 +179,23 @@ const RIBBON_BUTTON_SIZE: f32 = 30.0;
 const INDENT_PER_DEPTH: f32 = 16.0;
 /// 行高（与状态栏字号 12 搭配）。
 const ROW_HEIGHT: f32 = 24.0;
+
+// ADR 0037：Android 平板沿用桌面分栏，只把触摸命中区放大到 ~44dp。
+// `cfg!` 是编译期常量，桌面/headless 测试拿到的仍是上面的原始数值。
+const TOUCH_COMPACT_DRAWER_WIDTH: f32 = 360.0;
+const TOUCH_RIBBON_BUTTON_SIZE: f32 = 40.0;
+const TOUCH_COMPACT_TOGGLE_SIZE: f32 = 44.0;
+const TOUCH_ROW_HEIGHT: f32 = 36.0;
+const TOUCH_MENU_ITEM_HEIGHT: f32 = 36.0;
+
+#[must_use]
+fn touch_dimension(base: f32, touch: f32) -> f32 {
+    if cfg!(target_os = "android") {
+        touch
+    } else {
+        base
+    }
+}
 /// 切换文档时旧 driver 的有界排空上限（ADR 0002 §9：`close` 必须有界）。
 const SWITCH_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 /// 本机历史版本的自动捕获周期（ADR 0024 §2.2：停止输入约 2 秒）。
@@ -289,7 +306,7 @@ fn compact_sidebar_button(cx: &mut Context<AppShell>) -> AnyElement {
     div()
         .id("compact-sidebar-toggle")
         .debug_selector(|| "compact-sidebar-toggle".to_string())
-        .size(px(36.0))
+        .size(px(touch_dimension(36.0, TOUCH_COMPACT_TOGGLE_SIZE)))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -327,7 +344,10 @@ where
     let button = div()
         .id(selector)
         .debug_selector(move || selector.to_string())
-        .size(px(RIBBON_BUTTON_SIZE))
+        .size(px(touch_dimension(
+            RIBBON_BUTTON_SIZE,
+            TOUCH_RIBBON_BUTTON_SIZE,
+        )))
         .flex()
         .items_center()
         .justify_center()
@@ -7275,7 +7295,7 @@ impl AppShell {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(ROW_HEIGHT))
+                    .h(px(touch_dimension(ROW_HEIGHT, TOUCH_ROW_HEIGHT)))
                     .w_full()
                     .pl(px(10.0 + entry.depth as f32 * INDENT_PER_DEPTH))
                     .pr_2()
@@ -7684,7 +7704,10 @@ impl AppShell {
                 .debug_selector(move || format!("menu-item-{slot}"))
                 .flex()
                 .items_center()
-                .h(px(MENU_ITEM_HEIGHT))
+                .h(px(touch_dimension(
+                    MENU_ITEM_HEIGHT,
+                    TOUCH_MENU_ITEM_HEIGHT,
+                )))
                 .w_full()
                 .px_2()
                 .text_size(px(12.0))
@@ -13051,7 +13074,8 @@ impl Render for AppShell {
             let main = div().flex().flex_row().flex_1().min_h(px(0.0)).child(main);
             let drawer = self.compact_sidebar_open.then(|| {
                 let drawer_width =
-                    COMPACT_DRAWER_WIDTH.min(window.bounds().size.width.as_f32() * 0.86);
+                    touch_dimension(COMPACT_DRAWER_WIDTH, TOUCH_COMPACT_DRAWER_WIDTH)
+                        .min(window.bounds().size.width.as_f32() * 0.86);
                 div()
                     .debug_selector(|| "compact-sidebar-drawer".to_string())
                     .absolute()
@@ -13299,14 +13323,17 @@ fn menu_hit(position: Point<Pixels>, origin: Point<Pixels>, is_folder: bool) -> 
         // 表头（标题）不是可点区域
         return None;
     }
-    let index = ((y - item_top) / MENU_ITEM_HEIGHT) as usize;
+    let index = (y - item_top) / touch_dimension(MENU_ITEM_HEIGHT, TOUCH_MENU_ITEM_HEIGHT);
+    let index = index as usize;
     menu_items(is_folder).get(index).copied()
 }
 
 /// 菜单整体高度估算（表头 + 菜单项 + 上下 padding + 边框），用于夹取。
 #[must_use]
 fn menu_height(is_folder: bool) -> f32 {
-    24.0 + menu_items(is_folder).len() as f32 * MENU_ITEM_HEIGHT + 12.0
+    24.0 + menu_items(is_folder).len() as f32
+        * touch_dimension(MENU_ITEM_HEIGHT, TOUCH_MENU_ITEM_HEIGHT)
+        + 12.0
 }
 
 impl MenuAction {

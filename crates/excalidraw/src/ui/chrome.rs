@@ -6,6 +6,7 @@ use gpui_kit::{
 use crate::{
     design::{Tokens, chip_ring_shadow, island_shadow, size},
     icons::icon,
+    ui::fonts,
 };
 
 pub(crate) type Button = ObservedElement<Stateful<Div>>;
@@ -58,7 +59,7 @@ pub fn kbd_chip(text: impl Into<SharedString>, tokens: Tokens) -> Div {
         .rounded(px(size::KBD_RADIUS))
         .border_1()
         .border_color(tokens.shortcut_text())
-        .font_family("monospace")
+        .font_family(fonts::MONO_FAMILY)
         .text_size(px(size::KBD_FONT))
         .text_color(tokens.shortcut_text())
         .child(text.into())

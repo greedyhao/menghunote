@@ -200,6 +200,40 @@ pub fn paint_elements(
     }
 }
 
+/// 画布文本元素 → GPUI 字体族。
+///
+/// 桌面按 Excalidraw 的族名请求，缺失时由平台回退链接管（Helvetica 就在
+/// 回退链里）；**Android 不能照抄**：设备字体库只有系统清单里的少数族，
+/// GPUI 的固定回退链（`.ZedMono`/`Helvetica`/`Segoe UI`/`Ubuntu`/…）一个都
+/// 不在，请求不存在的族会在首次排版时 panic。所以 Android 只请求随包注册的
+/// 两款手绘字体，其余族统一回落到 Excalifont —— 字形变成手绘体，但文字可见、
+/// 不闪退（导入的桌面画布常带 Assistant/Nunito 等族）。
+fn element_font_family(family: crate::core::types::FontFamily) -> &'static str {
+    use crate::core::types::FontFamily;
+    #[cfg(not(target_os = "android"))]
+    {
+        match family {
+            FontFamily::Virgil => crate::fonts::VIRGIL_FAMILY,
+            FontFamily::Helvetica => "Helvetica",
+            FontFamily::Cascadia => "Cascadia Code",
+            FontFamily::Assistant => "Assistant",
+            FontFamily::Excalifont => crate::fonts::EXCALIFONT_FAMILY,
+            FontFamily::ComicShanns => "Comic Sans MS",
+            FontFamily::Liberation => "Liberation Sans",
+            FontFamily::Nunito => "Nunito",
+            FontFamily::Lilita => "Lilita One",
+            FontFamily::Xiaolai => "Xiaolai SC",
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        match family {
+            FontFamily::Virgil => crate::fonts::VIRGIL_FAMILY,
+            _ => crate::fonts::EXCALIFONT_FAMILY,
+        }
+    }
+}
+
 fn paint_text(
     t: &TextDrawable,
     zoom: f64,
@@ -212,18 +246,7 @@ fn paint_text(
     if font_size <= 0.0 {
         return;
     }
-    let family = match t.font_family {
-        crate::core::types::FontFamily::Virgil => crate::fonts::VIRGIL_FAMILY,
-        crate::core::types::FontFamily::Helvetica => "Helvetica",
-        crate::core::types::FontFamily::Cascadia => "Cascadia Code",
-        crate::core::types::FontFamily::Assistant => "Assistant",
-        crate::core::types::FontFamily::Excalifont => crate::fonts::EXCALIFONT_FAMILY,
-        crate::core::types::FontFamily::ComicShanns => "Comic Sans MS",
-        crate::core::types::FontFamily::Liberation => "Liberation Sans",
-        crate::core::types::FontFamily::Nunito => "Nunito",
-        crate::core::types::FontFamily::Lilita => "Lilita One",
-        crate::core::types::FontFamily::Xiaolai => "Xiaolai SC",
-    };
+    let family = element_font_family(t.font_family);
     let color = rgba_hex(t.color.r, t.color.g, t.color.b, t.color.a);
     let run = TextRun {
         len: t.text.len(),

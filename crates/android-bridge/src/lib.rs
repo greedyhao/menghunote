@@ -13,6 +13,7 @@
 mod platform_entry {
     use gpui::{App, AppContext as _, Application, WindowOptions};
     use gpui_mobile::android::jni;
+    use menghunote_app::assets::AppAssets;
     use menghunote_app::onboarding::layout::ProfileLayout;
     use menghunote_app::onboarding::{AppRoot, AppRootOptions};
     use std::path::PathBuf;
@@ -51,28 +52,37 @@ mod platform_entry {
             }
         }
 
-        Application::with_platform(shared.into_rc()).run(move |cx: &mut App| {
-            log::info!("android_main: run callback — opening AppRoot");
-            gpui_kit::init(cx);
-            let options = AppRootOptions {
-                layout: ProfileLayout::new(config_path.clone(), instances_dir.clone()),
-                default_relay: String::new(),
-                instance_id: None,
-                allow_local_vault: true,
-                operation_budget: std::time::Duration::from_secs(45),
-            };
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: None,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(|cx| AppRoot::new(options, cx));
-                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-                },
-            )
-            .expect("open AppRoot window on Android");
-        });
+        Application::with_platform(shared.into_rc())
+            // 与桌面 `main.rs` 的 `.with_assets(AppAssets)` 对齐：excalidraw 的
+            // 工具栏图标来自 `IconAssets`，只注册 gpui-pre 默认资产时找不到，
+            // 打开画布首帧就会失败。
+            .with_assets(AppAssets)
+            .run(move |cx: &mut App| {
+                log::info!("android_main: run callback — opening AppRoot");
+                gpui_kit::init(cx);
+                // 与桌面三条启动路径同样注册手绘字体（Excalifont / Virgil）。
+                // 漏掉时画布首次解析文本字体失败，cosmic-text 在 Android 上直接
+                // abort，表现为「打开画布就闪退」。`add_fonts` 幂等。
+                gpui_excalidraw::register_hand_drawn_fonts(cx);
+                let options = AppRootOptions {
+                    layout: ProfileLayout::new(config_path.clone(), instances_dir.clone()),
+                    default_relay: String::new(),
+                    instance_id: None,
+                    allow_local_vault: true,
+                    operation_budget: std::time::Duration::from_secs(45),
+                };
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: None,
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let view = cx.new(|cx| AppRoot::new(options, cx));
+                        cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                    },
+                )
+                .expect("open AppRoot window on Android");
+            });
         log::info!("android_main: Application.run returned");
     }
 }

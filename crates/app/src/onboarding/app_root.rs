@@ -6085,7 +6085,7 @@ impl Render for AppRoot {
             }
         }
         let body: gpui::AnyElement = match self.state {
-            State::Welcome => self.render_welcome(cx).into_any_element(),
+            State::Welcome => self.render_welcome(window, cx).into_any_element(),
             State::CreateForm => self.render_create_form(cx).into_any_element(),
             State::JoinForm => self.render_join_form(cx).into_any_element(),
             State::InvitePending => self.render_invite_pending(cx).into_any_element(),
@@ -6145,7 +6145,7 @@ impl Render for AppRoot {
                 let settings_entry = compact_action_button(
                     "app-root-settings",
                     crate::ui_text::sidebar_settings(),
-                    SETTINGS_ENTRY_WIDTH,
+                    touch_dimension(SETTINGS_ENTRY_WIDTH, TOUCH_SETTINGS_ENTRY_WIDTH),
                     cx,
                     |root, cx| root.open_settings(cx),
                 );
@@ -6982,10 +6982,25 @@ const VAULT_SIDEBAR_ACTION_WIDTH: f32 = 196.0;
 /// 动作行宽度的下限：再窄就放弃夹取（和旧实现一样允许溢出，不把按钮压成 0 宽）。
 const BOTTOM_ACTIONS_MIN_WIDTH: f32 = 140.0;
 
+// ADR 0037：Android 平板的底部动作行放大到 44dp 量级；桌面仍用上面的原值。
+const TOUCH_SETTINGS_ENTRY_WIDTH: f32 = 80.0;
+const TOUCH_BOTTOM_ACTIONS_MIN_WIDTH: f32 = 180.0;
+
+#[must_use]
+fn touch_dimension(base: f32, touch: f32) -> f32 {
+    if cfg!(target_os = "android") {
+        touch
+    } else {
+        base
+    }
+}
+
 /// 底部动作行的实际宽度：默认 196（侧栏宽度），窄窗口时夹进窗口（右侧留 8px）。
 fn bottom_actions_width(window_width: f32) -> f32 {
-    (window_width - (8.0 + RIBBON_WIDTH) - 8.0)
-        .clamp(BOTTOM_ACTIONS_MIN_WIDTH, VAULT_SIDEBAR_ACTION_WIDTH)
+    (window_width - (8.0 + RIBBON_WIDTH) - 8.0).clamp(
+        touch_dimension(BOTTOM_ACTIONS_MIN_WIDTH, TOUCH_BOTTOM_ACTIONS_MIN_WIDTH),
+        VAULT_SIDEBAR_ACTION_WIDTH,
+    )
 }
 
 /// 「管理仓库」一行（**渲染与测试共用**的投影：名字/路径/角色只有一份）。
@@ -9227,7 +9242,11 @@ impl AppRoot {
     ///
     /// 右栏三张卡各自展开小表单（不整页跳走）；真正的创建/加入在确认后进入
     /// `Working`，成功仍是既有备份页 / PENDING 等待页。
-    fn render_welcome(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        // ADR 0035/0036：窄屏（Windows 平板小窗口 / Android）时把左栏仓库列表
+        // 和右栏操作卡上下排列，避免固定 280px 侧栏把内容挤成逐字换行。
+        // 720px 与 AppShell 的 COMPACT_BREAKPOINT 保持一致。
+        let compact = window.bounds().size.width.as_f32() < 720.0;
         self.ensure_welcome_forms(cx);
         let entries = self.entries();
         let active_id = self
@@ -9444,24 +9463,33 @@ impl AppRoot {
         if entries.is_empty() && !has_local_row {
             list = list.child(hint_text(crate::ui_text::onboarding_welcome_empty()).w_full());
         }
-        let left = div()
-            .id("welcome-vault-scroll")
-            .w(px(280.0))
-            .flex_shrink_0()
-            .h_full()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .p(px(18.0))
-            .border_r_1()
-            .border_color(theme::sidebar_border())
-            .bg(theme::sidebar_bg())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_text(
-                crate::ui_text::onboarding_welcome_saved_vaults(),
-            ))
-            .child(list);
+        // 窄屏且没有已保存仓库时，左栏只有一行空提示，直接省略，把空间留给操作卡。
+        let left = if compact && entries.is_empty() && !has_local_row {
+            None
+        } else {
+            let mut left = div()
+                .id("welcome-vault-scroll")
+                .w(px(280.0))
+                .flex_shrink_0()
+                .h_full()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .p(px(18.0))
+                .border_r_1()
+                .border_color(theme::sidebar_border())
+                .bg(theme::sidebar_bg())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_text(
+                    crate::ui_text::onboarding_welcome_saved_vaults(),
+                ))
+                .child(list);
+            if compact {
+                left = left.w_full().h(px(144.0)).p(px(12.0));
+            }
+            Some(left)
+        };
 
         // ---- 右栏：大标题 + 三行操作卡 ----
         let mut right = div()
@@ -9745,15 +9773,21 @@ impl AppRoot {
             );
         }
 
-        div()
+        let mut root = div()
             .debug_selector(|| "app-root-welcome".to_string())
             .w_full()
             .flex_1()
             .min_h(px(0.0))
             .flex()
-            .flex_row()
-            .child(left)
-            .child(right)
+            .flex_row();
+        if compact {
+            root = root.flex_col();
+            right = right.p(px(14.0));
+        }
+        if let Some(left) = left {
+            root = root.child(left);
+        }
+        root.child(right)
     }
 
     fn render_create_form(&self, cx: &mut Context<Self>) -> gpui::Div {

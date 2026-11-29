@@ -208,6 +208,26 @@ pub fn find_app_class<'local>(
     env: &mut jni::Env<'local>,
     class_name: &str,
 ) -> Result<jni::objects::JClass<'local>, String> {
+    load_app_class(env, class_name, true)
+}
+
+/// 同 [`find_app_class`]，但**允许类不存在**。
+///
+/// 宿主可以选择不打包可选的 Java 辅助类（本应用就删掉了依赖相机/视频解码的
+/// `GpuiPlatformView`）。这类"缺席"是正常配置而不是错误：按 `debug` 记录、
+/// 不打 Java 异常栈，免得每次 resume/pause 都在 logcat 刷一条 `ClassNotFoundException`。
+fn find_optional_app_class<'local>(
+    env: &mut jni::Env<'local>,
+    class_name: &str,
+) -> Option<jni::objects::JClass<'local>> {
+    load_app_class(env, class_name, false).ok()
+}
+
+fn load_app_class<'local>(
+    env: &mut jni::Env<'local>,
+    class_name: &str,
+    required: bool,
+) -> Result<jni::objects::JClass<'local>, String> {
     let act = activity(env)?;
 
     // activity.getClassLoader() — call on the Context instance directly.
@@ -240,11 +260,18 @@ pub fn find_app_class<'local>(
         .and_then(|v| v.l())
         .map_err(|e| {
             // Print full Java stack trace to logcat, then clear.
-            env.exception_describe();
-            env.exception_clear();
-            let msg = format!("loadClass({class_name}) failed: {e}");
-            log::error!("{msg}");
-            msg
+            if required {
+                env.exception_describe();
+                env.exception_clear();
+                let msg = format!("loadClass({class_name}) failed: {e}");
+                log::error!("{msg}");
+                msg
+            } else {
+                env.exception_clear();
+                let msg = format!("loadClass({class_name}) skipped: optional class absent");
+                log::debug!("{msg}");
+                msg
+            }
         })?;
 
     log::debug!("find_app_class: loaded {class_name}");
@@ -1228,7 +1255,8 @@ pub fn run_event_loop(app: &AndroidApp) {
 /// Pause all platform views when the app goes to background.
 fn pause_platform_views() {
     let _ = with_env(|env| {
-        if let Ok(helper_class) = find_app_class(env, "dev.gpui.mobile.GpuiPlatformView") {
+        if let Some(helper_class) = find_optional_app_class(env, "dev.gpui.mobile.GpuiPlatformView")
+        {
             let _ = env.call_static_method(
                 &helper_class,
                 jni::jni_str!("pauseAll"),
@@ -1244,7 +1272,8 @@ fn pause_platform_views() {
 /// Resume all platform views when the app returns to foreground.
 fn resume_platform_views() {
     let _ = with_env(|env| {
-        if let Ok(helper_class) = find_app_class(env, "dev.gpui.mobile.GpuiPlatformView") {
+        if let Some(helper_class) = find_optional_app_class(env, "dev.gpui.mobile.GpuiPlatformView")
+        {
             let _ = env.call_static_method(
                 &helper_class,
                 jni::jni_str!("resumeAll"),
@@ -1260,7 +1289,8 @@ fn resume_platform_views() {
 /// Dispose all platform views during app shutdown.
 fn dispose_all_platform_views() {
     let _ = with_env(|env| {
-        if let Ok(helper_class) = find_app_class(env, "dev.gpui.mobile.GpuiPlatformView") {
+        if let Some(helper_class) = find_optional_app_class(env, "dev.gpui.mobile.GpuiPlatformView")
+        {
             let _ = env.call_static_method(
                 &helper_class,
                 jni::jni_str!("disposeAll"),
