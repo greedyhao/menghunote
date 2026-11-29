@@ -1122,3 +1122,150 @@ async fn local_vault_asset_gc_scan_then_clean(cx: &mut TestAppContext) {
         "清理后 assets 行必须消失"
     );
 }
+
+/// 首次扫描的孤儿（`orphan_since IS NULL`）必须显示为候选，并允许「清理…」做首次
+/// 标记；否则「附件列表里全是未引用资产、扫描却说没有」永远无法收敛（清理是唯一
+/// 的标记入口，而旧实现只允许 eligible > 0 时点清理）。
+#[gpui::test]
+async fn local_vault_asset_gc_first_scan_marks_candidates_instead_of_empty(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, layout) = temp_layout("asset-gc-mark");
+    let options = product_options(layout.clone());
+    let (root, cx) = cx.add_window_view(move |_window, cx| AppRoot::new(options, cx));
+    cx.run_until_parked();
+
+    let new_local = expect_bounds(cx, "welcome-new-local");
+    cx.simulate_click(new_local.center(), Modifiers::default());
+    cx.run_until_parked();
+    let confirm = expect_bounds(cx, "welcome-new-local-confirm");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let shell = root.update(cx, |root, _| {
+        root.main_shell().cloned().expect("Main 必须有 AppShell")
+    });
+    let vault = cx.update(|_window, app| shell.read(app).vault_handle());
+    let data = b"never-marked-orphan";
+    let hash = asset_content_hash(data);
+    insert_asset(&vault, &hash, data.len() as u64, Some("image/png"), data).expect("插入测试资产");
+    // 不设 orphan_since：模拟"首次被看到"的孤儿（首次扫描只标记）。
+
+    root.update(cx, |root, cx| root.open_settings(cx));
+    cx.run_until_parked();
+    let nav = expect_bounds(cx, "settings-nav-sync");
+    cx.simulate_click(nav.center(), Modifiers::default());
+    cx.run_until_parked();
+    scroll_settings_to(cx, "settings-asset-gc-status");
+    let scan = expect_bounds(cx, "settings-asset-gc-scan");
+    cx.simulate_click(scan.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let state = root.update(cx, |root, _| root.asset_gc_state().clone());
+    assert_eq!(state.phase, AssetGcPhase::Ready, "扫描必须完成：{state:?}");
+    assert!(
+        state.can_clean(),
+        "宽限期候选也必须能进入标记流程：{state:?}"
+    );
+    assert!(state.mark_only(), "首次扫描只能标记：{state:?}");
+    let line = state.status_line();
+    assert!(
+        line.contains("候选") || line.contains("candidates"),
+        "扫描必须显示候选计划（不能显示没有未引用资产）：{line}"
+    );
+
+    scroll_settings_to(cx, "settings-asset-gc-clean");
+    let clean = expect_bounds(cx, "settings-asset-gc-clean");
+    cx.simulate_click(clean.center(), Modifiers::default());
+    cx.run_until_parked();
+    scroll_settings_to(cx, "settings-asset-gc-confirm");
+    expect_bounds(cx, "settings-asset-gc-mark-only");
+    assert!(
+        ui_text::settings_asset_gc_mark_only(1, 7).contains('1'),
+        "只标记文案必须带候选数"
+    );
+    let confirm = expect_bounds(cx, "settings-asset-gc-confirm");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let state = root.update(cx, |root, _| root.asset_gc_state().clone());
+    assert_eq!(state.phase, AssetGcPhase::Done, "标记必须完成：{state:?}");
+    let report = state.report.as_ref().expect("必须有标记结果");
+    assert_eq!(report.marked_count, 1, "首次必须标记 1 个候选：{state:?}");
+    assert_eq!(report.purged_count, 0, "宽限期内不得删除字节：{state:?}");
+    let meta = asset_meta_by_hash(&vault, &hash)
+        .expect("读资产元数据")
+        .expect("宽限期内的资产必须还在");
+    assert!(
+        meta.orphan_since.is_some(),
+        "首次清理必须写入 orphan_since：{meta:?}"
+    );
+}
+
+/// 6×3 的纯色 PNG（解码后宽 6 高 3）。
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let buffer = image::RgbaImage::from_pixel(width, height, image::Rgba([200, 60, 40, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("测试 PNG 编码失败");
+    out.into_inner()
+}
+
+/// 图片行点击 → 后台解码 → 预览覆盖层显示真实图片；关闭后列表仍在。
+#[gpui::test]
+async fn local_vault_attachment_list_previews_images(cx: &mut TestAppContext) {
+    let (_dir, layout) = temp_layout("attachment-preview");
+    let options = product_options(layout.clone());
+    let (root, cx) = cx.add_window_view(move |_window, cx| AppRoot::new(options, cx));
+    cx.run_until_parked();
+
+    let new_local = expect_bounds(cx, "welcome-new-local");
+    cx.simulate_click(new_local.center(), Modifiers::default());
+    cx.run_until_parked();
+    let confirm = expect_bounds(cx, "welcome-new-local-confirm");
+    cx.simulate_click(confirm.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let shell = root.update(cx, |root, _| {
+        root.main_shell().cloned().expect("Main 必须有 AppShell")
+    });
+    let vault = cx.update(|_window, app| shell.read(app).vault_handle());
+    let data = png_bytes(6, 3);
+    let hash = asset_content_hash(&data);
+    insert_asset(&vault, &hash, data.len() as u64, Some("image/png"), &data).expect("插入测试 PNG");
+
+    root.update(cx, |root, cx| root.open_settings(cx));
+    cx.run_until_parked();
+    let nav = expect_bounds(cx, "settings-nav-sync");
+    cx.simulate_click(nav.center(), Modifiers::default());
+    cx.run_until_parked();
+    scroll_settings_to(cx, "settings-attachment-list-open");
+    let open = expect_bounds(cx, "settings-attachment-list-open");
+    cx.simulate_click(open.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let row = expect_bounds(cx, "attachment-row-0");
+    cx.simulate_click(row.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    let (has_image, line) = root.update(cx, |root, _| {
+        let preview = root
+            .attachment_preview_state()
+            .expect("点击图片行必须打开预览");
+        (preview.image().is_some(), preview.status_line())
+    });
+    assert!(has_image, "预览必须解码出图片：{line}");
+    expect_bounds(cx, "attachment-preview-overlay");
+    expect_bounds(cx, "attachment-preview-panel");
+    expect_bounds(cx, "attachment-preview-image");
+
+    let close = expect_bounds(cx, "attachment-preview-close");
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        root.update(cx, |root, _| root.attachment_preview_state().is_none()),
+        "关闭后预览必须卸载"
+    );
+    expect_bounds(cx, "attachment-list-panel");
+}

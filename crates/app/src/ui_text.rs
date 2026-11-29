@@ -1314,6 +1314,46 @@ pub fn settings_asset_gc_error(reason: &str) -> String {
     t_with(msg::settings::ASSET_GC_ERROR, &[("reason", reason)])
 }
 
+/// 没有候选时的保护根明细（说明「附件列表里看得到但扫描没有候选」）。
+#[must_use]
+pub fn settings_asset_gc_protected(
+    total: u64,
+    refs: u64,
+    versions: u64,
+    sync: u64,
+    baseline: u64,
+    missing: u64,
+) -> String {
+    let total = total.to_string();
+    let refs = refs.to_string();
+    let versions = versions.to_string();
+    let sync = sync.to_string();
+    let baseline = baseline.to_string();
+    let missing = missing.to_string();
+    t_with(
+        msg::settings::ASSET_GC_PROTECTED,
+        &[
+            ("total", &total),
+            ("refs", &refs),
+            ("versions", &versions),
+            ("sync", &sync),
+            ("baseline", &baseline),
+            ("missing", &missing),
+        ],
+    )
+}
+
+/// 首次清理只标记（不删除）时的二次确认说明。
+#[must_use]
+pub fn settings_asset_gc_mark_only(count: u64, days: i64) -> String {
+    let count = count.to_string();
+    let days = days.to_string();
+    t_with(
+        msg::settings::ASSET_GC_MARK_ONLY,
+        &[("count", &count), ("days", &days)],
+    )
+}
+
 /// 「查看所有附件…」按钮。
 #[must_use]
 pub fn settings_attachment_list_open() -> String {
@@ -1441,6 +1481,51 @@ pub fn settings_attachment_list_name(hash: &str) -> String {
 #[must_use]
 pub fn settings_attachment_list_unknown() -> String {
     t(msg::settings::ATTACHMENT_LIST_UNKNOWN)
+}
+
+/// 附件预览标题。
+#[must_use]
+pub fn settings_attachment_preview_title() -> String {
+    t(msg::settings::ATTACHMENT_PREVIEW_TITLE)
+}
+
+/// 附件预览关闭提示。
+#[must_use]
+pub fn settings_attachment_preview_hint() -> String {
+    t(msg::settings::ATTACHMENT_PREVIEW_HINT)
+}
+
+/// 附件预览解码中。
+#[must_use]
+pub fn settings_attachment_preview_loading() -> String {
+    t(msg::settings::ATTACHMENT_PREVIEW_LOADING)
+}
+
+/// 附件预览：不是可预览的图片。
+#[must_use]
+pub fn settings_attachment_preview_unsupported() -> String {
+    t(msg::settings::ATTACHMENT_PREVIEW_UNSUPPORTED)
+}
+
+/// 附件预览失败（错误原文不翻译）。
+#[must_use]
+pub fn settings_attachment_preview_failed(reason: &str) -> String {
+    t_with(
+        msg::settings::ATTACHMENT_PREVIEW_FAILED,
+        &[("reason", reason)],
+    )
+}
+
+/// 附件预览：本机没有字节。
+#[must_use]
+pub fn settings_attachment_preview_missing() -> String {
+    t(msg::settings::ATTACHMENT_PREVIEW_MISSING)
+}
+
+/// 附件预览「关闭」。
+#[must_use]
+pub fn settings_attachment_preview_close() -> String {
+    t(msg::settings::ATTACHMENT_PREVIEW_CLOSE)
 }
 
 /// 实例未打开时的指纹占位。

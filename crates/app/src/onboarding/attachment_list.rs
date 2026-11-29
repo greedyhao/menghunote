@@ -4,9 +4,12 @@
 //! `menghunote_storage::list_asset_usage`。窗口按「已引用 → 未引用 → 仅占位」
 //! 排序，方便先看正常附件、再看可清理候选。
 
+use std::sync::Arc;
+
 use menghunote_storage::AssetUsage;
 
 use crate::dev_sync::vault_size::format_bytes;
+use crate::editor::object_image::DecodedImage;
 
 /// 全部附件窗口的状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,6 +205,103 @@ pub fn refs_line(usage: &AssetUsage) -> Option<String> {
     (usage.ref_count > 0).then(|| crate::ui_text::settings_attachment_list_refs(usage.ref_count))
 }
 
+/// 行上的字节大小；仅占位（无本地字节）返回 `—`。
+#[must_use]
+pub fn size_label(usage: &AssetUsage) -> String {
+    if !usage.asset.has_data {
+        return "—".to_owned();
+    }
+    usage
+        .asset
+        .byte_len
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .map_or_else(|| "—".to_owned(), format_bytes)
+}
+
+/// 这一行能不能打开图片预览。
+///
+/// 只按**媒体类型**做粗筛：图片类型、未知类型（`application/octet-stream` / 无媒体
+/// 类型，导入时扩展名缺失会落到这里，字节仍可能是图片）才可点；真正的格式判断由
+/// 后台 `decode_image` 按字节完成（不信任扩展名、不执行 SVG）。
+#[must_use]
+pub fn can_preview(usage: &AssetUsage) -> bool {
+    usage.asset.has_data
+        && match usage.asset.media_type.as_deref() {
+            None => true,
+            Some(media) => media.starts_with("image/") || media == "application/octet-stream",
+        }
+}
+
+/// 图片预览的解码状态。
+#[derive(Debug, Clone)]
+pub enum AttachmentPreviewStatus {
+    /// 后台读取/解码中。
+    Loading,
+    /// 已解码首帧。
+    Ready(Arc<DecodedImage>),
+    /// 字节不是可解码的图片（SVG / PDF / 其它格式）。
+    Unsupported,
+    /// 读取/解码失败（错误原文不翻译）。
+    Failed(String),
+}
+
+/// 「全部附件」窗口里的图片预览覆盖层状态。
+#[derive(Debug, Clone)]
+pub struct AttachmentPreviewState {
+    /// 被预览资产的内容哈希。
+    pub hash: [u8; 32],
+    /// 展示名（与列表行一致）。
+    pub name: String,
+    /// 媒体类型短标签。
+    pub media: String,
+    /// 字节大小文案。
+    pub size: String,
+    /// 解码状态。
+    pub status: AttachmentPreviewStatus,
+}
+
+impl AttachmentPreviewState {
+    /// 打开预览时先显示加载态。
+    #[must_use]
+    pub fn loading(usage: &AssetUsage) -> Self {
+        Self {
+            hash: usage.asset.asset_hash,
+            name: display_name(usage),
+            media: media_label(usage.asset.media_type.as_deref()),
+            size: size_label(usage),
+            status: AttachmentPreviewStatus::Loading,
+        }
+    }
+
+    /// 预览覆盖层的一行状态文案。
+    #[must_use]
+    pub fn status_line(&self) -> String {
+        match &self.status {
+            AttachmentPreviewStatus::Loading => {
+                crate::ui_text::settings_attachment_preview_loading()
+            }
+            AttachmentPreviewStatus::Ready(decoded) => {
+                format!("{}×{} · {}", decoded.width, decoded.height, self.size)
+            }
+            AttachmentPreviewStatus::Unsupported => {
+                crate::ui_text::settings_attachment_preview_unsupported()
+            }
+            AttachmentPreviewStatus::Failed(error) => {
+                crate::ui_text::settings_attachment_preview_failed(error)
+            }
+        }
+    }
+
+    /// 已解码的图片（`None` = 加载中/不支持/失败）。
+    #[must_use]
+    pub fn image(&self) -> Option<&Arc<DecodedImage>> {
+        match &self.status {
+            AttachmentPreviewStatus::Ready(decoded) => Some(decoded),
+            _ => None,
+        }
+    }
+}
+
 fn short_hash(hash: &[u8; 32]) -> String {
     hash.iter()
         .take(4)
@@ -291,5 +391,40 @@ mod tests {
         let failed = AttachmentListState::failed("库忙");
         assert!(!failed.is_empty());
         assert!(failed.summary_line().contains("库忙"));
+    }
+
+    #[test]
+    fn previewable_rows_are_images_and_unknown_binary_only() {
+        let mut image = usage(0, true, None);
+        assert!(can_preview(&image), "图片且有字节必须可预览");
+        // 扩展名缺失 → octet-stream：字节仍可能是图片，允许尝试解码。
+        image.asset.media_type = Some("application/octet-stream".to_owned());
+        assert!(can_preview(&image));
+        image.asset.media_type = None;
+        assert!(can_preview(&image));
+        image.asset.media_type = Some("application/pdf".to_owned());
+        assert!(!can_preview(&image), "PDF 不进入图片预览");
+        image.asset.media_type = Some("text/plain".to_owned());
+        assert!(!can_preview(&image), "文本不进入图片预览");
+        // 仅占位（没有本地字节）永远不预览。
+        let mut placeholder = usage(0, false, None);
+        placeholder.asset.media_type = Some("image/png".to_owned());
+        assert!(!can_preview(&placeholder));
+    }
+
+    #[test]
+    fn preview_state_starts_loading_and_reports_decode_outcomes() {
+        let usage = usage(0, true, None);
+        let mut preview = AttachmentPreviewState::loading(&usage);
+        assert_eq!(preview.name, "附件-abababab.png");
+        assert_eq!(preview.media, "PNG");
+        assert_eq!(preview.size, "2.0 KiB");
+        assert!(preview.image().is_none());
+        assert!(preview.status_line().contains("解码"));
+
+        preview.status = AttachmentPreviewStatus::Unsupported;
+        assert!(preview.status_line().contains("PNG"));
+        preview.status = AttachmentPreviewStatus::Failed("字节损坏".to_owned());
+        assert!(preview.status_line().contains("字节损坏"));
     }
 }

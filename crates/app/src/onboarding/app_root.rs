@@ -110,6 +110,7 @@
 //! | `settings-attachment-list-open` | 「查看所有附件…」入口（打开全部附件覆盖层） |
 //! | `attachment-list-panel` / `attachment-list-list` / `attachment-list-summary` / `attachment-list-count` | 全部附件覆盖层：列表/摘要/条数 |
 //! | `attachment-list-refresh` / `attachment-list-close` / `attachment-list-loading` / `attachment-list-empty` / `attachment-list-error` / `attachment-row-<i>` | 刷新/关闭/加载/空态/错误/行 |
+//! | `attachment-preview-overlay` / `attachment-preview-panel` / `attachment-preview-image` / `attachment-preview-status` / `attachment-preview-close` | 图片预览遮罩/面板/图片/加载或失败文案/关闭（点击图片行打开） |
 //! | `settings-vault-size` | 「仓库大小」一行（主库+WAL/资产/待同步/待应用；只读快照） |
 //! | `settings-close` | 非 relay 分类的关闭按钮（即时设置已保存） |
 //! | `settings-error` / `settings-notice` | relay 分类的内联错误 / 提示（含「重启后生效」） |
@@ -128,12 +129,12 @@ use anyhow::bail;
 use gpui::prelude::*;
 use gpui::MouseDownEvent;
 use gpui::{
-    div, px, App, ClipboardItem, Context, Entity, FocusHandle, IntoElement, MouseButton,
-    PathPromptOptions, Render, SharedString, Window,
+    div, img, px, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, ImageSource,
+    IntoElement, MouseButton, ObjectFit, PathPromptOptions, Render, SharedString, Window,
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use menghunote_storage::{SyncContext, Vault};
+use menghunote_storage::{AssetUsage, SyncContext, Vault};
 use menghunote_sync::create_link::{CreateLink, CreateTicket};
 use menghunote_sync::http_relay::Clock as _;
 use menghunote_sync::trace::Level as TraceLevel;
@@ -147,7 +148,8 @@ use crate::shell::{AppShell, RIBBON_WIDTH};
 use crate::shortcuts::{CommandId, KeyCombo};
 
 use super::attachment_list::{
-    display_name, media_label, notes_line, refs_line, status_line, AttachmentListState,
+    can_preview, display_name, media_label, notes_line, refs_line, size_label, status_line,
+    AttachmentListState, AttachmentPreviewState, AttachmentPreviewStatus,
 };
 use super::create::{CreateEvent, CreateJob, CreateOutcome, CreateRequest, CREATE_PUMP_INTERVAL};
 use super::fingerprint::FingerprintState;
@@ -179,6 +181,16 @@ pub const DEFAULT_OPERATION_BUDGET: Duration = Duration::from_secs(120);
 /// 生产按真实单调时钟节流；headless 测试用
 /// `cx.executor().advance_clock(INVITE_AUTO_CHECK_INTERVAL)` 推进虚拟时钟，不 sleep。
 pub const INVITE_AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 附件预览后台读取/解码的错误分类（`Unsupported` 单独区分，用固定文案）。
+enum AttachmentPreviewLoad {
+    /// 字节不是可解码的图片（SVG / PDF / 其它格式）。
+    Unsupported,
+    /// 本机没有字节（占位/尚未同步）。
+    Missing,
+    /// 读取或解码失败（错误原文不翻译）。
+    Failed(String),
+}
 
 /// `AppRoot` 的构造参数（测试注入目录/relay/instance id）。
 #[derive(Debug, Clone)]
@@ -613,6 +625,10 @@ pub struct AppRoot {
     attachment_list: Option<AttachmentListState>,
     /// 附件列表异步读取代次；关闭/重开时递增，丢弃过期结果。
     attachment_list_generation: u64,
+    /// 附件图片预览覆盖层（挂在「全部附件」之上；`None` = 关闭）。
+    attachment_preview: Option<AttachmentPreviewState>,
+    /// 预览后台解码代次；关闭/切换预览时递增，丢弃过期结果。
+    attachment_preview_generation: u64,
     /// 打开设置页时的本地仓库大小快照（切到「同步」分类/重新打开时重算）。
     vault_size: Option<VaultSizeReport>,
     /// 设置页「未引用资产」清理状态（本机 GC；见 `dev_sync::asset_gc`）。
@@ -745,6 +761,8 @@ impl AppRoot {
             sync_log: None,
             attachment_list: None,
             attachment_list_generation: 0,
+            attachment_preview: None,
+            attachment_preview_generation: 0,
             vault_size: None,
             asset_gc: crate::dev_sync::AssetGcState::default(),
             settings_management_open: false,
@@ -1883,6 +1901,12 @@ impl AppRoot {
         self.attachment_list.as_ref()
     }
 
+    /// 测试/诊断：当前附件图片预览状态。
+    #[must_use]
+    pub fn attachment_preview_state(&self) -> Option<&AttachmentPreviewState> {
+        self.attachment_preview.as_ref()
+    }
+
     /// 打开「全部附件」窗口：后台读取 `assets` 全部行 + 引用计数。
     fn open_attachment_list(&mut self, cx: &mut Context<Self>) {
         if self.settings.is_none() {
@@ -1905,6 +1929,7 @@ impl AppRoot {
 
     /// 关闭「全部附件」窗口（设置页保持打开）。
     fn close_attachment_list(&mut self, cx: &mut Context<Self>) {
+        self.reset_attachment_preview();
         if self.attachment_list.take().is_some() {
             self.attachment_list_generation = self.attachment_list_generation.wrapping_add(1);
             cx.notify();
@@ -1915,6 +1940,7 @@ impl AppRoot {
     fn reset_attachment_list(&mut self) {
         self.attachment_list = None;
         self.attachment_list_generation = self.attachment_list_generation.wrapping_add(1);
+        self.reset_attachment_preview();
     }
 
     /// 异步读取附件列表；代次不匹配（关闭/重开）时丢弃结果。
@@ -1945,6 +1971,76 @@ impl AppRoot {
             });
         })
         .detach();
+    }
+
+    /// 打开附件图片预览：后台读取本地字节并解码（不阻塞 UI）。
+    ///
+    /// 只对 [`can_preview`] 的行开放；真正的格式判断交给后台 `decode_image`（按字节
+    /// 判定，不信任扩展名）。关闭/切换预览会递增代次，迟到的解码结果被丢弃。
+    fn open_attachment_preview(&mut self, usage: AssetUsage, cx: &mut Context<Self>) {
+        if !can_preview(&usage) {
+            return;
+        }
+        let Some(shell) = self.main.clone() else {
+            return;
+        };
+        let vault = shell.read(cx).vault_handle();
+        self.attachment_preview_generation = self.attachment_preview_generation.wrapping_add(1);
+        let generation = self.attachment_preview_generation;
+        let hash = usage.asset.asset_hash;
+        self.attachment_preview = Some(AttachmentPreviewState::loading(&usage));
+        cx.notify();
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match menghunote_storage::asset_bytes(&vault, hash) {
+                        Ok(Some(bytes)) => crate::editor::object_image::decode_image(&bytes)
+                            .map_err(|error| match error {
+                                crate::editor::object_image::ImageLoadError::Unsupported => {
+                                    AttachmentPreviewLoad::Unsupported
+                                }
+                                other => AttachmentPreviewLoad::Failed(other.to_string()),
+                            }),
+                        Ok(None) => Err(AttachmentPreviewLoad::Missing),
+                        Err(error) => Err(AttachmentPreviewLoad::Failed(error.to_string())),
+                    }
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                if root.attachment_preview_generation != generation {
+                    return;
+                }
+                let Some(preview) = root.attachment_preview.as_mut() else {
+                    return;
+                };
+                preview.status = match result {
+                    Ok(decoded) => AttachmentPreviewStatus::Ready(std::sync::Arc::new(decoded)),
+                    Err(AttachmentPreviewLoad::Unsupported) => AttachmentPreviewStatus::Unsupported,
+                    Err(AttachmentPreviewLoad::Missing) => AttachmentPreviewStatus::Failed(
+                        crate::ui_text::settings_attachment_preview_missing(),
+                    ),
+                    Err(AttachmentPreviewLoad::Failed(error)) => {
+                        AttachmentPreviewStatus::Failed(error)
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 关闭附件图片预览（「全部附件」窗口保持打开）。
+    fn close_attachment_preview(&mut self, cx: &mut Context<Self>) {
+        self.reset_attachment_preview();
+        cx.notify();
+    }
+
+    /// 卸载预览并让正在跑的解码结果失效（不 `notify`，由调用方决定）。
+    fn reset_attachment_preview(&mut self) {
+        if self.attachment_preview.take().is_some() {
+            self.attachment_preview_generation = self.attachment_preview_generation.wrapping_add(1);
+        }
     }
 
     fn open_sync_log(&mut self, cx: &mut Context<Self>) {
@@ -7491,15 +7587,7 @@ impl AppRoot {
         for (index, usage) in state.entries.iter().enumerate() {
             let name = display_name(usage);
             let media = media_label(usage.asset.media_type.as_deref());
-            let size = if usage.asset.has_data {
-                usage
-                    .asset
-                    .byte_len
-                    .and_then(|bytes| u64::try_from(bytes).ok())
-                    .map_or_else(|| "—".to_owned(), crate::dev_sync::vault_size::format_bytes)
-            } else {
-                "—".to_owned()
-            };
+            let size = size_label(usage);
             let status = status_line(usage);
             let status_color = if !usage.asset.has_data {
                 theme::danger_text()
@@ -7517,7 +7605,7 @@ impl AppRoot {
             }
             let meta = meta.join(" · ");
             let selector = format!("attachment-row-{index}");
-            let row = div()
+            let mut row = div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector)
                 .w_full()
@@ -7573,6 +7661,19 @@ impl AppRoot {
                             .child(SharedString::from(meta)),
                     )
                 });
+            // 图片行可点开预览：手形指针 + 悬停底色（与侧栏行一致），点击不关闭列表。
+            if can_preview(usage) {
+                let usage = usage.clone();
+                row = row
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.bg(theme::sidebar_selected_bg()))
+                    .on_click(
+                        cx.listener(move |root, _event: &gpui::ClickEvent, _window, cx| {
+                            root.open_attachment_preview(usage.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    );
+            }
             list = list.child(row);
         }
         if state.loading {
@@ -7677,16 +7778,135 @@ impl AppRoot {
             )
             .child(list);
 
+        let mut backdrop = div()
+            .id("app-root-attachment-list-backdrop")
+            .debug_selector(|| "app-root-attachment-list-backdrop".to_string())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay_scrim())
+            .occlude()
+            .on_scroll(
+                cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
+                root.close_attachment_list(cx);
+                cx.stop_propagation();
+            }))
+            .child(panel);
+        // 预览覆盖层画在列表之上（同一遮罩容器内的后一个绝对定位子节点）。
+        if let Some(preview) = self.render_attachment_preview(cx) {
+            backdrop = backdrop.child(preview);
+        }
+        Some(backdrop.into_any_element())
+    }
+
+    /// 附件图片预览覆盖层：全窗口遮罩 + 自适应图片 + 标题/关闭。
+    ///
+    /// `None` = 没有打开的预览。点击任意处或 `Esc` 关闭（`Esc` 由设置页按键
+    /// 处理统一分派）；滚轮不穿透到列表/正文。
+    fn render_attachment_preview(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let preview = self.attachment_preview.as_ref()?;
+        let body = if let Some(decoded) = preview.image() {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div().w(gpui::relative(0.92)).h(gpui::relative(0.92)).child(
+                        img(ImageSource::Render(std::sync::Arc::clone(&decoded.image)))
+                            .debug_selector(|| "attachment-preview-image".to_string())
+                            .object_fit(ObjectFit::Contain)
+                            .size_full(),
+                    ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .debug_selector(|| "attachment-preview-status".to_string())
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(24.0))
+                .text_size(px(12.0))
+                .text_color(theme::status_bar_text())
+                .child(SharedString::from(preview.status_line()))
+                .into_any_element()
+        };
+
+        let panel = div()
+            .id("attachment-preview-panel")
+            .debug_selector(|| "attachment-preview-panel".to_string())
+            .w(gpui::relative(0.9))
+            .h(gpui::relative(0.9))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(12.0))
+            .bg(theme::menu_bg())
+            .border_1()
+            .border_color(theme::sidebar_border())
+            .rounded_md()
+            .shadow_lg()
+            .child(title_text(
+                crate::ui_text::settings_attachment_preview_title(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(theme::text_color())
+                            .child(SharedString::from(preview.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(format!(
+                                "{} · {}",
+                                preview.media, preview.size
+                            ))),
+                    )
+                    .child(action_button(
+                        "attachment-preview-close",
+                        crate::ui_text::settings_attachment_preview_close(),
+                        false,
+                        false,
+                        cx,
+                        |root, cx| root.close_attachment_preview(cx),
+                    )),
+            )
+            .child(body)
+            .child(hint_text(crate::ui_text::settings_attachment_preview_hint()));
+
         Some(
             div()
-                .id("app-root-attachment-list-backdrop")
-                .debug_selector(|| "app-root-attachment-list-backdrop".to_string())
+                .id("attachment-preview-overlay")
+                .debug_selector(|| "attachment-preview-overlay".to_string())
                 .absolute()
                 .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(theme::overlay_scrim())
+                .bg(theme::image_overlay_bg())
                 .occlude()
                 .on_scroll(
                     cx.listener(|_root, _event: &gpui::ScrollEvent, _window, cx| {
@@ -7694,7 +7914,7 @@ impl AppRoot {
                     }),
                 )
                 .on_click(cx.listener(|root, _event: &gpui::ClickEvent, _window, cx| {
-                    root.close_attachment_list(cx);
+                    root.close_attachment_preview(cx);
                     cx.stop_propagation();
                 }))
                 .child(panel)
@@ -8306,6 +8526,28 @@ impl AppRoot {
                         ),
                 );
                 if self.asset_gc.confirming() {
+                    // 首次清理只标记：在确认按钮上方明确写清「不删除任何字节」。
+                    if self.asset_gc.mark_only() {
+                        let candidates = self
+                            .asset_gc
+                            .plan
+                            .as_ref()
+                            .map_or(0, |plan| plan.report.candidate_count);
+                        content = content.child(
+                            div()
+                                .debug_selector(|| "settings-asset-gc-mark-only".to_string())
+                                .w_full()
+                                .text_size(px(11.0))
+                                .text_color(theme::search_warn_text())
+                                .child(SharedString::from(
+                                    crate::ui_text::settings_asset_gc_mark_only(
+                                        candidates,
+                                        menghunote_storage::ASSET_GC_DEFAULT_GRACE_SECS
+                                            / (24 * 60 * 60),
+                                    ),
+                                )),
+                        );
+                    }
                     content = content.child(
                         div()
                             .debug_selector(|| "settings-asset-gc-confirm-row".to_string())
@@ -8510,8 +8752,10 @@ impl AppRoot {
                         .on_key_down(cx.listener(
                             |root, event: &gpui::KeyDownEvent, _window, cx| {
                                 if event.keystroke.key == "escape" {
-                                    // 子层顺序：附件窗口 → 同步日志 → 设置页。
-                                    if root.attachment_list.is_some() {
+                                    // 子层顺序：附件预览 → 附件窗口 → 同步日志 → 设置页。
+                                    if root.attachment_preview.is_some() {
+                                        root.close_attachment_preview(cx);
+                                    } else if root.attachment_list.is_some() {
                                         root.close_attachment_list(cx);
                                     } else if root.sync_log.take().is_some() {
                                         cx.notify();

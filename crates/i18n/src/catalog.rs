@@ -216,11 +216,19 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "保护根无法解析，已停止清理（未删除任何字节）",
     ),
     ("settings.asset_gc.error", "资产清理失败：{reason}"),
+    (
+        "settings.asset_gc.protected",
+        "没有可清理资产：共 {total} 个，正文引用 {refs} · 历史版本 {versions} · 同步队列 {sync} · 基线 {baseline} · 仅占位 {missing}（保护根计数可能重叠）",
+    ),
+    (
+        "settings.asset_gc.mark_only",
+        "本次只会标记 {count} 个候选（不删除任何字节）；{days} 天后才能清理。",
+    ),
     ("settings.attachment_list.open", "查看所有附件…"),
     ("settings.attachment_list.title", "全部附件"),
     (
         "settings.attachment_list.hint",
-        "本机 assets 表里的全部附件；名称优先取正文链接文字，没有则用内容哈希；已引用、未引用和仅占位（未下载）都会列出。",
+        "本机 assets 表里的全部附件；名称优先取正文链接文字，没有则用内容哈希；已引用、未引用和仅占位（未下载）都会列出。点击图片行可预览。",
     ),
     ("settings.attachment_list.refresh", "刷新"),
     ("settings.attachment_list.close", "关闭"),
@@ -243,6 +251,28 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.attachment_list.more", " 等 {count} 篇"),
     ("settings.attachment_list.name", "附件-{hash}"),
     ("settings.attachment_list.unknown", "未知"),
+    ("settings.attachment_list.preview_title", "附件预览"),
+    (
+        "settings.attachment_list.preview_hint",
+        "点击任意处或按 Esc 关闭",
+    ),
+    (
+        "settings.attachment_list.preview_loading",
+        "正在解码图片…",
+    ),
+    (
+        "settings.attachment_list.preview_unsupported",
+        "该附件不是可预览的图片（支持 PNG / JPEG / WebP / GIF）",
+    ),
+    (
+        "settings.attachment_list.preview_failed",
+        "预览失败：{reason}",
+    ),
+    (
+        "settings.attachment_list.preview_missing",
+        "附件字节不在本机（可能尚未同步）",
+    ),
+    ("settings.attachment_list.preview_close", "关闭"),
     (
         "settings.relay.auto_mode",
         "relay 模式：按地址自动识别（https:// → remote_tls；http:// loopback → local_dev，仅 dev-sync 构建）；不再手动选择模式。",
@@ -1563,11 +1593,19 @@ pub const EN: &[(&str, &str)] = &[
         "Protection roots could not be parsed; cleanup stopped (nothing deleted)",
     ),
     ("settings.asset_gc.error", "Asset cleanup failed: {reason}"),
+    (
+        "settings.asset_gc.protected",
+        "Nothing to clean: {total} total; referenced {refs} · version history {versions} · sync queue {sync} · baseline {baseline} · placeholders {missing} (protection-root counts may overlap)",
+    ),
+    (
+        "settings.asset_gc.mark_only",
+        "This run only marks {count} candidates (nothing is deleted); cleanable after {days} days.",
+    ),
     ("settings.attachment_list.open", "View all attachments…"),
     ("settings.attachment_list.title", "All attachments"),
     (
         "settings.attachment_list.hint",
-        "Every attachment in the local assets table. Names come from note links when available, otherwise the content hash; referenced, unreferenced, and placeholder rows are listed.",
+        "Every attachment in the local assets table. Names come from note links when available, otherwise the content hash; referenced, unreferenced, and placeholder rows are listed. Click an image row to preview it.",
     ),
     ("settings.attachment_list.refresh", "Refresh"),
     ("settings.attachment_list.close", "Close"),
@@ -1593,6 +1631,28 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.attachment_list.more", " and {count} more"),
     ("settings.attachment_list.name", "attachment-{hash}"),
     ("settings.attachment_list.unknown", "Unknown"),
+    ("settings.attachment_list.preview_title", "Attachment preview"),
+    (
+        "settings.attachment_list.preview_hint",
+        "Click anywhere or press Esc to close",
+    ),
+    (
+        "settings.attachment_list.preview_loading",
+        "Decoding image…",
+    ),
+    (
+        "settings.attachment_list.preview_unsupported",
+        "This attachment is not a previewable image (PNG / JPEG / WebP / GIF only)",
+    ),
+    (
+        "settings.attachment_list.preview_failed",
+        "Preview failed: {reason}",
+    ),
+    (
+        "settings.attachment_list.preview_missing",
+        "The attachment bytes are not on this device (maybe not synced yet)",
+    ),
+    ("settings.attachment_list.preview_close", "Close"),
     (
         "settings.relay.auto_mode",
         "Relay mode: inferred from the address (https:// -> remote_tls; http:// loopback -> local_dev, dev-sync builds only); no manual mode selection.",
@@ -2880,7 +2940,7 @@ mod tests {
     /// 占位符必须成对、只允许已知名字（防止模板拼写错误静默留在 UI 上）。
     #[test]
     fn placeholders_are_balanced_and_known() {
-        const ALLOWED: [&str; 87] = [
+        const ALLOWED: [&str; 91] = [
             "count",
             "mode",
             "theme",
@@ -2988,6 +3048,11 @@ mod tests {
             "unreferenced",
             "missing",
             "titles",
+            // 资产 GC 保护根明细（2026-11-28）：总数与各保护根计数都是动态数字。
+            "total",
+            "versions",
+            "sync",
+            "baseline",
         ];
         for locale in Locale::ALL {
             for (key, text) in entries(locale) {

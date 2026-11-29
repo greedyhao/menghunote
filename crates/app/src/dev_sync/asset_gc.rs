@@ -116,11 +116,22 @@ impl AssetGcState {
         !self.busy()
     }
 
-    /// 「清理…」是否可点：有计划、没有 fail-closed、且存在可立即清理候选。
+    /// 「清理…」是否可点：有计划、没有 fail-closed、且存在候选（首次只标记，不删除）。
     #[must_use]
     pub fn can_clean(&self) -> bool {
         matches!(self.phase, AssetGcPhase::Ready | AssetGcPhase::Confirming)
-            && self.plan.as_ref().is_some_and(AssetGcPlan::has_eligible)
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| !plan.fail_closed && plan.report.candidate_count > 0)
+    }
+
+    /// 本次清理是否只会**标记**（候选都还在宽限期，一个字节都不会删）。
+    #[must_use]
+    pub fn mark_only(&self) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            !plan.fail_closed && plan.report.candidate_count > 0 && plan.eligible_count == 0
+        })
     }
 
     /// 是否处于二次确认态（显示「确认清理 / 取消」）。
@@ -144,6 +155,13 @@ impl AssetGcState {
             if report.fail_closed {
                 return crate::ui_text::settings_asset_gc_fail_closed();
             }
+            // 首次清理只标记时不要显示「已清理 0 个 / 0 B」这种容易误解的行。
+            if report.purged_count == 0 && report.marked_count > 0 {
+                return crate::ui_text::settings_asset_gc_marked(
+                    report.marked_count,
+                    ASSET_GC_DEFAULT_GRACE_SECS / (24 * 60 * 60),
+                );
+            }
             let mut line = crate::ui_text::settings_asset_gc_done(
                 report.purged_count,
                 &format_bytes(report.purged_bytes),
@@ -165,9 +183,23 @@ impl AssetGcState {
         if plan.fail_closed {
             return crate::ui_text::settings_asset_gc_fail_closed();
         }
-        if !plan.has_eligible() {
-            return crate::ui_text::settings_asset_gc_empty();
+        if plan.report.candidate_count == 0 {
+            // 没有候选：区分「真的没有资产」与「有资产但都被保护根挡住」。
+            // 后者正是「附件列表里看得到、扫描却没有候选」的常见原因，必须给出计数。
+            if plan.report.total_assets == 0 {
+                return crate::ui_text::settings_asset_gc_empty();
+            }
+            return crate::ui_text::settings_asset_gc_protected(
+                plan.report.total_assets,
+                plan.report.protected_by_refs,
+                plan.report.protected_by_versions,
+                plan.report.protected_by_sync,
+                plan.report.protected_by_baseline,
+                plan.report.protected_by_no_bytes,
+            );
         }
+        // 有候选就必须显示计划，即使都还在宽限期（eligible = 0）：否则用户会以为
+        // 「扫描没找到附件」，而附件列表里明明列着这些未引用资产。
         crate::ui_text::settings_asset_gc_plan(
             plan.report.candidate_count,
             &format_bytes(plan.report.candidate_bytes),
@@ -216,16 +248,77 @@ mod tests {
     }
 
     #[test]
-    fn scan_without_eligible_candidates_shows_empty_and_disables_clean() {
+    fn first_scan_shows_plan_and_allows_marking_within_grace() {
+        // 回归：首次扫描的孤儿 `orphan_since = NULL`，eligible = 0。旧实现显示
+        // 「没有未引用资产」并禁用「清理…」，与「全部附件」窗口里的未引用行矛盾，
+        // 而且永远无法首次标记（清理是唯一标记入口）。
         let mut state = AssetGcState::default();
         state.begin_scan();
         assert!(state.busy());
         assert!(!state.can_scan());
         state.scan_finished(plan_with(false));
         assert_eq!(state.phase, AssetGcPhase::Ready);
+        assert!(state.can_clean(), "宽限期候选也必须能进入标记流程");
+        assert!(state.mark_only(), "没有可立即清理候选 = 本次只标记");
+        let line = state.status_line();
+        assert!(line.contains('1'), "状态行必须显示候选数：{line}");
+        assert!(line.contains("2048") || line.contains("2.0 KiB"), "{line}");
+        assert!(state.begin_confirm());
+        assert!(state.begin_purge());
+        state.purge_finished(AssetGcPurgeReport {
+            marked_count: 1,
+            ..AssetGcPurgeReport::default()
+        });
+        let line = state.status_line();
+        assert!(line.contains('1'), "标记结果必须显示数量：{line}");
+        assert!(
+            !line.contains("已清理 0"),
+            "只标记时不得显示「已清理 0」：{line}"
+        );
+    }
+
+    #[test]
+    fn no_candidates_explains_protection_roots_instead_of_claiming_empty() {
+        // 附件列表里看得到、扫描却没有候选：必须解释是被保护根挡住，而不是
+        // 一句「没有未引用资产」。
+        let mut report = AssetGcReport {
+            total_assets: 8,
+            assets_with_data: 8,
+            protected_by_refs: 2,
+            protected_by_versions: 5,
+            protected_by_sync: 1,
+            protected_by_baseline: 0,
+            protected_by_no_bytes: 0,
+            protected_total: 8,
+            ..AssetGcReport::default()
+        };
+        report.candidate_count = 0;
+        let plan = AssetGcPlan {
+            report,
+            now_unix: 2_000,
+            grace_secs: 100,
+            ..AssetGcPlan::default()
+        };
+        let mut state = AssetGcState::default();
+        state.scan_finished(plan);
+        assert!(!state.can_clean(), "没有候选时不能清理");
+        let line = state.status_line();
+        assert!(line.contains('8'), "必须显示资产总数：{line}");
+        assert!(line.contains('5'), "必须显示历史版本保护数：{line}");
+        assert!(!line.contains("没有未引用资产"), "不能声称没有附件：{line}");
+    }
+
+    #[test]
+    fn empty_library_reports_empty_state() {
+        let mut state = AssetGcState::default();
+        state.scan_finished(AssetGcPlan {
+            report: AssetGcReport::default(),
+            now_unix: 2_000,
+            grace_secs: 100,
+            ..AssetGcPlan::default()
+        });
         assert!(!state.can_clean());
-        assert!(!state.begin_confirm());
-        assert_eq!(state.phase, AssetGcPhase::Ready);
+        assert!(state.status_line().contains("没有未引用资产"));
     }
 
     #[test]

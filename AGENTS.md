@@ -683,6 +683,14 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 回归：storage `list_asset_usage_includes_all_assets_and_reference_titles`、app
 > `attachment_list` 3、`sync_ui_product::local_vault_attachment_list_shows_all_assets`。
 > 详见 [`docs/notes/attachment-list.md`](docs/notes/attachment-list.md)。
+> **附件预览与 GC 首次标记（2026-11-29）**：「全部附件」点击图片行打开预览覆盖层
+> （后台解码 PNG/JPEG/WebP/GIF 首帧；点击任意处 / `Esc` / 关闭按钮退出，列表保持
+> 打开）；首次扫描的孤儿（`orphan_since = NULL`）现在显示候选计划并允许「清理…」
+> 只标记（不删除），候选为 0 时列出正文引用/历史版本/同步队列/基线/占位计数，不再
+> 误报「没有未引用资产」而附件列表却有未引用行。
+> 回归：app `dev_sync::asset_gc` 8、`onboarding::attachment_list` 5、
+> `sync_ui_product::local_vault_asset_gc_first_scan_marks_candidates_instead_of_empty` /
+> `local_vault_attachment_list_previews_images`。
 > **表格 cell 行内 Markdown（2026-11-17，S3b7）**：cell 非编辑时渲染粗体/斜体/
 > 删除线/行内代码/普通链接，编辑浮层仍显示源码；`\|` 在行内代码里仍是字面 `|`；
 > 不支持块级/图片/合并单元格/富文本；cell 链接单击打开（不做 Ctrl/右键）。

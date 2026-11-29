@@ -175,6 +175,8 @@ define_messages! {
         ASSET_GC_MARKED = "settings.asset_gc.marked";
         ASSET_GC_FAIL_CLOSED = "settings.asset_gc.fail_closed";
         ASSET_GC_ERROR = "settings.asset_gc.error";
+        ASSET_GC_PROTECTED = "settings.asset_gc.protected";
+        ASSET_GC_MARK_ONLY = "settings.asset_gc.mark_only";
         // 全部附件窗口（只读列表；数字/媒体类型/哈希不翻译）。
         ATTACHMENT_LIST_OPEN = "settings.attachment_list.open";
         ATTACHMENT_LIST_TITLE = "settings.attachment_list.title";
@@ -194,6 +196,14 @@ define_messages! {
         ATTACHMENT_LIST_MORE = "settings.attachment_list.more";
         ATTACHMENT_LIST_NAME = "settings.attachment_list.name";
         ATTACHMENT_LIST_UNKNOWN = "settings.attachment_list.unknown";
+        // 附件图片预览（只读覆盖层；点击图片行打开）。
+        ATTACHMENT_PREVIEW_TITLE = "settings.attachment_list.preview_title";
+        ATTACHMENT_PREVIEW_HINT = "settings.attachment_list.preview_hint";
+        ATTACHMENT_PREVIEW_LOADING = "settings.attachment_list.preview_loading";
+        ATTACHMENT_PREVIEW_UNSUPPORTED = "settings.attachment_list.preview_unsupported";
+        ATTACHMENT_PREVIEW_FAILED = "settings.attachment_list.preview_failed";
+        ATTACHMENT_PREVIEW_MISSING = "settings.attachment_list.preview_missing";
+        ATTACHMENT_PREVIEW_CLOSE = "settings.attachment_list.preview_close";
 
         // ---- 设置页剩余（2026-11-27）：管理仓库（实例列表/重命名/切换/设为默认）----
         // 动态值（实例 id/显示名/错误原文/API/mode）由调用方嵌入，不翻译。

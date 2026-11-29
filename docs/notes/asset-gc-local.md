@@ -50,13 +50,20 @@
 - 固定 selector：`settings-asset-gc` / `settings-asset-gc-scan` /
   `settings-asset-gc-clean` / `settings-asset-gc-status` /
   `settings-asset-gc-confirm` / `settings-asset-gc-cancel` /
+  `settings-asset-gc-mark-only`（只标记确认说明，仅 `mark_only` 时渲染）/
   `settings-attachment-list-open`；
-- 「扫描」= 后台只读 `plan_asset_gc`，显示：候选 N 个 / X；可立即清理 M 个 / Y；
-  K 个仍在宽限期；
+- 「扫描」= 后台只读 `plan_asset_gc`，**只要存在候选就一定显示计划**：候选 N 个 /
+  X；可立即清理 M 个 / Y；K 个仍在宽限期。首次扫描的孤儿 `orphan_since = NULL`，
+  M = 0，但计划行仍会显示（不再误报「没有未引用资产」）；
+- 候选为 0 时区分两种空态：本机没有资产 → 「没有未引用资产（或都还在保护根里）」；
+  有资产但都被保护根挡住 → 列出总数与各保护根计数（正文引用/历史版本/同步队列/
+  基线/仅占位），这正是「全部附件窗口里看得到、扫描却没有候选」的原因；
 - 「清理…」= 二次确认（「确认清理 / 取消」），确认后后台 `purge_asset_gc`；
+  只要存在候选就可点（**包括全部还在宽限期**）：此时二次确认会明确写「本次只会标记
+  N 个候选，不删除任何字节」，清理结果是「已标记 N 个候选，7 天后可清理」；
+- 没有候选或 fail-closed 时「清理…」置灰；
 - 「查看所有附件…」= 只读覆盖层，列出全部 `assets`（含已引用/未引用/仅占位），
   见 [`attachment-list.md`](attachment-list.md)；
-- 没有可立即清理候选时「清理…」置灰；fail-closed 显示明确错误且置灰；
 - 清理完成后顺手刷新「仓库大小」行；
 - 文案走 `crates/i18n`（中英），数字/字节/错误原文不翻译。
 
@@ -65,8 +72,8 @@
 | 层 | 用例 |
 | --- | --- |
 | `crates/storage/tests/asset_gc.rs` | 14 个（新增 6）：首次只标记 → 宽限期不删 → 过期才删；保护根/占位永不删；旧标记在重新引用后清掉；fail-closed 不改库；计划分类；`limit`/剩余计数 |
-| `crates/app/src/dev_sync/asset_gc.rs` | 6 个：状态机（扫描/确认/取消/完成/失败/fail-closed 不启用清理） |
-| `crates/app/tests/sync_ui_product.rs` | `local_vault_asset_gc_scan_then_clean`：真实本地库 + AppRoot 设置页，插入旧孤儿 → 点扫描 → 确认清理 → `assets` 行消失；`local_vault_attachment_list_shows_all_assets`：全部附件窗口列出未引用资产并关闭 |
+| `crates/app/src/dev_sync/asset_gc.rs` | 8 个：状态机（扫描/确认/取消/完成/失败/fail-closed 不启用清理）+ 宽限期首次扫描显示计划且可标记 + 无候选时解释保护根 + 空库空态 |
+| `crates/app/tests/sync_ui_product.rs` | `local_vault_asset_gc_scan_then_clean`：真实本地库 + AppRoot 设置页，插入旧孤儿 → 点扫描 → 确认清理 → `assets` 行消失；`local_vault_asset_gc_first_scan_marks_candidates_instead_of_empty`：首次孤儿可扫描出候选并只标记（不删除）；`local_vault_attachment_list_shows_all_assets` / `local_vault_attachment_list_previews_images`：全部附件窗口与图片预览 |
 | `crates/storage` | `asset_store::tests::list_asset_usage_includes_all_assets_and_reference_titles`：全部资产 + 引用次数/标题 + 正文链接名 |
 
 ## 6. 已知限制 / 明确未做
