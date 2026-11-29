@@ -5593,7 +5593,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5622,7 +5622,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-bases-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "proptest",
@@ -5632,7 +5632,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-bases-query"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "marked-yaml",
@@ -5645,7 +5645,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-dev-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "menghunote-relay",
@@ -5657,7 +5657,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menghunote-markdown",
  "menghunote-storage",
@@ -5667,11 +5667,11 @@ dependencies = [
 
 [[package]]
 name = "menghunote-i18n"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "menghunote-markdown"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menghunote-text",
  "pulldown-cmark",
@@ -5679,7 +5679,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-plugin-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "menghunote-i18n",
  "serde",
@@ -5688,7 +5688,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5711,7 +5711,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-search"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cang-jie",
  "menghunote-storage",
@@ -5721,7 +5721,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "loro",
  "menghunote-markdown",
@@ -5735,7 +5735,7 @@ dependencies = [
 
 [[package]]
 name = "menghunote-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "bech32",
@@ -5764,11 +5764,11 @@ dependencies = [
 
 [[package]]
 name = "menghunote-sync-proto"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "menghunote-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "unicode-segmentation",
 ]

@@ -735,6 +735,14 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   文档里的旧 commit 锚点已**清除**（历史文档）或**改指新语义提交**（当前状态）；
   `docs/notes/history-rewrite-20261113.md` / `history-rewrite-20261116.md` /
   `commit-attribution.md` 三份历史账本保留原哈希以便追溯。
+  **2026-11-28 第二次整理（保留云端基座）**：以 `origin/main` / tag `0.1.0`（`d52f841`）为基线，
+  把其后 **161 个未推送提交按主题合并为 29 组语义提交**；`main` 共 **60 个提交**，
+  `origin/main` 是祖先、push 为快进。整理前 192 提交完整保留在 **`backup/main-20261128`**；
+  云端之后 29 个提交的 message 与 tree 均不含整理前旧哈希，文档锚点已改指这些语义组。
+  整理结果已推送，`origin/main` 与本地同步。
+  **当前版本 `0.2.0`（2026-11-29）**：`Cargo.toml` `[workspace.package] version` 由 `0.1.0` 升为 `0.2.0`，
+  14 个 `menghunote-*` crate 通过 `version.workspace = true` 继承，设置页 About 由
+  `env!("CARGO_PKG_VERSION")` 读取；发布点为 annotated tag **`0.2.0`**。仍非生产放行版本。
   `target/`（体积很大，本机已超 100G）与本地 vault 不入库；**Lead review 一律看 `git diff`**，提交前必须三绿。
 - 已落盘：[`AGENTS.md`](AGENTS.md)、[`docs/outdated/0000-kickoff.md`](docs/outdated/0000-kickoff.md)、
   [`0001-storage-format.md`](docs/outdated/0001-storage-format.md)（**已作废**）、
