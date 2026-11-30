@@ -472,6 +472,167 @@ async fn bottom_actions_stay_one_row_with_long_vault_name(cx: &mut TestAppContex
 }
 
 // ---------------------------------------------------------------------------
+// 1c) 窄屏（紧凑布局）：底部动作行必须跟着侧栏抽屉一起折叠
+// ---------------------------------------------------------------------------
+
+/// 真机反馈：窄屏收起侧栏后，「仓库切换器 + 设置」还悬浮在正文/画布上。
+///
+/// 期望（Obsidian 式）：抽屉收起 → 两者一起消失；抽屉展开 → 两者出现，
+/// 且抽屉从**固定顶栏**下方展开（左上角开关始终可点）。
+#[gpui::test]
+async fn compact_drawer_folds_the_bottom_actions(cx: &mut TestAppContext) {
+    ensure_test_user_key();
+    let (_dir, layout) = temp_layout("compact-bottom-actions");
+    let entry = make_instance(&layout, "inst-compact", "窄屏库");
+    let mut profile = DevSyncProfile::default();
+    profile.upsert_active(entry);
+    layout.store().save(&profile).expect("写测试公开配置失败");
+
+    let (root, cx) = open_root(cx, product_options(layout.clone()));
+    cx.run_until_parked();
+    assert_eq!(state_of(&root, cx), RootStateLabel::Main);
+
+    // 手机竖屏尺寸（420×860 逻辑像素）：侧栏收进抽屉。
+    cx.simulate_resize(size(px(420.0), px(860.0)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("app-top-bar").is_some(),
+        "窄屏必须有固定的左上角顶栏（侧栏开关）"
+    );
+    expect_bounds(cx, "compact-sidebar-toggle");
+    assert!(
+        cx.debug_bounds("app-root-bottom-actions").is_none(),
+        "抽屉收起时底部动作行必须一起折叠（不能悬浮在正文/画布上）"
+    );
+    assert!(cx.debug_bounds("app-root-vault-switcher").is_none());
+    assert!(cx.debug_bounds("app-root-settings").is_none());
+
+    // 点「☰」打开抽屉：底部动作行出现，抽屉从顶栏下方展开。
+    let bar = expect_bounds(cx, "app-top-bar");
+    let toggle = expect_bounds(cx, "compact-sidebar-toggle");
+    assert!(
+        toggle.origin.y.as_f32() >= bar.origin.y.as_f32() - 0.5
+            && toggle.origin.y.as_f32() + toggle.size.height.as_f32()
+                <= bar.origin.y.as_f32() + bar.size.height.as_f32() + 0.5,
+        "侧栏开关必须在固定顶栏内：bar={bar:?} toggle={toggle:?}"
+    );
+    click(cx, "compact-sidebar-toggle");
+    let drawer = expect_bounds(cx, "compact-sidebar-drawer");
+    assert!(
+        drawer.origin.y.as_f32() >= bar.origin.y.as_f32() + bar.size.height.as_f32() - 0.5,
+        "抽屉必须从顶栏下方展开（开关保持可点）：drawer={drawer:?} bar={bar:?}"
+    );
+    let actions = expect_bounds(cx, "app-root-bottom-actions");
+    expect_bounds(cx, "app-root-vault-switcher");
+    expect_bounds(cx, "app-root-settings");
+    assert!(
+        actions.origin.y.as_f32() + actions.size.height.as_f32() <= 860.5,
+        "底部动作行必须在窗口内：{actions:?}"
+    );
+
+    // 抽屉展开时动作行画在抽屉**之上**：点击必须落到按钮上，不能被抽屉容器的
+    // “点外部关闭”吞掉（否则表现为「点切换器/设置只会关抽屉」）。
+    click(cx, "app-root-vault-switcher");
+    assert!(
+        root.update(cx, |root, _| root.vault_menu_is_open()),
+        "抽屉展开时点切换器必须打开切换菜单"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("app-root-vault-menu").is_none(),
+        "Esc 必须关闭切换菜单"
+    );
+    assert!(
+        cx.debug_bounds("compact-sidebar-drawer").is_some(),
+        "Esc 关菜单不能顺带收起抽屉"
+    );
+
+    // 再点「☰」收起抽屉：动作行一起消失。
+    click(cx, "compact-sidebar-toggle");
+    assert!(
+        cx.debug_bounds("compact-sidebar-drawer").is_none(),
+        "再点固定开关必须收起抽屉"
+    );
+    assert!(
+        cx.debug_bounds("app-root-bottom-actions").is_none(),
+        "抽屉收起后底部动作行必须再次折叠"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1d) 宽屏：手动折叠侧栏时底部动作行一起折叠
+// ---------------------------------------------------------------------------
+
+/// 宽窗口（默认 1656）左上角固定开关可以**手动**折叠侧栏；折叠时
+/// 「仓库切换器 + 设置」必须一起消失，展开后回来（不再只能靠窄屏自动收起）。
+#[gpui::test]
+async fn wide_sidebar_collapse_folds_the_bottom_actions(cx: &mut TestAppContext) {
+    ensure_test_user_key();
+    let (_dir, layout) = temp_layout("wide-sidebar-collapse");
+    let entry = make_instance(&layout, "inst-wide", "宽屏库");
+    let mut profile = DevSyncProfile::default();
+    profile.upsert_active(entry);
+    layout.store().save(&profile).expect("写测试公开配置失败");
+
+    let (root, cx) = open_root(cx, product_options(layout.clone()));
+    cx.run_until_parked();
+    assert_eq!(state_of(&root, cx), RootStateLabel::Main);
+
+    // 宽窗口默认展开：动作行与侧栏都在；宽屏没有整条空白顶栏，
+    // 折叠开关在 ribbon 首项，笔记区直接顶到窗口顶部。
+    assert!(
+        cx.debug_bounds("app-top-bar").is_none(),
+        "宽窗口不应有整条空白顶栏"
+    );
+    let ribbon = expect_bounds(cx, "ribbon");
+    let toggle = expect_bounds(cx, "compact-sidebar-toggle");
+    assert!(
+        toggle.origin.y.as_f32() >= ribbon.origin.y.as_f32() - 0.5
+            && toggle.origin.y.as_f32() + toggle.size.height.as_f32()
+                <= ribbon.origin.y.as_f32() + ribbon.size.height.as_f32() + 0.5,
+        "宽屏开关必须在 ribbon 内：ribbon={ribbon:?} toggle={toggle:?}"
+    );
+    let header = expect_bounds(cx, "note-header");
+    assert!(
+        header.origin.y.as_f32() <= 0.5,
+        "宽屏笔记区必须顶到窗口顶部（不能为开关留空行）：{header:?}"
+    );
+    expect_bounds(cx, "app-root-bottom-actions");
+    expect_bounds(cx, "app-root-vault-switcher");
+    expect_bounds(cx, "app-root-settings");
+
+    // 点固定开关 → 侧栏面板与动作行一起折叠；左侧图标快捷栏保留。
+    click(cx, "compact-sidebar-toggle");
+    assert!(
+        cx.debug_bounds("ribbon").is_some(),
+        "折叠后左侧图标快捷栏（ribbon）必须保留"
+    );
+    assert!(
+        cx.debug_bounds("sidebar").is_none(),
+        "折叠后侧栏面板必须隐藏"
+    );
+    assert!(
+        cx.debug_bounds("tree-row-0").is_none(),
+        "折叠后笔记树必须隐藏"
+    );
+    assert!(
+        cx.debug_bounds("app-root-bottom-actions").is_none(),
+        "折叠后底部动作行必须一起隐藏"
+    );
+    assert!(cx.debug_bounds("app-root-vault-switcher").is_none());
+    assert!(cx.debug_bounds("app-root-settings").is_none());
+    expect_bounds(cx, "compact-sidebar-toggle");
+
+    // 再点恢复。
+    click(cx, "compact-sidebar-toggle");
+    expect_bounds(cx, "app-root-bottom-actions");
+    expect_bounds(cx, "app-root-vault-switcher");
+    expect_bounds(cx, "app-root-settings");
+    assert!(cx.debug_bounds("ribbon").is_some());
+}
+
+// ---------------------------------------------------------------------------
 // 2) 菜单里点第二个实例：关旧开新（不重启、不经过设置）
 // ---------------------------------------------------------------------------
 #[gpui::test]

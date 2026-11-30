@@ -157,9 +157,18 @@ const SIDEBAR_WIDTH: f32 = 220.0;
 /// 紧凑布局断点（逻辑像素）：窗口比这窄时，侧栏/图标栏收进左侧抽屉。
 ///
 /// 手机竖屏（360–430dp）与竖屏平板都落在这个区间；桌面窗口默认 1024 宽，不受影响。
-const COMPACT_BREAKPOINT: f32 = 720.0;
+pub(crate) const COMPACT_BREAKPOINT: f32 = 720.0;
 /// 紧凑抽屉宽度上限（逻辑像素；ribbon 44 + 侧栏 220 = 264，留一点余量）。
 const COMPACT_DRAWER_WIDTH: f32 = 296.0;
+/// 紧凑布局固定顶栏高度（逻辑像素）：窄屏的侧栏开关独占一行。
+///
+/// **只有窄屏**有这一行：抽屉从顶栏下方展开，开关始终可点；打开画布笔记时
+/// 覆盖层只盖内容区、盖不到顶栏（否则打开画布后无法再开合侧栏）。
+/// 宽屏**没有**这一行（避免顶部整条空白）：开关放在最左侧图标栏（ribbon）
+/// 的首项，笔记区直接顶到窗口顶部。
+///
+/// 高度与 [`sidebar_toggle_button`] 的命中区一致（Android 44dp，桌面 36px）。
+const COMPACT_TOP_BAR_HEIGHT: f32 = 36.0;
 /// 底部状态栏高度（逻辑像素）。
 ///
 /// `AppRoot` 的底部动作行（vault 切换器 + 设置）是绝对定位在侧栏底部的：
@@ -185,6 +194,7 @@ const ROW_HEIGHT: f32 = 24.0;
 const TOUCH_COMPACT_DRAWER_WIDTH: f32 = 360.0;
 const TOUCH_RIBBON_BUTTON_SIZE: f32 = 40.0;
 const TOUCH_COMPACT_TOGGLE_SIZE: f32 = 44.0;
+const TOUCH_COMPACT_TOP_BAR_HEIGHT: f32 = 44.0;
 const TOUCH_ROW_HEIGHT: f32 = 36.0;
 const TOUCH_MENU_ITEM_HEIGHT: f32 = 36.0;
 
@@ -298,11 +308,20 @@ fn dispatch_touch_context_menu(window: &mut Window, cx: &mut gpui::App, position
     );
 }
 
-/// 紧凑布局（窄窗口/移动端）的侧栏抽屉开关：标题栏左侧的「☰」。
+/// 侧栏开关「☰」。
 ///
 /// 36×36 的点击区与 ribbon 按钮同量级；触摸的命中容差由平台层的手势阈值兜底
 ///（见 `platform::touch`），不需要额外放大。
-fn compact_sidebar_button(cx: &mut Context<AppShell>) -> AnyElement {
+///
+/// 两种布局共用一个按钮（selector 保持 `compact-sidebar-toggle` 不变）：
+/// - 紧凑布局：放在固定顶栏左侧，开合左侧抽屉，发
+///   [`AppShellEvent::CompactSidebarChanged`]；
+/// - 宽屏：放在最左侧图标栏（ribbon）的**首项**，手动折叠侧栏面板，
+///   发 [`AppShellEvent::SidebarCollapsedChanged`]。
+///
+/// 宿主（`AppRoot`）据此把「仓库切换器 + 设置」一起折叠（真机反馈：侧栏收起后
+/// 那两个按钮还悬浮在画布/正文上）。
+fn sidebar_toggle_button(compact: bool, cx: &mut Context<AppShell>) -> AnyElement {
     div()
         .id("compact-sidebar-toggle")
         .debug_selector(|| "compact-sidebar-toggle".to_string())
@@ -317,10 +336,13 @@ fn compact_sidebar_button(cx: &mut Context<AppShell>) -> AnyElement {
         .text_size(px(18.0))
         .text_color(theme::text_color())
         .child(SharedString::from("☰"))
-        .on_click(cx.listener(|shell, _event: &ClickEvent, _window, cx| {
-            shell.compact_sidebar_open = !shell.compact_sidebar_open;
+        .on_click(cx.listener(move |shell, _event: &ClickEvent, _window, cx| {
+            if compact {
+                shell.set_compact_sidebar_open(!shell.compact_sidebar_open, cx);
+            } else {
+                shell.set_sidebar_collapsed(!shell.sidebar_collapsed, cx);
+            }
             cx.stop_propagation();
-            cx.notify();
         }))
         .into_any_element()
 }
@@ -977,6 +999,13 @@ pub struct AppShell {
     ///
     /// 宽窗口下这个字段被忽略（侧栏常驻）；改窗口宽度不需要迁移状态。
     compact_sidebar_open: bool,
+    /// 宽屏（非紧凑布局）下侧栏是否**手动折叠**。
+    ///
+    /// 窄屏用抽屉（[`Self::compact_sidebar_open`]）；宽屏没有抽屉，但用户仍可
+    /// 主动折叠侧栏面板（左上角固定开关），把宽度让给正文。
+    /// **只收起侧栏面板，左侧图标快捷栏（ribbon）保留**：快捷入口不随折叠消失。
+    /// 宿主（`AppRoot`）据此把底部动作行（仓库切换器 + 设置）一起折叠。
+    sidebar_collapsed: bool,
     /// 触摸长按识别的结果：下一帧在窗口里合成一次右键按下（打开右键菜单）。
     ///
     /// 长按监听是 `window.on_mouse_event(&LongPressEvent)`（每帧重建），监听回调里
@@ -1157,18 +1186,27 @@ pub struct AppShell {
 
 /// `AppShell` 发给宿主（`AppRoot`）的事件。
 ///
-/// 只有底栏 `sync-status` 需要路由：生产 `AppRoot` 统一用 [`AppShellEvent::OpenSyncSettings`]
-/// 打开自己的设置页（左侧分类导航，只有「同步」分类内容）；直接构造的 `AppShell`
-/// （headless 测试/旧入口）没有宿主订阅，点击仍然打开 `AppShell` 自己的设置页，
-/// 行为与既有测试语义一致。
-#[cfg(feature = "sync-ui")]
+/// 两类：
+/// - 底栏 `sync-status`：生产 `AppRoot` 统一用 [`AppShellEvent::OpenSyncSettings`]
+///   打开自己的设置页（左侧分类导航，只有「同步」分类内容）；直接构造的 `AppShell`
+///   （headless 测试/旧入口）没有宿主订阅，点击仍然打开 `AppShell` 自己的设置页，
+///   行为与既有测试语义一致。
+/// - 侧栏显隐：宿主据此决定底部动作行（仓库切换器 + 设置）是否一起折叠。
+///   紧凑布局用抽屉开合（[`AppShellEvent::CompactSidebarChanged`]），宽屏用
+///   手动折叠（[`AppShellEvent::SidebarCollapsedChanged`]）。
+///
+/// 事件枚举**不**按 feature 门禁：侧栏开合在 `--no-default-features` 构建里也存在
+/// （只是没有同步状态那一项），宿主（`sync-ui`）与直接构造的 `AppShell` 都能编译。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppShellEvent {
     /// 请求宿主打开设置页并选中「同步」分类。
     OpenSyncSettings,
+    /// 紧凑布局抽屉开合（`true` = 展开）。
+    CompactSidebarChanged(bool),
+    /// 宽屏侧栏折叠状态（`true` = 折叠；只收起侧栏面板，ribbon 仍渲染）。
+    SidebarCollapsedChanged(bool),
 }
 
-#[cfg(feature = "sync-ui")]
 impl gpui::EventEmitter<AppShellEvent> for AppShell {}
 
 /// 右键行弹出的上下文菜单。
@@ -2360,6 +2398,7 @@ impl AppShell {
             pending_focus_rename: false,
             pending_focus_title: false,
             compact_sidebar_open: false,
+            sidebar_collapsed: false,
             pending_long_press: None,
             menu_opened_at: None,
             menu_action_at: None,
@@ -5616,12 +5655,50 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 设置紧凑抽屉开合（**唯一写入口**）。
+    ///
+    /// 除了重绘本视图，还要通知宿主（`AppRoot`）：底部动作行（仓库切换器 + 设置）
+    /// 必须跟着抽屉一起折叠，否则窄屏收起侧栏后两个按钮还悬浮在正文/画布上。
+    fn set_compact_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.compact_sidebar_open == open {
+            return;
+        }
+        self.compact_sidebar_open = open;
+        cx.emit(AppShellEvent::CompactSidebarChanged(open));
+        cx.notify();
+    }
+
+    /// 紧凑布局抽屉是否展开（headless 断言用；宽窗口恒为 `false` 语义）。
+    #[must_use]
+    pub fn compact_sidebar_open(&self) -> bool {
+        self.compact_sidebar_open
+    }
+
+    /// 宽屏侧栏手动折叠（**唯一写入口**）。
+    ///
+    /// 与紧凑抽屉一样要通知宿主：底部动作行（仓库切换器 + 设置）必须跟着侧栏
+    /// 一起折叠，否则宽屏折叠后两个按钮还悬浮在正文上。
+    fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.sidebar_collapsed == collapsed {
+            return;
+        }
+        self.sidebar_collapsed = collapsed;
+        cx.emit(AppShellEvent::SidebarCollapsedChanged(collapsed));
+        cx.notify();
+    }
+
+    /// 宽屏侧栏是否手动折叠（headless 断言用；紧凑布局恒为 `false` 语义）。
+    #[must_use]
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
     /// 打开一篇笔记（或切换目录折叠）；选中态由 [`Self::on_row_click`] 负责。
     fn open_entry(&mut self, index: usize, cx: &mut Context<Self>) {
         // 紧凑布局：从抽屉里点开一篇笔记就把抽屉收起（否则挡住正文）。
         // 目录只是折叠/展开，保持抽屉打开。
         if self.tree.get(index).is_some_and(TreeEntry::is_note) {
-            self.compact_sidebar_open = false;
+            self.set_compact_sidebar_open(false, cx);
         }
         let _ = self.open_entry_with_history(index, true, cx);
     }
@@ -7150,7 +7227,11 @@ impl AppShell {
     /// 旧文本按钮的 selector（`sidebar-daily-note` / `sidebar-new-from-template` /
     /// `sidebar-graph` / `sidebar-trash`）作为**兼容别名**挂在外层包装上：既有 headless
     /// 测试点的是同一个动作、同一个位置，视觉上只有 ribbon 一个按钮。
-    fn render_ribbon(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    ///
+    /// `show_toggle`：宽屏时把侧栏开关放在 ribbon **首项**（Obsidian 的左上角
+    /// 折叠按钮；没有整条空白顶栏，笔记区可顶到窗口顶部）。紧凑布局的抽屉里
+    /// 不放（开关在固定顶栏里，避免同一屏两个开关）。
+    fn render_ribbon(&self, show_toggle: bool, cx: &mut Context<Self>) -> impl IntoElement {
         // 第一方插件开关：关闭时隐藏对应图标（设置页仍可开启；不写正文/不同步）。
         let templates_enabled = templates::preferences().enabled;
         let daily_notes_enabled = daily_notes::preferences().enabled;
@@ -7168,6 +7249,9 @@ impl AppShell {
             .bg(theme::sidebar_bg())
             .border_r(px(1.0))
             .border_color(theme::sidebar_border());
+        if show_toggle {
+            ribbon = ribbon.child(sidebar_toggle_button(false, cx));
+        }
         if daily_notes_enabled {
             ribbon = ribbon.child(ribbon_button(
                 Some("sidebar-daily-note"),
@@ -8938,7 +9022,11 @@ impl AppShell {
     }
 
     /// 编辑器顶部：历史前进/后退 + 路径面包屑 + 可编辑大标题。
-    fn render_note_header(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    ///
+    /// 侧栏开关**不在这里**：窄屏在 [`Self::render_top_bar`] 的固定顶栏里，
+    /// 宽屏在 [`Self::render_ribbon`] 的首项；画布覆盖层都盖不到
+    ///（否则打开画布后无法开合侧栏）。
+    fn render_note_header(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active = self.active.as_ref()?;
         let entry = self
             .tree
@@ -9037,7 +9125,6 @@ impl AppShell {
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .when(compact, |this| this.child(compact_sidebar_button(cx)))
                         .child(back)
                         .child(forward)
                         .child(
@@ -9058,11 +9145,35 @@ impl AppShell {
         )
     }
 
-    fn render_main(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 紧凑布局（窄屏）的**固定顶栏**：左上角只放侧栏开关。
+    ///
+    /// 顶栏是根视图的普通子元素、在内容区之外：画布覆盖层（`drawing-overlay`）
+    /// 只盖内容区，盖不到顶栏 → 打开画布笔记后仍然能开合抽屉。
+    /// 宽屏**不渲染**这一行（避免顶部整条空白），开关改放在 ribbon 首项。
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("app-top-bar")
+            .debug_selector(|| "app-top-bar".to_string())
+            .h(px(touch_dimension(
+                COMPACT_TOP_BAR_HEIGHT,
+                TOUCH_COMPACT_TOP_BAR_HEIGHT,
+            )))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px_2()
+            .bg(theme::window_bg())
+            .child(sidebar_toggle_button(true, cx))
+            .into_any_element()
+    }
+
+    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.active.as_ref().map(|active| active.view.clone());
         let base = self.active.as_ref().and_then(|active| active.base.clone());
         let base_mode = base.as_ref().map(|base| base.read(cx).document().mode());
-        let header = self.render_note_header(compact, cx);
+        let header = self.render_note_header(cx);
         // 画布笔记的正文是 JSON：**永远不把源码铺到编辑区**。
         // 覆盖层实际渲染时它盖住整窗；关闭/让位时这里用占位页盖住 EditorView。
         let canvas_placeholder = self.active_is_drawing()
@@ -9096,30 +9207,16 @@ impl AppShell {
             })
             .when(self.active.is_none(), |this| {
                 this.child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .when(compact, |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .p_2()
-                                    .child(compact_sidebar_button(cx)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(13.0))
-                                .text_color(theme::status_bar_text())
-                                .child(SharedString::from(ui_text::editor_empty_no_note())),
-                        ),
+                    div().size_full().flex().flex_col().child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(theme::status_bar_text())
+                            .child(SharedString::from(ui_text::editor_empty_no_note())),
+                    ),
                 )
             });
         let drawing = self.render_drawing_overlay();
@@ -13066,38 +13163,49 @@ impl Render for AppShell {
         }
 
         // 紧凑布局（移动端/窄窗口）：侧栏 + 图标栏收进左侧抽屉，正文占满宽度。
+        // 宽屏：侧栏常驻，但左上角固定开关可以**手动折叠**（Obsidian 式）。
         let compact = window.bounds().size.width.as_f32() < COMPACT_BREAKPOINT;
-        let ribbon = self.render_ribbon(cx);
-        let sidebar = self.render_sidebar(cx);
-        let main = self.render_main(compact, cx);
+        // 固定顶栏**只在紧凑布局**出现（避免宽屏顶部整条空白）；宽屏的开关在
+        // ribbon 首项。窄屏顶栏在内容区之外，画布覆盖层盖不到它。
+        let top_bar = compact.then(|| self.render_top_bar(cx));
+        let top_bar_height = touch_dimension(COMPACT_TOP_BAR_HEIGHT, TOUCH_COMPACT_TOP_BAR_HEIGHT);
+        let main = self.render_main(cx);
         let (content, drawer) = if compact {
             let main = div().flex().flex_row().flex_1().min_h(px(0.0)).child(main);
             let drawer = self.compact_sidebar_open.then(|| {
+                // 抽屉里的 ribbon 不放开关（开关在固定顶栏里，避免同一屏两个）。
+                let ribbon = self.render_ribbon(false, cx);
+                let sidebar = self.render_sidebar(cx);
                 let drawer_width =
                     touch_dimension(COMPACT_DRAWER_WIDTH, TOUCH_COMPACT_DRAWER_WIDTH)
                         .min(window.bounds().size.width.as_f32() * 0.86);
                 div()
                     .debug_selector(|| "compact-sidebar-drawer".to_string())
                     .absolute()
-                    .inset_0()
-                    // 遮罩：点/触抽屉以外的任何地方都关抽屉（吞掉这次点击，不漏给正文）。
-                    .child(
-                        div()
-                            .id("compact-sidebar-backdrop")
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
-                                    shell.compact_sidebar_open = false;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ),
+                    // 抽屉从**固定顶栏下方**展开：开关始终可点，再点一次收起。
+                    .top(px(top_bar_height))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    // 遮罩 = 抽屉容器本身：点/触抽屉以外的任何地方都关抽屉，
+                    // 并吞掉这次点击（不漏给正文）。
+                    //
+                    // 为什么不用「兄弟遮罩 + 面板」两层：GPUI 的鼠标按下会分发给
+                    // 光标下**所有**命中 hitbox，兄弟遮罩会把面板内的点击也一起收掉
+                    // （表现为“点侧栏行/ribbon 只会关抽屉，打不开笔记”）。现在
+                    // 面板自己 `stop_propagation`，容器只收面板外的点击。
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _event: &MouseDownEvent, _window, cx| {
+                            shell.set_compact_sidebar_open(false, cx);
+                            cx.stop_propagation();
+                        }),
                     )
                     .child(
                         div()
+                            .id("compact-sidebar-panel")
+                            .debug_selector(|| "compact-sidebar-panel".to_string())
                             .absolute()
                             .left(px(0.0))
                             .top(px(0.0))
@@ -13109,12 +13217,36 @@ impl Render for AppShell {
                             .border_r(px(1.0))
                             .border_color(theme::sidebar_border())
                             .shadow_lg()
+                            // 面板内的点击不关抽屉：阻止冒泡到容器的“点外部关闭”。
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_panel, _event: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(ribbon)
                             .child(sidebar),
                     )
             });
             (main.into_any_element(), drawer)
+        } else if self.sidebar_collapsed {
+            // 宽屏手动折叠：只收起**侧栏面板**（笔记列表），左侧图标快捷栏保留
+            //（Obsidian 折叠侧栏时 ribbon 仍常驻，快捷入口与折叠开关都不消失）。
+            let ribbon = self.render_ribbon(true, cx);
+            (
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(ribbon)
+                    .child(main)
+                    .into_any_element(),
+                None,
+            )
         } else {
+            let ribbon = self.render_ribbon(true, cx);
+            let sidebar = self.render_sidebar(cx);
             (
                 div()
                     .flex()
@@ -13245,6 +13377,8 @@ impl Render for AppShell {
                 .w(px(1.0))
                 .h(px(1.0)),
             )
+            // 固定顶栏（仅紧凑布局）：在内容区**之外**，画布覆盖层盖不到。
+            .when_some(top_bar, |this, bar| this.child(bar))
             .child(content)
             .child(status_bar)
             .when_some(drawer, |this, drawer| this.child(drawer))

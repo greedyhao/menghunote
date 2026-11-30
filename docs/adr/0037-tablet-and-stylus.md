@@ -210,14 +210,81 @@ cosmic-text 的逐字回退即可命中，UI 文案不用改。
 - 新包 78,767,517 B，SHA-256
   `5701F6B7E425730057DDD2B59939A6930BF72185D25EC15C98FB22634A69E0D9`。
 
-**本轮未处理（窄屏可见）**：
-
-- 底部悬浮动作行（仓库切换器 + 设置）在画布打开时压住 Excalidraw 左下角的
-  缩放控件（`− 100% +`），需要决定"上移让位"还是"画布模式下收进抽屉"；
-- 空画布的 Excalidraw 英文欢迎浮层（"saved in your browser storage" / "Sign up"）
-  与笔记产品语义不符，尚未屏蔽。
-
 **真机复验（打开画布不再闪退、触控笔可画）待用户**，故该提交仍用 `wip:` 前缀。
+
+## 窄屏固定侧栏开关、底部动作行折叠与画布交互收口（2026-11-30 第三轮）
+
+**背景**：用户在荣耀平板上复验后给出三条反馈（附 Obsidian 参考截图）：
+
+1. 参考 Obsidian，左上角要有一个**固定**的折叠左侧栏按钮；窄屏收起侧栏时，
+   「设置」和「仓库管理」按钮没有一起折叠。
+2. 空画布不要再显示 Excalidraw 的「saved in your browser storage / Sign up」。
+3. 手写笔写完一笔后自动切回鼠标（选择工具），要重新点画笔才能继续写。
+
+**决策与实现**：
+
+| 问题 | 实现 | 关键 selector |
+| --- | --- | --- |
+| 固定侧栏开关 | 新增**紧凑布局固定顶栏**（`COMPACT_TOP_BAR_HEIGHT`，Android 44dp），在内容区**之外**；画布覆盖层只盖内容区，盖不到顶栏。抽屉从顶栏下方展开，开关始终可点。宽屏后来改为放在 ribbon 首项、不占整条顶栏（见第四轮） | `app-top-bar` / `compact-sidebar-toggle` |
+| 底部动作行折叠 | `AppShell` 每次开合抽屉发 `AppShellEvent::CompactSidebarChanged(bool)`；`AppRoot` 据此在紧凑布局下**只在抽屉展开时**渲染底部动作行（仓库切换器 + 设置），收起时一起消失（也顺带解决画布左下角缩放控件被压） | `app-root-bottom-actions` / `app-root-vault-switcher` / `app-root-settings` |
+| 空画布欢迎浮层 | 删除 vendor 的 `render_welcome`（浏览器存储 / Sign up 文案与原生笔记语义不符；空画布就是空白画布） | — |
+| 画笔自动切回选择 | 画笔（`Tool::FreeDraw`）是**连续**工具：一笔结束不再自动切回选择；其它形状保持上游行为，`tool_locked` 继续全局生效 | — |
+
+**顺带修掉的抽屉点击 bug**：原实现「兄弟遮罩 + 面板」两层，GPUI 的鼠标按下会分发给
+光标下**所有**命中 hitbox，兄弟遮罩把面板内的点击也一起收掉——表现为"点侧栏行 /
+ribbon 只会关抽屉、打不开笔记"。现在遮罩 = 抽屉容器本身（`on_mouse_down` 关抽屉），
+面板 `stop_propagation`，容器只收面板外的点击。
+
+**回归**（Linux headless，真实 `AppShell`/`AppRoot` + 临时 vault）：
+
+- `headless_touch::compact_window_hides_sidebars_until_the_drawer_opens`（开关在顶栏内、
+  抽屉从顶栏下方展开）；
+- `headless_vault_switch::compact_drawer_folds_the_bottom_actions`（收起时动作行消失、
+  展开时出现、再点开关收起）；
+- `headless_excalidraw::compact_canvas_keeps_the_fixed_sidebar_toggle_above_the_overlay`
+  （画布打开时开关仍可见、可点，且能打开抽屉）；
+- `ui::editor::toolbar_tests::freedraw_stays_active_after_a_stroke_so_handwriting_continues`。
+
+**真机复验待用户**（固定开关位置/观感、画布缩放控件不再被压、手写连续输入），
+因此本轮仍用 `wip:` 前缀提交。
+
+## 宽屏手动折叠侧栏（2026-11-30 第四轮）
+
+**背景**：第三轮只让**窄屏**（`< 720` 紧凑布局）有折叠开关；用户在宽窗口
+（桌面/横屏平板）复验时指出：「侧边栏没有主动折叠的按钮，只能在窄屏上自动折叠」。
+Obsidian 的左上角开关在宽屏同样可用。
+
+**决策**：开关按布局分派；宽屏**不占整条空白顶栏**（用户反馈：顶部空一行
+很别扭，笔记应顶到窗口顶部）：
+
+| 布局 | 开关位置 / 动作 | 状态 / 事件 |
+| --- | --- | --- |
+| 紧凑（`< 720`） | `app-top-bar` 固定顶栏左侧，开合左侧抽屉 | `compact_sidebar_open` / `AppShellEvent::CompactSidebarChanged(bool)` |
+| 宽屏（`>= 720`） | **ribbon 首项**（Obsidian 的左上角折叠按钮），手动折叠侧栏面板，再点恢复；ribbon 保留 | `sidebar_collapsed` / `AppShellEvent::SidebarCollapsedChanged(bool)` |
+
+- 宽屏**没有**整条空白顶栏：笔记区（`note-header`）直接顶到窗口顶部；开关是
+  ribbon 的第一项，ribbon 仍在内容区之外，画布覆盖层盖不到它。
+- 宽屏折叠时 `AppShell` **只不渲染侧栏面板**（笔记树/新建行/提示等），ribbon
+  继续渲染、快捷入口与开关都不消失（用户反馈：「折叠的时候，侧边快捷栏不要折叠」；
+  与 Obsidian 一致）。
+- 宿主（`AppRoot`）分别镜像两个状态，按当前窗口宽度决定底部动作行是否可见：
+  `sidebar_visible = if compact { compact_sidebar_open } else { !sidebar_collapsed }`。
+  这样宽屏折叠/窄屏抽屉关闭时「仓库切换器 + 设置」都一起折叠；窗口在两种布局间
+  缩放时两个状态互不串味。
+- 折叠状态**不持久化**（每次启动默认展开），与既有侧栏偏好一致；需要持久化时
+  再进 `sidebar.json`。
+
+**回归**：
+
+- `headless_touch::wide_window_toggle_manually_collapses_and_restores_the_sidebar`
+  （宽屏无空白顶栏、笔记区顶到顶部；折叠后 ribbon 保留、侧栏面板/树消失、
+  正文变宽左移、开关保留、再点恢复）；
+- `headless_vault_switch::wide_sidebar_collapse_folds_the_bottom_actions`
+  （宽屏开关在 ribbon 内；折叠时 ribbon 保留、底部动作行一起消失，展开后回来）；
+- 既有窄屏用例（`compact_window_hides_sidebars_until_the_drawer_opens` /
+  `compact_drawer_folds_the_bottom_actions`）继续通过。
+
+**真机复验待用户**（宽屏折叠后的观感、折叠状态下画布/设置入口），故仍用 `wip:` 前缀。
 
 ## 启动器图标与应用名（2026-11-30）
 

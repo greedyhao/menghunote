@@ -1628,13 +1628,17 @@ impl Editor {
         self.current_points.clear();
         self.last_point = None;
 
+        // 画笔（尤其手写笔）是**连续**工具：一笔画完必须留在画笔上。
+        // 上游 Excalidraw 画完所有形状都回选择工具，那是为鼠标改图形设计的；
+        // 手写场景下每笔之后都切回选择，用户得反复点画笔（真机反馈）。
+        // 其它形状仍按上游行为回选择；`tool_locked`（锁工具）继续全局生效。
         if !self.document.tool_locked
+            && self.document.tool != Tool::FreeDraw
             && matches!(
                 self.document.tool,
                 Tool::Rectangle
                     | Tool::Diamond
                     | Tool::Ellipse
-                    | Tool::FreeDraw
                     | Tool::Frame
                     | Tool::StickyNote
                     | Tool::Embeddable
@@ -5582,10 +5586,6 @@ impl Render for Editor {
             }
         }
 
-        if !zen && self.document.scene.is_empty() {
-            root = root.child(self.render_welcome(cx));
-        }
-
         if !zen {
             root = root
                 .child(hint_bar)
@@ -5850,155 +5850,6 @@ impl Editor {
         };
         pill.child(crate::icons::icon(icon_name, 16.0, glyph))
             .on_click(Self::act(cx, move |this, _, _, _| on_pick(this)))
-    }
-
-    fn render_welcome(&self, cx: &mut Context<Self>) -> Div {
-        let tokens = crate::design::Tokens::for_palette(palette_of(self.document.theme));
-        let t = |k: &str| self.i18n.t(k);
-        let fg = tokens.shortcut_text();
-        let brand = if tokens.palette.is_dark() {
-            crate::properties::parse_hex("#a7b6ff")
-        } else {
-            crate::properties::parse_hex("#6965db")
-        };
-
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .right(px(0.0))
-            .bottom(px(0.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(24.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(crate::icons::icon("logoMark", 40.0, brand))
-                    .child(
-                        svg()
-                            .path(crate::icons::icon_path("logoWord"))
-                            .flex_shrink_0()
-                            .w(px(186.0))
-                            .h(px(23.0))
-                            .text_color(brand),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(2.0))
-                    .text_size(px(14.0))
-                    .text_color(fg)
-                    .child(SharedString::from(t("welcome.center1")))
-                    .child(SharedString::from(t("welcome.center2")))
-                    .child(SharedString::from(t("welcome.center3"))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .id("wl-open")
-                            .test_support()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .w(px(300.0))
-                            .min_h(px(40.0))
-                            .px(px(8.0))
-                            .rounded(px(8.0))
-                            .text_size(px(14.0))
-                            .text_color(fg)
-                            .hover(move |s| s.bg(tokens.hover()))
-                            .child(crate::icons::icon("LoadIcon", 18.0, fg))
-                            .child(div().flex_1().child(SharedString::from(t("menu.open"))))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .child(SharedString::from("Ctrl+O")),
-                            )
-                            .on_click(Self::act(cx, |this, _, _, _| {
-                                this.pending_scene_open = true;
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("wl-help")
-                            .test_support()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .w(px(300.0))
-                            .min_h(px(40.0))
-                            .px(px(8.0))
-                            .rounded(px(8.0))
-                            .text_size(px(14.0))
-                            .text_color(fg)
-                            .hover(move |s| s.bg(tokens.hover()))
-                            .child(crate::icons::icon("helpIcon", 18.0, fg))
-                            .child(div().flex_1().child(SharedString::from(t("menu.help"))))
-                            .child(div().text_size(px(12.0)).child(SharedString::from("?")))
-                            .on_click(Self::act(cx, |this, _, _, _| {
-                                this.status = Some(this.i18n.t("menu.helpHint"));
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("wl-collab")
-                            .test_support()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .w(px(300.0))
-                            .min_h(px(40.0))
-                            .px(px(8.0))
-                            .rounded(px(8.0))
-                            .text_size(px(14.0))
-                            .text_color(fg)
-                            .hover(move |s| s.bg(tokens.hover()))
-                            .child(crate::icons::icon("collabIcon", 18.0, fg))
-                            .child(div().flex_1().child(SharedString::from(t("menu.collab"))))
-                            .on_click(Self::act(cx, |this, _, _, _| {
-                                this.status = Some(this.i18n.t("status.unavailable"));
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("wl-signup")
-                            .test_support()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .w(px(300.0))
-                            .min_h(px(40.0))
-                            .px(px(8.0))
-                            .rounded(px(8.0))
-                            .text_size(px(14.0))
-                            .text_color(fg)
-                            .hover(move |s| s.bg(tokens.hover()))
-                            .child(crate::icons::icon("signUpIcon", 18.0, fg))
-                            .child(div().flex_1().child(SharedString::from(t("menu.signUp"))))
-                            .on_click(Self::act(cx, |_, _, _, _| {
-                                let _ = std::process::Command::new("xdg-open")
-                                    .arg("https://excalidraw.com")
-                                    .spawn();
-                            })),
-                    ),
-            )
     }
 
     fn render_stats_island(&self, tokens: crate::design::Tokens) -> Div {
@@ -10687,6 +10538,36 @@ mod toolbar_tests {
         editor.toggle_handwriting_mode();
         assert!(!editor.handwriting_mode());
         assert!(editor.allows_mouse_drawing());
+    }
+
+    #[test]
+    fn freedraw_stays_active_after_a_stroke_so_handwriting_continues() {
+        let mut editor = Editor::new();
+        editor.document.tool = Tool::FreeDraw;
+        editor.on_canvas_mouse_down(10.0, 10.0, gpui_kit::Modifiers::default(), 1);
+        editor.on_canvas_mouse_move(20.0, 20.0, gpui_kit::Modifiers::default());
+        editor.on_canvas_mouse_up(20.0, 20.0, gpui_kit::Modifiers::default());
+        assert_eq!(
+            editor.document.tool,
+            Tool::FreeDraw,
+            "一笔画完必须留在画笔上（手写连续输入，不能自动切回选择工具）"
+        );
+        assert_eq!(
+            editor.document.scene.non_deleted().count(),
+            1,
+            "这一笔必须真的落进场景"
+        );
+
+        // 其它形状仍按上游行为回选择工具（回归：不要把所有工具都锁住）。
+        editor.document.tool = Tool::Rectangle;
+        editor.on_canvas_mouse_down(0.0, 0.0, gpui_kit::Modifiers::default(), 1);
+        editor.on_canvas_mouse_move(50.0, 50.0, gpui_kit::Modifiers::default());
+        editor.on_canvas_mouse_up(50.0, 50.0, gpui_kit::Modifiers::default());
+        assert_eq!(
+            editor.document.tool,
+            Tool::Selection,
+            "矩形画完仍应回到选择工具（上游行为）"
+        );
     }
 
     #[test]

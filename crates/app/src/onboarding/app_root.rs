@@ -651,6 +651,19 @@ pub struct AppRoot {
     root_focus: FocusHandle,
     /// Main 左下角的 **vault 切换菜单**是否展开（Obsidian 式；不是设置页）。
     vault_menu_open: bool,
+    /// 紧凑布局（窄屏）下 `AppShell` 左侧抽屉是否展开。
+    ///
+    /// 抽屉由 `AppShell` 渲染，宿主通过
+    /// [`crate::shell::AppShellEvent::CompactSidebarChanged`] 同步状态；
+    /// **收起时必须把底部动作行（仓库切换器 + 设置）一起隐藏**——否则窄屏
+    /// 收起侧栏后两个按钮还悬浮在正文/画布上（真机反馈，且会压住画布的缩放控件）。
+    compact_sidebar_open: bool,
+    /// 宽屏（非紧凑布局）下侧栏是否手动折叠。
+    ///
+    /// 宽屏没有抽屉，但左上角固定开关可以主动折叠 ribbon + 侧栏；宿主通过
+    /// [`crate::shell::AppShellEvent::SidebarCollapsedChanged`] 同步状态，并在折叠时
+    /// 把底部动作行一起隐藏（否则两个按钮会悬浮在正文上）。
+    sidebar_collapsed: bool,
     /// **管理仓库**覆盖层是否展开（Main 里新建/加入/返回欢迎页的唯一入口）。
     vault_manager_open: bool,
     /// 切换菜单的焦点句柄（接 `Esc`；关闭后把焦点还给编辑器）。
@@ -772,6 +785,8 @@ impl AppRoot {
             settings_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             vault_menu_open: false,
+            compact_sidebar_open: false,
+            sidebar_collapsed: false,
             vault_manager_open: false,
             vault_menu_focus: cx.focus_handle(),
             vault_manager_focus: cx.focus_handle(),
@@ -1753,9 +1768,29 @@ impl AppRoot {
             &shell,
             |root, _shell, event: &crate::shell::AppShellEvent, cx| match *event {
                 crate::shell::AppShellEvent::OpenSyncSettings => root.open_sync_settings(cx),
+                crate::shell::AppShellEvent::CompactSidebarChanged(open) => {
+                    root.compact_sidebar_open = open;
+                    if !open {
+                        // 抽屉收起 = 底部动作行（切换器 + 设置）一起折叠；
+                        // 已经打开的切换菜单没有按钮可锚定，跟着收起。
+                        root.close_vault_menu(cx);
+                    }
+                    cx.notify();
+                }
+                crate::shell::AppShellEvent::SidebarCollapsedChanged(collapsed) => {
+                    root.sidebar_collapsed = collapsed;
+                    if collapsed {
+                        // 宽屏侧栏折叠 = 底部动作行一起折叠；切换菜单同理收起。
+                        root.close_vault_menu(cx);
+                    }
+                    cx.notify();
+                }
             },
         );
         self.main_shell_events = Some(subscription);
+        // 新 `AppShell` 的侧栏默认展开（窄屏抽屉关闭、宽屏不折叠）。
+        self.compact_sidebar_open = false;
+        self.sidebar_collapsed = false;
         self.main = Some(shell);
         // 进入 Main 时把焦点交给 `AppShell` 的活动编辑器：Welcome 的输入框/按钮
         // 可能仍拿着焦点，否则 Ctrl+, / Ctrl+N 等宿主快捷键收不到（下一帧消费）。
@@ -6099,6 +6134,17 @@ impl Render for AppRoot {
                 .into_any_element(),
             State::Main => {
                 let shell = self.main.clone();
+                // 侧栏收起时（窄屏抽屉关闭 / 宽屏手动折叠）底部动作行必须**一起折叠**。
+                // 真机反馈：收起侧栏后「仓库切换器 + 设置」还悬浮在正文/画布上，
+                // 既不符合 Obsidian 式交互，也会压住画布的缩放控件（ADR 0037）。
+                let compact =
+                    window.bounds().size.width.as_f32() < crate::shell::COMPACT_BREAKPOINT;
+                let sidebar_visible = if compact {
+                    self.compact_sidebar_open
+                } else {
+                    !self.sidebar_collapsed
+                };
+                let bottom_actions_visible = sidebar_visible;
                 // 左下角菜单/管理仓库打开后的**首帧**抢焦点（`Esc` 才能收到）。
                 self.focus_vault_overlay_once(window, cx);
                 // 左下角**一行**动作：vault 切换器（左，占满剩余宽度）+ 紧凑「设置」。
@@ -6152,6 +6198,15 @@ impl Render for AppRoot {
                 let bottom_actions = div()
                     .debug_selector(|| "app-root-bottom-actions".to_string())
                     .absolute()
+                    // 紧凑抽屉展开时，这一行画在抽屉**之上**：必须吞掉按下的冒泡，
+                    // 否则会被抽屉容器的“点外部关闭”当成外部点击，先收抽屉再丢点击
+                    // （表现为“点设置/切换器只会关抽屉”）。
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_root, _event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     // 跳过最左侧图标栏（ribbon）：这一行仍然在侧栏底部，
                     // 但整体不压在 ribbon 按钮上（`RIBBON_WIDTH` 是唯一口径）。
                     .left(px(8.0 + RIBBON_WIDTH))
@@ -6200,7 +6255,7 @@ impl Render for AppRoot {
                 }
                 // 菜单打开时铺一层透明遮罩：点空白关菜单，且这次点击不漏给编辑器；
                 // 遮罩在切换器/设置按钮**下面**（后面再加），按钮仍可点（再点 = 收起）。
-                if self.vault_menu_open {
+                if self.vault_menu_open && bottom_actions_visible {
                     main = main.child(
                         div()
                             .id("app-root-vault-menu-backdrop")
@@ -6226,8 +6281,10 @@ impl Render for AppRoot {
                             )),
                     );
                 }
-                main = main.child(bottom_actions);
-                if self.vault_menu_open {
+                if bottom_actions_visible {
+                    main = main.child(bottom_actions);
+                }
+                if self.vault_menu_open && bottom_actions_visible {
                     main = main.child(self.render_vault_menu(window, cx));
                 }
                 main.into_any_element()
@@ -9245,8 +9302,8 @@ impl AppRoot {
     fn render_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         // ADR 0035/0036：窄屏（Windows 平板小窗口 / Android）时把左栏仓库列表
         // 和右栏操作卡上下排列，避免固定 280px 侧栏把内容挤成逐字换行。
-        // 720px 与 AppShell 的 COMPACT_BREAKPOINT 保持一致。
-        let compact = window.bounds().size.width.as_f32() < 720.0;
+        // 断点与 AppShell 共用 `COMPACT_BREAKPOINT`（唯一口径）。
+        let compact = window.bounds().size.width.as_f32() < crate::shell::COMPACT_BREAKPOINT;
         self.ensure_welcome_forms(cx);
         let entries = self.entries();
         let active_id = self

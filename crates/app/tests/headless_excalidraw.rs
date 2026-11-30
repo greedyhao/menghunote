@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use gpui::{
-    div, point, px, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
+    div, point, px, size, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
     NavigationDirection, ParentElement as _, Render, Styled as _, TestAppContext,
     VisualTestContext,
 };
@@ -398,6 +398,60 @@ async fn handwriting_mode_status_bar_toggles_canvas_flag(cx: &mut TestAppContext
     assert!(
         !cx.update(|_window, app| editor.read(app).handwriting_mode()),
         "再次点击必须退出手写模式"
+    );
+
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| shell.close_all(cx));
+    });
+    cx.run_until_parked();
+}
+
+/// 窄屏打开画布：固定顶栏的侧栏开关必须仍然可见、可点（画布覆盖层盖不到它）。
+///
+/// 真机反馈：开关原来在笔记标题栏里，画布覆盖层把标题栏整个盖住 → 打开画布后
+/// 再也打不开侧栏。顶栏在内容区之外，覆盖层只盖内容区。
+#[gpui::test]
+async fn compact_canvas_keeps_the_fixed_sidebar_toggle_above_the_overlay(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("compact-canvas");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    cx.simulate_resize(size(px(420.0), px(860.0)));
+    cx.run_until_parked();
+    // 抽屉里点「画布」新建并打开覆盖层（打开笔记会把抽屉收起）。
+    click_selector(cx, "compact-sidebar-toggle");
+    click_selector(cx, "sidebar-new-drawing");
+    assert!(overlay_open(&host, cx), "必须打开画布覆盖层");
+    assert!(
+        cx.debug_bounds("compact-sidebar-drawer").is_none(),
+        "打开画布笔记后抽屉应收起"
+    );
+
+    let bar = cx
+        .debug_bounds("app-top-bar")
+        .expect("窄屏必须渲染固定顶栏");
+    let toggle = cx
+        .debug_bounds("compact-sidebar-toggle")
+        .expect("窄屏必须渲染侧栏开关");
+    let overlay = cx
+        .debug_bounds("drawing-overlay")
+        .expect("画布覆盖层必须存在");
+    assert!(
+        toggle.origin.y.as_f32() + toggle.size.height.as_f32() <= overlay.origin.y.as_f32() + 0.5,
+        "画布覆盖层不得盖住固定顶栏的侧栏开关：toggle={toggle:?} overlay={overlay:?}"
+    );
+    assert!(
+        bar.origin.y.as_f32() + bar.size.height.as_f32() <= overlay.origin.y.as_f32() + 0.5,
+        "固定顶栏必须在画布覆盖层之上（内容区之外）：bar={bar:?} overlay={overlay:?}"
+    );
+
+    // 开关在画布打开时仍可点：再点一次打开抽屉。
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("compact-sidebar-drawer").is_some(),
+        "画布打开时固定开关必须仍能打开侧栏"
     );
 
     cx.update(|_window, app| {

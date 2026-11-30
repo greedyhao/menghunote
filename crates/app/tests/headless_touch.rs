@@ -493,11 +493,20 @@ async fn compact_window_hides_sidebars_until_the_drawer_opens(cx: &mut TestAppCo
     let (_dir, dev) = open_dev_vault("headless-touch-compact");
     let (host, cx) = open_shell(cx, dev.vault.clone());
 
-    // 宽窗口（测试默认 1656 宽）：侧栏常驻，没有抽屉开关。
+    // 宽窗口（测试默认 1656 宽）：侧栏常驻；宽屏**没有**整条空白顶栏，
+    // 手动折叠开关在左侧图标栏（ribbon）首项，笔记区直接顶到窗口顶部。
     assert!(cx.debug_bounds("ribbon").is_some(), "宽窗口图标栏应常驻");
     assert!(
-        cx.debug_bounds("compact-sidebar-toggle").is_none(),
-        "宽窗口不应出现抽屉开关"
+        cx.debug_bounds("app-top-bar").is_none(),
+        "宽窗口不应有整条空白顶栏"
+    );
+    let wide_ribbon = bounds_of(cx, "ribbon");
+    let wide_toggle = bounds_of(cx, "compact-sidebar-toggle");
+    assert!(
+        wide_toggle.origin.y.as_f32() >= wide_ribbon.origin.y.as_f32() - 0.5
+            && wide_toggle.origin.y.as_f32() + wide_toggle.size.height.as_f32()
+                <= wide_ribbon.origin.y.as_f32() + wide_ribbon.size.height.as_f32() + 0.5,
+        "宽屏开关必须在 ribbon 内：ribbon={wide_ribbon:?} toggle={wide_toggle:?}"
     );
 
     // 手机竖屏尺寸（420×860 逻辑像素）。
@@ -513,12 +522,25 @@ async fn compact_window_hides_sidebars_until_the_drawer_opens(cx: &mut TestAppCo
     );
 
     // 轻触「☰」→ 抽屉展开（同时验证紧凑控件也能被触摸点到）。
+    // 开关在**固定顶栏**里：抽屉从顶栏下方展开，开关始终可点（Obsidian 式）。
+    let bar = bounds_of(cx, "app-top-bar");
     let toggle = bounds_of(cx, "compact-sidebar-toggle");
+    assert!(
+        toggle.origin.y.as_f32() >= bar.origin.y.as_f32() - 0.5
+            && toggle.origin.y.as_f32() + toggle.size.height.as_f32()
+                <= bar.origin.y.as_f32() + bar.size.height.as_f32() + 0.5,
+        "侧栏开关必须固定在顶栏内：bar={bar:?} toggle={toggle:?}"
+    );
     tap_at(cx, toggle.center());
     force_frame(cx);
     assert!(
         cx.debug_bounds("compact-sidebar-drawer").is_some(),
         "轻触 ☰ 必须展开抽屉"
+    );
+    let drawer = bounds_of(cx, "compact-sidebar-drawer");
+    assert!(
+        drawer.origin.y.as_f32() >= bar.origin.y.as_f32() + bar.size.height.as_f32() - 0.5,
+        "抽屉必须从固定顶栏下方展开（开关不被抽屉盖住）：drawer={drawer:?} bar={bar:?}"
     );
     assert!(cx.debug_bounds("ribbon").is_some(), "抽屉里应包含图标栏");
     assert!(
@@ -532,6 +554,86 @@ async fn compact_window_hides_sidebars_until_the_drawer_opens(cx: &mut TestAppCo
     assert!(
         cx.debug_bounds("compact-sidebar-drawer").is_none(),
         "点抽屉外必须收起抽屉"
+    );
+    close_shell(&host, cx);
+}
+
+// ---------------------------------------------------------------------------
+// 6b. 宽屏手动折叠侧栏（不再只能靠窄屏自动收起）
+// ---------------------------------------------------------------------------
+
+/// 宽窗口：ribbon 首项的固定开关可以**手动**折叠侧栏面板，再点恢复；
+/// 折叠时**左侧图标快捷栏（ribbon）保留**、正文吃掉侧栏让出的宽度，
+/// 开关仍可点（不再只能靠窄屏自动收起）。宽屏没有整条空白顶栏。
+#[gpui::test]
+async fn wide_window_toggle_manually_collapses_and_restores_the_sidebar(cx: &mut TestAppContext) {
+    let (_dir, dev) = open_dev_vault("headless-touch-wide-collapse");
+    let (host, cx) = open_shell(cx, dev.vault.clone());
+
+    // 宽窗口默认展开：ribbon + 侧栏都在，开关在 ribbon 首项；
+    // 没有整条空白顶栏，笔记区直接从窗口顶部开始。
+    assert!(cx.debug_bounds("ribbon").is_some(), "宽窗口图标栏默认常驻");
+    assert!(cx.debug_bounds("sidebar").is_some(), "宽窗口侧栏默认常驻");
+    assert!(
+        cx.debug_bounds("app-top-bar").is_none(),
+        "宽窗口不应有整条空白顶栏"
+    );
+    let ribbon = bounds_of(cx, "ribbon");
+    let toggle = bounds_of(cx, "compact-sidebar-toggle");
+    assert!(
+        toggle.origin.y.as_f32() >= ribbon.origin.y.as_f32() - 0.5
+            && toggle.origin.y.as_f32() + toggle.size.height.as_f32()
+                <= ribbon.origin.y.as_f32() + ribbon.size.height.as_f32() + 0.5,
+        "侧栏开关必须在 ribbon 内：ribbon={ribbon:?} toggle={toggle:?}"
+    );
+    let expanded_pane = bounds_of(cx, "editor-pane");
+    assert!(
+        expanded_pane.origin.y.as_f32() <= 0.5,
+        "宽屏笔记区必须顶到窗口顶部（不能为开关留空行）：{expanded_pane:?}"
+    );
+
+    // 点「☰」→ 宽屏手动折叠：只收起侧栏面板，ribbon（快捷栏）与笔记树对比。
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    force_frame(cx);
+    assert!(
+        cx.debug_bounds("ribbon").is_some(),
+        "手动折叠后左侧图标快捷栏（ribbon）必须保留"
+    );
+    assert!(
+        cx.debug_bounds("sidebar").is_none(),
+        "手动折叠后侧栏面板必须隐藏"
+    );
+    assert!(
+        cx.debug_bounds("tree-row-0").is_none(),
+        "手动折叠后笔记树必须隐藏"
+    );
+    assert!(
+        cx.debug_bounds("compact-sidebar-drawer").is_none(),
+        "宽屏折叠不是抽屉（不应出现 compact-sidebar-drawer）"
+    );
+    assert!(
+        cx.debug_bounds("compact-sidebar-toggle").is_some(),
+        "折叠后固定开关必须保留（否则无法展开）"
+    );
+    let collapsed_pane = bounds_of(cx, "editor-pane");
+    assert!(
+        collapsed_pane.size.width.as_f32() > expanded_pane.size.width.as_f32(),
+        "折叠后正文必须变宽：expanded={expanded_pane:?} collapsed={collapsed_pane:?}"
+    );
+    assert!(
+        collapsed_pane.origin.x.as_f32() < expanded_pane.origin.x.as_f32() + 0.5,
+        "折叠后正文必须左移：expanded={expanded_pane:?} collapsed={collapsed_pane:?}"
+    );
+
+    // 再点一次恢复。
+    let toggle = bounds_of(cx, "compact-sidebar-toggle");
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    force_frame(cx);
+    assert!(cx.debug_bounds("ribbon").is_some(), "再点必须恢复图标栏");
+    assert!(cx.debug_bounds("sidebar").is_some(), "再点必须恢复侧栏");
+    assert!(
+        cx.update(|_window, app| !host.read(app).shell.read(app).sidebar_collapsed()),
+        "恢复后折叠状态必须复位"
     );
     close_shell(&host, cx);
 }
