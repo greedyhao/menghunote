@@ -19,8 +19,8 @@
 use std::path::Path;
 
 use gpui::{
-    div, AppContext as _, Entity, InteractiveElement as _, Modifiers, ParentElement as _,
-    Styled as _, TestAppContext, VisualTestContext,
+    div, point, px, size, AppContext as _, Entity, InteractiveElement as _, Modifiers, MouseButton,
+    ParentElement as _, Styled as _, TestAppContext, VisualTestContext,
 };
 use menghunote_app::shell::AppShell;
 use menghunote_storage::{append_updates, load_body_doc, StructureWriter, UpdateRecord, Vault};
@@ -918,6 +918,253 @@ async fn property_edit_keeps_the_body_scroll_position(cx: &mut TestAppContext) {
     assert_eq!(
         after, before,
         "属性提交后正文滚动位置必须保持不变（before={before}, after={after}）"
+    );
+    close_shell(&host, cx);
+}
+
+/// 属性展开后正文变长：滚动上界必须让最后一行完整可见，并且能停在视口中线。
+///
+/// 旧实现的上界是 `内容 - 视口`，且内容高度不含正文顶部留白；滚到底时最后一行
+/// 的底部正好落在视口底边之外 8px（真机反馈「最后一行显示不完整」）。
+#[gpui::test]
+async fn expanded_properties_let_the_last_line_reach_the_vertical_middle(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("properties-scroll-ceiling");
+    let mut text = String::from("---\ntype: 任务\nstatus: 进行中\nproject: 没有值\n---\n");
+    for index in 0..120 {
+        text.push_str(&format!(
+            "第 {index:03} 行：展开属性后最后一行要能完整看到\n"
+        ));
+    }
+    seed_note(&vault, "长笔记", &text);
+    let (host, cx) = open_shell(cx, vault.clone());
+    let view = open_first_note(&host, cx);
+    assert!(
+        cx.debug_bounds("property-row-0").is_some(),
+        "测试前提：属性面板展开并参与正文高度"
+    );
+
+    let (extent, viewport, ceiling) = cx.update(|_window, app| {
+        let view = view.read(app);
+        (
+            view.scroll_extent(),
+            view.viewport_height(),
+            view.max_scroll_y(),
+        )
+    });
+    assert!(viewport > 0.0, "视口必须有高度");
+    assert!(
+        extent > viewport,
+        "测试前提：正文必须比一屏长（extent={extent}, viewport={viewport}）"
+    );
+    assert!(
+        (ceiling - (extent - viewport / 2.0)).abs() < 0.5,
+        "上界必须让正文末尾停在视口中线：ceiling={ceiling}, extent={extent}, viewport={viewport}"
+    );
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.scroll_by(1_000_000.0, cx));
+    });
+    let scroll = cx.update(|_window, app| view.read(app).scroll_y());
+    assert!(
+        (scroll - ceiling).abs() < 0.5,
+        "滚到底必须停在新上界（scroll={scroll}, ceiling={ceiling}）"
+    );
+    assert!(
+        ((extent - scroll) - viewport / 2.0).abs() < 1.0,
+        "正文末尾必须停在视口中线：content_bottom={}, middle={}",
+        extent - scroll,
+        viewport / 2.0
+    );
+    close_shell(&host, cx);
+}
+
+/// 长笔记右侧必须有滚动条：滑块可以拖动，点轨道空白可以跳转，且都不改 caret。
+#[gpui::test]
+async fn long_note_shows_a_draggable_scrollbar(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("properties-scrollbar");
+    let mut text = String::from("---\ntype: 任务\nstatus: 进行中\n---\n");
+    for index in 0..120 {
+        text.push_str(&format!("第 {index:03} 行：右侧滚动条要能拖动\n"));
+    }
+    seed_note(&vault, "长笔记", &text);
+    let (host, cx) = open_shell(cx, vault.clone());
+    let view = open_first_note(&host, cx);
+
+    let track = cx
+        .debug_bounds("editor-scrollbar")
+        .expect("长笔记必须画出滚动条轨道");
+    let thumb = cx
+        .debug_bounds("editor-scrollbar-thumb")
+        .expect("长笔记必须画出滚动条滑块");
+    assert!(
+        (thumb.origin.x - track.origin.x).abs() < px(0.5)
+            && (thumb.size.width - track.size.width).abs() < px(0.5),
+        "滑块必须与轨道同宽对齐：track={track:?}, thumb={thumb:?}"
+    );
+    assert!(
+        thumb.origin.y >= track.origin.y
+            && thumb.origin.y + thumb.size.height <= track.origin.y + track.size.height + px(0.5),
+        "滑块必须完整落在轨道内：track={track:?}, thumb={thumb:?}"
+    );
+
+    let before = cx.update(|_window, app| view.read(app).scroll_y());
+    let caret_before = cx.update(|_window, app| view.read(app).selection());
+    assert_eq!(before, 0.0, "初始应在正文顶部");
+
+    // 拖滑块向下 120px：滚动量必须增加，且不移动 caret。
+    let start = thumb.center();
+    let end = point(start.x, start.y + px(120.0));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let dragged = cx.update(|_window, app| view.read(app).scroll_y());
+    assert!(
+        dragged > before + 1.0,
+        "拖动滑块必须向下滚动（before={before}, after={dragged}）"
+    );
+    let caret_after = cx.update(|_window, app| view.read(app).selection());
+    assert_eq!(caret_after, caret_before, "拖动滚动条不能落 caret / 改选区");
+
+    // 点轨道顶部：跳回顶部附近。
+    let top = point(track.center().x, track.origin.y + px(2.0));
+    cx.simulate_click(top, Modifiers::default());
+    cx.run_until_parked();
+    let back = cx.update(|_window, app| view.read(app).scroll_y());
+    assert!(
+        back < dragged,
+        "点轨道上方必须往上跳（dragged={dragged}, back={back}）"
+    );
+    close_shell(&host, cx);
+}
+
+/// 短笔记（不足半个视口）不显示滚动条，也不会被拖出空白。
+#[gpui::test]
+async fn short_note_has_no_scrollbar_and_cannot_be_dragged(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("properties-scrollbar-short");
+    seed_note(&vault, "短笔记", "只有一行正文\n");
+    let (host, cx) = open_shell(cx, vault.clone());
+    let view = open_first_note(&host, cx);
+
+    assert!(
+        cx.debug_bounds("editor-scrollbar").is_none(),
+        "不足半个视口的笔记不应显示滚动条"
+    );
+    let max = cx.update(|_window, app| view.read(app).max_scroll_y());
+    assert_eq!(max, 0.0, "短笔记没有可拖动的余量");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.scroll_by(500.0, cx));
+    });
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).scroll_y()),
+        0.0,
+        "短笔记不能被拖出空白"
+    );
+    close_shell(&host, cx);
+}
+
+/// 回归（真机反馈）：折叠侧栏后正文区变宽，滚动条必须仍贴着正文区右边缘。
+///
+/// 旧实现用**上一帧**的 `viewport` 宽度算 `left`；折叠后的第一帧仍用旧宽度，
+/// 滚动条会停在“旧右边缘 - 侧栏宽度”，直到下一次无关重绘才跳回去。
+#[gpui::test]
+async fn collapsing_the_sidebar_keeps_the_scrollbar_on_the_right_edge(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("properties-scrollbar-collapse");
+    let mut text = String::from("---\ntype: 任务\nstatus: 进行中\n---\n");
+    for index in 0..120 {
+        text.push_str(&format!("第 {index:03} 行：折叠侧栏后滚动条不能移位\n"));
+    }
+    seed_note(&vault, "长笔记", &text);
+    let (host, cx) = open_shell(cx, vault.clone());
+    let _view = open_first_note(&host, cx);
+
+    let expanded_pane = cx
+        .debug_bounds("editor-pane")
+        .expect("展开侧栏时必须画出正文区");
+    let toggle = cx
+        .debug_bounds("compact-sidebar-toggle")
+        .expect("宽屏折叠开关必须可见");
+
+    cx.simulate_click(toggle.center(), Modifiers::default());
+
+    assert!(
+        cx.debug_bounds("sidebar").is_none(),
+        "折叠后侧栏面板必须隐藏"
+    );
+    let collapsed_pane = cx
+        .debug_bounds("editor-pane")
+        .expect("折叠后正文区必须仍在");
+    assert!(
+        collapsed_pane.size.width.as_f32() > expanded_pane.size.width.as_f32(),
+        "折叠后正文必须变宽：expanded={expanded_pane:?} collapsed={collapsed_pane:?}"
+    );
+    let scrollbar = cx
+        .debug_bounds("editor-scrollbar")
+        .expect("可滚动长笔记必须有滚动条");
+    let expected_right = collapsed_pane.origin.x + collapsed_pane.size.width - px(2.0);
+    assert!(
+        (scrollbar.origin.x + scrollbar.size.width - expected_right).abs() < px(1.0),
+        "折叠侧栏后滚动条必须贴住正文区右边缘：scrollbar={scrollbar:?} pane={collapsed_pane:?}"
+    );
+
+    // 再点一次恢复，滚动条仍贴右边缘。
+    let toggle = cx
+        .debug_bounds("compact-sidebar-toggle")
+        .expect("折叠后开关必须仍可见");
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    assert!(cx.debug_bounds("sidebar").is_some(), "再点必须恢复侧栏");
+    let restored_pane = cx
+        .debug_bounds("editor-pane")
+        .expect("恢复后正文区必须仍在");
+    let scrollbar = cx
+        .debug_bounds("editor-scrollbar")
+        .expect("恢复后滚动条必须仍在");
+    let expected_right = restored_pane.origin.x + restored_pane.size.width - px(2.0);
+    assert!(
+        (scrollbar.origin.x + scrollbar.size.width - expected_right).abs() < px(1.0),
+        "恢复侧栏后滚动条仍须贴住正文区右边缘：scrollbar={scrollbar:?} pane={restored_pane:?}"
+    );
+    close_shell(&host, cx);
+}
+
+/// 回归（真机反馈）：窗口/正文区宽度变化后的**第一帧**，滚动条不能停在旧右边缘。
+///
+/// 旧实现用上一帧的 `viewport` 宽度算 `left`；折叠侧栏或改窗口宽度后，第一帧
+/// 滚动条会向左偏出“侧栏宽度”，直到下一次无关重绘才跳回去。这里直接改窗口
+/// 宽度并只画一帧，专门锁这个瞬态。
+#[gpui::test]
+async fn resizing_the_window_keeps_the_scrollbar_on_the_right_edge(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("properties-scrollbar-resize");
+    let mut text = String::from("---\ntype: 任务\nstatus: 进行中\n---\n");
+    for index in 0..120 {
+        text.push_str(&format!(
+            "第 {index:03} 行：窗口变宽后滚动条不能停在旧位置\n"
+        ));
+    }
+    seed_note(&vault, "长笔记", &text);
+    let (host, cx) = open_shell(cx, vault.clone());
+    let _view = open_first_note(&host, cx);
+
+    let before = cx.debug_bounds("editor-pane").expect("初始必须画出正文区");
+    cx.simulate_resize(size(px(1200.0), px(800.0)));
+    cx.run_until_parked();
+
+    let pane = cx
+        .debug_bounds("editor-pane")
+        .expect("resize 后正文区必须仍在");
+    assert!(
+        pane.size.width.as_f32() < before.size.width.as_f32() - 1.0,
+        "测试前提：窗口必须真的变窄：before={before:?} after={pane:?}"
+    );
+    let scrollbar = cx
+        .debug_bounds("editor-scrollbar")
+        .expect("可滚动长笔记必须有滚动条");
+    let expected_right = pane.origin.x + pane.size.width - px(2.0);
+    assert!(
+        (scrollbar.origin.x + scrollbar.size.width - expected_right).abs() < px(1.0),
+        "resize 后第一帧滚动条必须贴住正文区右边缘：scrollbar={scrollbar:?} pane={pane:?}"
     );
     close_shell(&host, cx);
 }

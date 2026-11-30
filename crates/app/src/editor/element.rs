@@ -665,6 +665,14 @@ impl EditorElement {
                 {
                     return;
                 }
+                // 右侧滚动条优先于正文：按下即开始拖动/跳转，不落 caret、不清链接提示。
+                if down_view
+                    .update(cx, |view, cx| view.begin_scrollbar_drag(event.position, cx))
+                    .unwrap_or(false)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 // 只读子视图（普通笔记转写）：点击只打开目标，不落 caret/不聚焦。
                 if down_view
                     .update(cx, |view, _| view.is_read_only())
@@ -934,6 +942,15 @@ impl EditorElement {
         let move_geometry = Rc::clone(&geometry);
         window.on_mouse_event(
             move |event: &MouseMoveEvent, _phase: DispatchPhase, _: &mut Window, cx: &mut App| {
+                // 滚动条拖动：按指针相对位移滚动，拖出轨道/正文区也继续（窗口级监听）。
+                if move_view
+                    .update(cx, |view, cx| {
+                        view.update_scrollbar_drag(event.position.y, cx)
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 // 表格行列拖拽（ADR 0019 S3b5）：拖拽期间只更新插入槽位，**不动正文
                 // caret/选区**、也不改悬停目标（把手/工具条必须稳定）。
                 if move_view
@@ -978,6 +995,13 @@ impl EditorElement {
                   _phase: DispatchPhase,
                   window: &mut Window,
                   cx: &mut App| {
+                // 滚动条拖动结束：这次抬起属于滚动条手势，不再落 caret/提交编辑。
+                if up_view
+                    .update(cx, |view, cx| view.end_scrollbar_drag(cx))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 // 链接菜单/确认框动作后**吞掉同一次手势的 mouse-up**：动作在
                 // mouse-down 上执行，菜单随即关闭；抬起若继续走下面的 `end_drag`
                 // 会清掉拖拽锚点（并可能让宿主把这次点击当成正文点击）。
@@ -1234,10 +1258,13 @@ impl Element for EditorElement {
             .set_viewport(bounds.size.width.as_f32(), bounds.size.height.as_f32());
 
         let row_count = frame.row_count();
-        let scroll = scroll_y.clamp(
-            0.0,
-            (frame.content_height() - bounds.size.height.as_f32()).max(0.0),
+        // 滚动上界允许把正文末尾拖到视口中线（见 `layout::scroll_ceiling`），
+        // 这样属性面板展开、正文变长后最后一行也不会被视口底边裁掉。
+        let max_scroll = super::layout::scroll_ceiling(
+            super::layout::scroll_extent(frame.content_height()),
+            bounds.size.height.as_f32(),
         );
+        let scroll = scroll_y.clamp(0.0, max_scroll);
         // 行高逐行不同：可见范围按累计行顶算，再多取一行 overscan。
         let first = frame.row_at_y(scroll).min(row_count.saturating_sub(1));
         let viewport_bottom = scroll + bounds.size.height.as_f32() + frame.row_height(first);

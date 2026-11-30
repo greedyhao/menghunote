@@ -847,6 +847,31 @@ const WIKI_POPUP_ITEM_HEIGHT: f32 = 40.0;
 const WIKI_POPUP_FOOTER_HEIGHT: f32 = 26.0;
 const WIKI_POPUP_PADDING: f32 = 6.0;
 
+/// 右侧滚动条：可见轨道宽 / 鼠标（触摸）命中宽 / 最小滑块高 / 上下留白。
+///
+/// 命中宽故意大于轨道宽：8px 的细条很难点中，但视觉上又不应抢正文空间。
+/// 正文本身有 `PAD_X = 14`，命中区最多侵到文字右侧 6px，不影响正常落 caret。
+const SCROLLBAR_TRACK_WIDTH: f32 = 8.0;
+const SCROLLBAR_HIT_WIDTH: f32 = 20.0;
+const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+const SCROLLBAR_INSET_Y: f32 = 4.0;
+const SCROLLBAR_INSET_X: f32 = 2.0;
+
+/// 右侧滚动条的一帧布局（元素局部坐标，像素）。
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarLayout {
+    /// 轨道顶部（元素局部 y）。
+    track_top: f32,
+    /// 轨道高度。
+    track_height: f32,
+    /// 滑块顶部（相对轨道顶部）。
+    thumb_top: f32,
+    /// 滑块高度。
+    thumb_height: f32,
+    /// 当前滚动上界（`scroll_y = max_scroll` 时末尾停在视口中线）。
+    max_scroll: f32,
+}
+
 /// 当前打开的 `[[` 补全浮层（只在正文折叠 caret 位于未闭合 `[[query` 内时存在）。
 struct WikiSuggestionState {
     /// `[[` 中第一个 `[` 的 source 字节。
@@ -866,6 +891,11 @@ pub struct EditorView {
     shared: Rc<EditorShared>,
     /// 已向下滚过的像素数（非负，0 = 文档顶部）。
     scroll_y: f32,
+    /// 右侧滚动条拖动中：最近一次指针的窗口 y 坐标。`None` = 没在拖。
+    ///
+    /// 拖动走“相对位移”而不是“滑块绝对定位”，指针在滑块的哪个位置按下都跟手；
+    /// 轨道空白处按下则先跳转到指针位置，再进入拖动。
+    scrollbar_drag: Option<Pixels>,
     /// 笔记开头的属性面板（frontmatter 块）；由宿主创建并注入，面板只弱引用本视图。
     properties: Option<Entity<NotePropertiesPanel>>,
     /// vault 级显式属性类型表（缺省 Text；`tags` 强制 Tags）。宿主注入。
@@ -1075,6 +1105,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             shared: EditorShared::new(),
             scroll_y: 0.0,
+            scrollbar_drag: None,
             properties: None,
             property_types: None,
             property_suggestions: None,
@@ -8769,14 +8800,209 @@ impl EditorView {
         self.clamp_scroll();
     }
 
-    /// 把滚动量夹到 `[0, 内容高度 - 视口高度]`。
-    fn clamp_scroll(&mut self) {
-        let viewport = self.shared.viewport().1;
+    /// 当前滚动上界：正文末尾可以停在视口中线（见 `layout::scroll_ceiling`）。
+    ///
+    /// 属性面板作为正文最上面的块已经包含在 `frame.content_height` 里；这里的
+    /// `scroll_extent` 再补上顶部留白，滚到底时最后一行才不会被视口底边裁掉。
+    /// 内容不足半个视口时上界为 0（没有可拖动的余量）。
+    #[must_use]
+    pub fn max_scroll_y(&self) -> f32 {
+        super::layout::scroll_ceiling(self.scroll_extent(), self.shared.viewport().1)
+    }
+
+    /// 正文在滚动坐标系里的总高度（顶部留白 + 正文；headless 回归用）。
+    #[must_use]
+    pub fn scroll_extent(&self) -> f32 {
         let content = self
             .shared
             .geometry()
             .map_or(0.0, |geometry| geometry.frame.content_height());
-        self.scroll_y = super::layout::clamp_scroll(self.scroll_y, content, viewport);
+        super::layout::scroll_extent(content)
+    }
+
+    /// 当前正文视口高度（像素；headless 回归用）。
+    #[must_use]
+    pub fn viewport_height(&self) -> f32 {
+        self.shared.viewport().1
+    }
+
+    /// 把滚动量夹到 `[0, 上界]`；上界允许正文末尾停到视口中线。
+    fn clamp_scroll(&mut self) {
+        self.scroll_y = super::layout::clamp_scroll_past_end(
+            self.scroll_y,
+            self.scroll_extent(),
+            self.shared.viewport().1,
+        );
+    }
+
+    /// 右侧滚动条的一帧布局；正文不足半个视口（没有可拖动余量）时返回 `None`。
+    ///
+    /// 滑块比例按**虚拟内容高度**（可视高度 + 可拖动余量）计算：这样即使
+    /// 正文比视口短，只要超过半个视口，滑块也不会占满整条轨道（仍能拖动）。
+    fn scrollbar_layout(&self) -> Option<ScrollbarLayout> {
+        // 普通笔记转写（只读子视图）没有独立滚动条：避免 debug selector 重名，
+        // 也避免在小尺寸嵌入块里画一条几乎占满高度的滚动条。
+        if self.read_only {
+            return None;
+        }
+        let (_viewport_width, viewport_height) = self.shared.viewport();
+        let geometry = self.shared.geometry()?;
+        if viewport_height <= 0.0 {
+            return None;
+        }
+        let max_scroll = super::layout::scroll_ceiling(
+            super::layout::scroll_extent(geometry.frame.content_height()),
+            viewport_height,
+        );
+        if max_scroll <= 0.0 {
+            return None;
+        }
+        let track_height = (viewport_height - SCROLLBAR_INSET_Y * 2.0).max(1.0);
+        let virtual_extent = max_scroll + viewport_height;
+        let thumb_height = (track_height * viewport_height / virtual_extent)
+            .clamp(SCROLLBAR_MIN_THUMB.min(track_height), track_height);
+        let travel = (track_height - thumb_height).max(0.0);
+        let scroll = if self.scroll_y.is_finite() {
+            self.scroll_y.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        let thumb_top = if travel > 0.0 {
+            scroll / max_scroll * travel
+        } else {
+            0.0
+        };
+        Some(ScrollbarLayout {
+            track_top: SCROLLBAR_INSET_Y,
+            track_height,
+            thumb_top,
+            thumb_height,
+            max_scroll,
+        })
+    }
+
+    /// 指针是否落在滚动条命中区：`Some(true)` = 滑块，`Some(false)` = 轨道空白。
+    fn scrollbar_hit(&self, position: Point<Pixels>) -> Option<bool> {
+        let layout = self.scrollbar_layout()?;
+        let (viewport_width, _) = self.shared.viewport();
+        let geometry = self.shared.geometry()?;
+        let x = position.x.as_f32() - geometry.origin.x.as_f32();
+        let y = position.y.as_f32() - geometry.origin.y.as_f32();
+        if x < viewport_width - SCROLLBAR_HIT_WIDTH || x > viewport_width {
+            return None;
+        }
+        if y < layout.track_top || y > layout.track_top + layout.track_height {
+            return None;
+        }
+        let thumb_top = layout.track_top + layout.thumb_top;
+        Some(y >= thumb_top && y <= thumb_top + layout.thumb_height)
+    }
+
+    /// 按下滚动条：轨道空白先跳转到指针位置，随后进入拖动。返回是否消费这次按下。
+    pub(crate) fn begin_scrollbar_drag(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(layout) = self.scrollbar_layout() else {
+            return false;
+        };
+        let Some(on_thumb) = self.scrollbar_hit(position) else {
+            return false;
+        };
+        // 滚动条优先于正文拖选：清掉可能残留的文本手势状态。
+        self.drag_anchor = None;
+        self.pending_pointer = None;
+        if !on_thumb {
+            let Some(geometry) = self.shared.geometry() else {
+                return false;
+            };
+            let y = position.y.as_f32() - geometry.origin.y.as_f32();
+            let travel = (layout.track_height - layout.thumb_height).max(0.0);
+            if travel > 0.0 {
+                // 让滑块中心对准指针，再进入拖动；这样点轨道任意位置都能落到位。
+                let ratio =
+                    ((y - layout.track_top - layout.thumb_height / 2.0) / travel).clamp(0.0, 1.0);
+                self.scroll_y = ratio * layout.max_scroll;
+                self.clamp_scroll();
+            }
+        }
+        self.scrollbar_drag = Some(position.y);
+        cx.notify();
+        true
+    }
+
+    /// 滚动条拖动中：按指针的相对位移换算滚动量。返回是否正在拖动。
+    pub(crate) fn update_scrollbar_drag(
+        &mut self,
+        position_y: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(last_y) = self.scrollbar_drag else {
+            return false;
+        };
+        let Some(layout) = self.scrollbar_layout() else {
+            self.scrollbar_drag = None;
+            return true;
+        };
+        let travel = (layout.track_height - layout.thumb_height).max(0.0);
+        if travel > 0.0 && position_y.as_f32().is_finite() && last_y.as_f32().is_finite() {
+            let delta = position_y.as_f32() - last_y.as_f32();
+            self.scroll_y += delta * layout.max_scroll / travel;
+            self.clamp_scroll();
+            cx.notify();
+        }
+        self.scrollbar_drag = Some(position_y);
+        true
+    }
+
+    /// 抬起：结束滚动条拖动。返回本次抬起是否属于滚动条手势（属于则不再落 caret）。
+    pub(crate) fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 右侧滚动条（正文需要滚动时才渲染）。绘制在正文与属性面板之上、
+    /// 悬浮工具条/菜单之下；滚动条本身不注册元素级监听，命中由 `EditorElement`
+    /// 的窗口监听统一处理（这样拖出 8px 轨道后仍能继续拖动）。
+    fn render_scrollbar(&self) -> Option<AnyElement> {
+        let layout = self.scrollbar_layout()?;
+        let dragging = self.scrollbar_drag.is_some();
+        let thumb_color = theme::status_bar_text().opacity(if dragging { 0.60 } else { 0.30 });
+        // 右边缘用 `right` 锚定，而不是用上一帧的 `viewport` 宽度算 `left`：
+        // 折叠侧栏/改窗口宽度后正文区在同一次布局里变宽，若用上一帧宽度，滚动条
+        // 会先停在旧位置（真机反馈“刚折叠侧栏时滚动条会移位”），直到下一次无关重绘。
+        Some(
+            div()
+                .id("editor-scrollbar")
+                .debug_selector(|| "editor-scrollbar".to_string())
+                .absolute()
+                .right(px(SCROLLBAR_INSET_X))
+                .top(px(layout.track_top))
+                .w(px(SCROLLBAR_TRACK_WIDTH))
+                .h(px(layout.track_height))
+                .rounded(px(SCROLLBAR_TRACK_WIDTH / 2.0))
+                .bg(theme::status_bar_text().opacity(0.05))
+                .cursor(CursorStyle::ResizeUpDown)
+                .child(
+                    div()
+                        .id("editor-scrollbar-thumb")
+                        .debug_selector(|| "editor-scrollbar-thumb".to_string())
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(layout.thumb_top))
+                        .h(px(layout.thumb_height))
+                        .rounded(px(SCROLLBAR_TRACK_WIDTH / 2.0))
+                        .bg(thumb_color)
+                        .hover(|style| style.bg(theme::status_bar_text().opacity(0.55))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 字节 → 前一个 grapheme 边界（优先用折行表里已算好的边界）。
@@ -10647,6 +10873,7 @@ impl Render for EditorView {
                 .h(px(height))
                 .child(panel.clone())
         });
+        let scrollbar = self.render_scrollbar();
 
         // 嵌入的 BaseView 子实体：摆在上一次 object_paints 记录的矩形上。
         // 坐标是元素局部坐标（与 `LayoutFrame` 行几何同源），直接用 absolute 定位。
@@ -10742,6 +10969,9 @@ impl Render for EditorView {
                     .children(embedded_notes)
                     .children(note_embed_zoom_buttons)
                     .when_some(properties, |this, panel| this.child(panel))
+                    // 右侧滚动条盖在属性面板右边缘之上（面板文字距右边仍有 8px，
+                    // 不会压住「清除」等按钮），但仍在悬浮工具条/菜单之下。
+                    .when_some(scrollbar, |this, scrollbar| this.child(scrollbar))
                     .children(code_copy_buttons)
                     .children(drawing_zoom_buttons)
                     .when_some(axis_selection, |this, selection| this.child(selection))

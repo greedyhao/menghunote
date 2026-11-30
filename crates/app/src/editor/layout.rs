@@ -433,6 +433,52 @@ pub fn clamp_scroll(scroll: f32, content_height: f32, viewport_height: f32) -> f
     scroll.clamp(0.0, max)
 }
 
+/// 正文在视口坐标系里的总高度：顶部留白 + 正文高度。
+///
+/// `LayoutFrame::content_height` 只是行高之和；绘制时正文从 `theme::PAD_Y`
+/// 开始，所以滚动上界必须把这段留白算进去。否则滚到“旧上界”时最后一行
+/// 的底部会落到视口底边之外（真机反馈：展开笔记属性后最后一行被裁掉）。
+#[must_use]
+pub fn scroll_extent(content_height: f32) -> f32 {
+    if !content_height.is_finite() || content_height < 0.0 {
+        return 0.0;
+    }
+    content_height + super::theme::PAD_Y
+}
+
+/// 允许把正文末尾拖到**视口中线**时的滚动上界。
+///
+/// 推导：屏幕坐标里正文最后一行底部 = `PAD_Y + content_height - scroll`；
+/// 令它等于 `viewport / 2`，得到 `scroll = scroll_extent - viewport / 2`。
+/// 内容不足半个视口时上界为 0——没有可拖动的余量，最后一行本来就在
+/// 中线以上、不会被裁。
+///
+/// 这条规则同时解决两个问题：滚动到底时最后一行完整可见；长笔记可以继续
+/// 向下拖动，直到末尾停在画面中间（而不是永远贴着底边）。
+#[must_use]
+pub fn scroll_ceiling(content_extent: f32, viewport_height: f32) -> f32 {
+    if !content_extent.is_finite()
+        || !viewport_height.is_finite()
+        || content_extent <= 0.0
+        || viewport_height <= 0.0
+    {
+        return 0.0;
+    }
+    (content_extent - viewport_height / 2.0).max(0.0)
+}
+
+/// 按 [`scroll_ceiling`] 夹取滚动量（编辑器正文窗口的唯一滚动策略）。
+///
+/// 与普通 `clamp_scroll` 的区别：上界多出“末尾停到中线”的半个视口。
+/// 非有限输入一律回顶部，避免把画面甩飞。
+#[must_use]
+pub fn clamp_scroll_past_end(scroll: f32, content_extent: f32, viewport_height: f32) -> f32 {
+    if !scroll.is_finite() {
+        return 0.0;
+    }
+    scroll.clamp(0.0, scroll_ceiling(content_extent, viewport_height))
+}
+
 /// 让第 `row` 行完整落进视口所需的滚动量（只做**最小**滚动）。
 ///
 /// 已经在视口内就不动；在上方就顶到视口顶部；在下方就刚好贴住视口底部。
@@ -731,6 +777,34 @@ mod tests {
         assert_eq!(clamp_scroll(f32::NAN, 500.0, 200.0), 0.0);
         assert_eq!(clamp_scroll(f32::INFINITY, 500.0, 200.0), 0.0);
         assert_eq!(clamp_scroll(10.0, f32::NAN, 200.0), 0.0);
+    }
+
+    #[test]
+    fn scroll_ceiling_lets_the_note_end_reach_the_vertical_middle() {
+        // 正文 400 + 顶部留白 8 = 408；视口 1000：不足半个视口 → 不能滚。
+        assert_eq!(scroll_ceiling(scroll_extent(400.0), 1000.0), 0.0);
+        assert_eq!(
+            scroll_extent(500.0),
+            500.0 + crate::editor::theme::PAD_Y,
+            "滚动范围必须含正文顶部留白"
+        );
+        // 正文 600 → 上界 = 608 - 500 = 108：末尾可以停在视口中线。
+        assert_eq!(scroll_ceiling(608.0, 1000.0), 108.0);
+        // 长正文：上界 = 视口高度一半之外再允许半个视口的空白。
+        assert_eq!(scroll_ceiling(2008.0, 1000.0), 1508.0);
+        // 非法值回 0，不产生 NaN 滚动量。
+        assert_eq!(scroll_ceiling(f32::NAN, 1000.0), 0.0);
+        assert_eq!(scroll_ceiling(600.0, f32::NAN), 0.0);
+        assert_eq!(scroll_ceiling(600.0, 0.0), 0.0);
+
+        // 夹取：普通内容 500、视口 200 → 旧上界 300，新上界 400（末尾停中线）。
+        assert_eq!(clamp_scroll_past_end(0.0, 500.0, 200.0), 0.0);
+        assert_eq!(clamp_scroll_past_end(123.0, 500.0, 200.0), 123.0);
+        assert_eq!(clamp_scroll_past_end(9999.0, 500.0, 200.0), 400.0);
+        assert_eq!(clamp_scroll_past_end(-5.0, 500.0, 200.0), 0.0);
+        assert_eq!(clamp_scroll_past_end(f32::NAN, 500.0, 200.0), 0.0);
+        // 内容比半个视口矮：完全不能拖，最后一行本来就在中线以上。
+        assert_eq!(clamp_scroll_past_end(50.0, 90.0, 200.0), 0.0);
     }
 
     #[test]
