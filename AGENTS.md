@@ -1123,6 +1123,26 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   重开；`Ctrl+S` 不应弹保存路径；嵌入空画布应显示空白）**。详见
   [`docs/notes/excalidraw.md`](docs/notes/excalidraw.md) §8、
   [`docs/notes/excalidraw-embed.md`](docs/notes/excalidraw-embed.md) §1。
+  **左下角配置带 + 画笔/形状“下一笔样式”面板（2026-12-01）**：主菜单从左上角移到
+  左下角，与撤销/重做、缩放排成一行；属性面板改为左下角、浮在配置带正上方。无选区时
+  画笔/矩形/菱形/椭圆/箭头/直线工具显示“下一笔样式”面板（`legend-stroke-width` /
+  `legend-stroke-style` / `legend-sloppiness` / `legend-pressure` / `opacity-slider`），
+  控件写入 `document.style`，下一次落笔直接继承；选中元素的面板行为不变。切换绘图
+  工具会**清空选区**（否则面板显示旧元素样式，用户在真机上要的是下笔前调线宽）。
+  Pressure 只是“按速度模拟”开关（`labels.pressure` 各语言沿用英文 `Pressure`，
+  与上游/参考截图一致），**默认关闭**：开着时线宽被运笔速度带着走、面板里选的粗细
+  不明显（真机反馈），真实压感仍后置；预览与落笔改用同一条 `streamline_points` +
+  `free_draw_outline`（`canvas::InkStyle`），不再“画时细、松手粗”。面板**默认收起**，
+  由底栏调色板按钮 `tool-style-toggle`（仅绘图工具出现，展开时高亮）展开/收起，
+  面板自身不带关闭按钮；画笔宽度 5 档
+  `width-hairline/slim/thin/bold/extra`（0.25/0.5/1/2/4，形状仍 3 档）。面板高度上限用
+  **画布内容区**高度（`self.viewport`，已扣侧栏/顶栏原点），不是整窗高度。回归：
+  `ui_ui_integration::drawing_tools_open_a_style_panel_at_the_bottom_left`、
+  `the_footer_style_toggle_opens_and_closes_the_tool_panel`、
+  `the_main_menu_and_preferences_open_from_the_bottom_left`、
+  `the_style_panel_anchors_to_the_embedded_canvas_not_the_window`、
+  `render::constant_width_ink_follows_the_stroke_width_setting`；vendor 48 UI +
+  app `headless_excalidraw` 34 全绿。**Windows 真机观感待用户验收**。
 
 - **i18n 文案迁移收口（2026-11-27）**：ADR 0020 §9.5 的文案项全部迁完——
   图谱/搜索 **44**、同步面板 **168**、onboarding **117**、编辑器 **47**、

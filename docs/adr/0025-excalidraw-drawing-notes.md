@@ -59,3 +59,11 @@
 > [`docs/notes/excalidraw.md`](../notes/excalidraw.md)、
 > [`docs/notes/excalidraw-embed.md`](../notes/excalidraw-embed.md)、
 > [`docs/notes/canvas-touch-input.md`](../notes/canvas-touch-input.md)。
+>
+> 实施记录（2026-12-01）：编辑器配置带移到左下角（主菜单/撤销重做/缩放同一行，
+> 属性面板浮在其上）；无选区时画笔/形状/线条工具显示“下一笔样式”面板
+> （线宽、颜色、填充、透明度、Pressure），写入 `document.style` 供下一次落笔使用。
+> 面板默认收起，由底栏调色板按钮（`tool-style-toggle`，仅绘图工具出现）展开/收起、
+> 面板自身不带关闭按钮；画笔线宽 5 档（0.25/0.5/1/2/4）；Pressure 默认关闭，
+> 预览与落笔走同一条 freehand 轮廓，避免“速度盖住线宽”。
+> 详见 [`docs/notes/excalidraw.md`](../notes/excalidraw.md) §5.1。

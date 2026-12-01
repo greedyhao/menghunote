@@ -2025,7 +2025,9 @@ fn ctrl_v_while_editing_pastes_into_the_text_element(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_opacity_row_is_a_0_to_100_slider(cx: &mut TestAppContext) {
-    let (window, content) = open_editor(cx);
+    // 属性面板在左下角、从底带上沿向上展开；600px 高的窗口里整块面板放不下
+    // （内容约 615px），滑块会被滚出可视区。用接近真机的窗口高度测滑块本身。
+    let (window, content) = open_editor_sized(cx, 800.0, 760.0);
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -2483,6 +2485,418 @@ fn nested_content_canvas_hit_testing_subtracts_container_origin(cx: &mut TestApp
                 base.y
             );
         });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn drawing_tools_open_a_style_panel_at_the_bottom_left(cx: &mut TestAppContext) {
+    use gpui_excalidraw::{
+        core::types::{FillStyle, StrokeStyle},
+        ui::Tool,
+    };
+
+    let (window, content) = open_editor(cx);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 选择工具 + 无选区：没有配置面板。
+        assert!(
+            window.try_find("legend-stroke-width").is_none(),
+            "the select tool has nothing to configure before a selection exists"
+        );
+
+        // 画笔：底栏出现调色板按钮，但面板默认收起（不再自动挡住画布）。
+        window.click("tool-FreedrawIcon", cx);
+        window.render_frame(cx);
+        content.update(cx, |editor, _| {
+            assert_eq!(editor.document.tool, Tool::FreeDraw);
+            assert!(
+                editor.document.selected.is_empty(),
+                "picking a drawing tool clears the element selection"
+            );
+        });
+        assert!(
+            window.try_find("legend-stroke-width").is_none(),
+            "the style panel starts collapsed"
+        );
+        assert!(
+            window.find("tool-style-toggle").visible(),
+            "picking a drawing tool must offer the style toggle"
+        );
+        window.click("tool-style-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("legend-stroke-width").visible(),
+            "the toggle opens the style panel"
+        );
+        for id in [
+            "color-trigger-stroke",
+            "legend-stroke-width",
+            "legend-stroke-style",
+            "legend-sloppiness",
+            "legend-opacity",
+        ] {
+            let bounds = window.find(id).bounds();
+            assert!(bounds.size.width > px(0.0), "{id} should be laid out");
+            assert!(
+                bounds.origin.x < px(240.0),
+                "{id} should hug the left edge, got {bounds:?}"
+            );
+        }
+        let opacity = window.find("legend-opacity").bounds();
+        assert!(
+            opacity.origin.y > px(420.0),
+            "the tool panel should hang above the bottom dock, got {opacity:?}"
+        );
+        assert!(
+            opacity.origin.y + opacity.size.height <= px(540.0),
+            "the tool panel must not cover the footer, got {opacity:?}"
+        );
+        assert!(
+            window.try_find("legend-fill").is_none(),
+            "the pen has no background/fill section"
+        );
+        assert!(
+            window.try_find("color-trigger-bg").is_none(),
+            "the pen has no background colour"
+        );
+
+        // 画笔的宽度档位比形状多两档更细的（0.25 / 0.5），供手写/批注用。
+        for id in [
+            "width-hairline",
+            "width-slim",
+            "width-thin",
+            "width-bold",
+            "width-extra",
+        ] {
+            assert!(
+                window.find(id).visible(),
+                "{id} is missing from the pen panel"
+            );
+        }
+        assert_eq!(
+            window.find("width-hairline").bounds().origin.y,
+            window.find("width-extra").bounds().origin.y,
+            "the pen's five width presets must stay on one row"
+        );
+        window.click("width-hairline", cx);
+        content.update(cx, |editor, _| {
+            assert_eq!(editor.document.style.stroke_width, 0.25);
+        });
+
+        // 面板写入的是“下一笔样式”。
+        window.click("width-extra", cx);
+        window.click("style-dashed", cx);
+        window.click("sloppy-architect", cx);
+        content.update(cx, |editor, _| {
+            assert_eq!(editor.document.style.stroke_width, 4.0);
+            assert_eq!(editor.document.style.stroke_style, StrokeStyle::Dashed);
+            assert_eq!(editor.document.style.roughness, 0.0);
+            assert!(
+                editor.document.selected.is_empty(),
+                "the tool panel must not start a selection"
+            );
+        });
+
+        // 画笔专属的 Pressure（压感模拟）。默认关：开着时线宽被运笔速度带着走，
+        // 面板里选的粗细就不明显（真机反馈），所以新手默认等宽。
+        assert!(
+            window.find("legend-pressure").visible(),
+            "the pen configures pressure simulation"
+        );
+        content.update(cx, |editor, _| {
+            assert!(
+                !editor.document.style.simulate_pressure,
+                "new strokes default to a constant width"
+            );
+        });
+        window.click("pressure-simulated", cx);
+        content.update(cx, |editor, _| {
+            assert!(editor.document.style.simulate_pressure);
+        });
+        window.click("pressure-constant", cx);
+        content.update(cx, |editor, _| {
+            assert!(!editor.document.style.simulate_pressure);
+        });
+        let before_stroke = content.read(cx).document.scene.len();
+        window.drag(
+            Point::new(px(300.0), px(220.0)),
+            Point::new(px(380.0), px(280.0)),
+            cx,
+        );
+        content.update(cx, |editor, _| {
+            assert_eq!(
+                editor.document.scene.len(),
+                before_stroke + 1,
+                "the drag should commit one stroke"
+            );
+            match editor
+                .document
+                .scene
+                .elements
+                .last()
+                .expect("the new stroke")
+            {
+                gpui_excalidraw::core::element::Element::Freedraw(stroke) => {
+                    assert!(
+                        !stroke.simulate_pressure,
+                        "Pressure must be copied onto the committed stroke"
+                    );
+                    assert_eq!(stroke.base.stroke_width, 4.0);
+                }
+                other => panic!("expected a freedraw stroke, got {:?}", other.kind()),
+            }
+            assert_eq!(
+                editor.document.tool,
+                Tool::FreeDraw,
+                "the pen stays armed after a stroke"
+            );
+        });
+
+        // 方块：多出背景与填充；线宽/填充都写进下一笔样式。
+        window.click("tool-RectangleIcon", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("legend-fill").visible(),
+            "shapes configure their fill style"
+        );
+        assert!(
+            window.find("color-trigger-bg").visible(),
+            "shapes configure their background colour"
+        );
+        window.click("fill-zigzag", cx);
+        content.update(cx, |editor, _| {
+            assert_eq!(editor.document.style.fill_style, FillStyle::Zigzag);
+        });
+
+        // 画一个矩形：新元素直接继承面板里的线宽/填充/描边样式。
+        let before_rect = content.read(cx).document.scene.len();
+        window.drag(
+            Point::new(px(300.0), px(220.0)),
+            Point::new(px(420.0), px(320.0)),
+            cx,
+        );
+        content.update(cx, |editor, _| {
+            assert_eq!(
+                editor.document.scene.len(),
+                before_rect + 1,
+                "the drag should draw one rectangle"
+            );
+            let element = editor
+                .document
+                .scene
+                .elements
+                .last()
+                .expect("the new rectangle");
+            assert_eq!(
+                element.base().stroke_width,
+                4.0,
+                "the panel's stroke width applies to the next shape"
+            );
+            assert_eq!(element.base().stroke_style, StrokeStyle::Dashed);
+            assert_eq!(element.base().fill_style, FillStyle::Zigzag);
+            assert!(
+                editor.document.selected.is_empty(),
+                "drawing does not select the new shape"
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_footer_style_toggle_opens_and_closes_the_tool_panel(cx: &mut TestAppContext) {
+    use gpui_excalidraw::ui::Tool;
+
+    let (window, content) = open_editor(cx);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 选择工具没有“下一笔样式”，底栏也不该有调色板按钮。
+        assert!(
+            window.try_find("tool-style-toggle").is_none(),
+            "the select tool has no style toggle"
+        );
+
+        window.click("tool-FreedrawIcon", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("legend-stroke-width").is_none(),
+            "picking a tool only offers the toggle, it does not cover the canvas"
+        );
+        assert!(window.find("tool-style-toggle").visible());
+
+        window.click("tool-style-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("legend-stroke-width").visible(),
+            "the toggle opens the panel"
+        );
+
+        window.click("tool-style-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("legend-stroke-width").is_none(),
+            "clicking the toggle again collapses the panel"
+        );
+        content.update(cx, |editor, _| {
+            assert_eq!(
+                editor.document.tool,
+                Tool::FreeDraw,
+                "collapsing the panel keeps the pen armed"
+            );
+        });
+
+        // 面板展开时切到另一个绘图工具：面板保持展开但换成新工具的选项。
+        window.click("tool-style-toggle", cx);
+        window.render_frame(cx);
+        window.click("tool-RectangleIcon", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("legend-fill").visible(),
+            "an open panel follows the newly picked tool"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_main_menu_and_preferences_open_from_the_bottom_left(cx: &mut TestAppContext) {
+    let (window, _content) = open_editor(cx);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let menu = window.find("menu").bounds();
+        assert!(
+            menu.origin.y > px(500.0),
+            "the main menu belongs to the bottom-left dock now, got {menu:?}"
+        );
+        assert!(
+            menu.origin.x < px(60.0),
+            "the main menu should hug the left edge, got {menu:?}"
+        );
+
+        window.click("menu", cx);
+        window.render_frame(cx);
+        let panel = window.find("file-menu").bounds();
+        assert_eq!(panel.origin.x, px(16.0));
+        let bottom = panel.origin.y + panel.size.height;
+        assert!(
+            (bottom - px(540.0)).abs() <= px(1.0),
+            "the menu should open upward from the dock, got {panel:?}"
+        );
+
+        window.click("fm-lang", cx);
+        window.render_frame(cx);
+        let lang = window.find("lang-list").bounds();
+        assert!(
+            lang.origin.x >= px(16.0 + 286.0),
+            "the language list opens to the right of the menu, got {lang:?}"
+        );
+        assert!(
+            (lang.origin.y + lang.size.height - px(540.0)).abs() <= px(1.0),
+            "the language list should share the menu's bottom edge, got {lang:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_style_panel_anchors_to_the_embedded_canvas_not_the_window(cx: &mut TestAppContext) {
+    use gpui_kit::{ParentElement as _, Render, Styled as _, Window, div, px};
+
+    struct Host {
+        editor: Entity<Editor>,
+    }
+
+    impl Render for Host {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            // 侧栏 264px + 画布内容区：与 app 里的 Excalidraw 覆盖层同构。
+            div()
+                .flex()
+                .size_full()
+                .child(div().w(px(264.0)).h_full())
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .child(div().absolute().inset_0().child(self.editor.clone())),
+                )
+        }
+    }
+
+    let (window, content) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let bounds = gpui_kit::Bounds {
+            origin: Point::default(),
+            size: size(px(1000.0), px(700.0)),
+        };
+        let editor = cx.new(|_| Editor::new());
+        let view = cx.new(|_| Host {
+            editor: editor.clone(),
+        });
+        let (window, _) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            cx,
+            move |_, _| view,
+        )
+        .expect("open test window");
+        (
+            window.downcast::<gpui_kit::base::Root>().expect("root"),
+            editor,
+        )
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("tool-FreedrawIcon", cx);
+        window.render_frame(cx);
+        window.click("tool-style-toggle", cx);
+        window.render_frame(cx);
+
+        // 面板必须按**内容区**定位（左 = 264 + 16），不能按整窗左下角。
+        for id in [
+            "color-trigger-stroke",
+            "legend-stroke-width",
+            "legend-stroke-style",
+            "legend-pressure",
+        ] {
+            let bounds = window.find(id).bounds();
+            assert!(
+                bounds.origin.x >= px(264.0 + 16.0),
+                "{id} must sit inside the embedded canvas, got {bounds:?}"
+            );
+            assert!(
+                bounds.origin.x + bounds.size.width <= px(1000.0),
+                "{id} must not spill past the canvas, got {bounds:?}"
+            );
+        }
+
+        let opacity = window.find("legend-opacity").bounds();
+        assert!(
+            opacity.origin.y > px(300.0),
+            "the panel should hug the bottom of the canvas, got {opacity:?}"
+        );
+        assert!(
+            opacity.origin.y + opacity.size.height <= px(700.0 - 60.0) + px(1.0),
+            "the panel must stay above the embedded footer, got {opacity:?}"
+        );
+        assert_eq!(
+            content.read(cx).document.tool,
+            gpui_excalidraw::ui::Tool::FreeDraw
+        );
     })
     .unwrap();
 }

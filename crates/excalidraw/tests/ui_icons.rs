@@ -24,6 +24,8 @@ const REQUIRED: &[&str] = &[
     "EmbedIcon",
     "drawShapeToolIcon",
     "HamburgerMenuIcon",
+    // 绘图工具的“下一笔样式”开关用它（viewBox 已修，路径数据是 512 坐标系）。
+    "palette",
     "sidebarRightIcon",
     "LibraryIcon",
     "MoonIcon",

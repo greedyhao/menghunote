@@ -109,6 +109,11 @@ pub struct ElementStyle {
     pub roughness: f64,
     pub opacity: f64,
     pub font_size: f64,
+    /// 画笔的“压感模拟”：按运笔速度改变线宽（上游 Pen 面板的 Pressure）。
+    /// 目前没有真实压感（ADR 0034 后置）。**默认关闭**：开启后线宽随速度快慢
+    /// 大幅变化，面板里选的粗细会被速度盖住（真机反馈“配置看着没效果”）；
+    /// 想要手写笔触的用户可以自己打开。
+    pub simulate_pressure: bool,
 }
 
 impl Default for ElementStyle {
@@ -122,6 +127,7 @@ impl Default for ElementStyle {
             roughness: 1.0,
             opacity: 100.0,
             font_size: 20.0,
+            simulate_pressure: false,
         }
     }
 }

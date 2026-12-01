@@ -84,6 +84,42 @@ pub fn display_title(title: &str) -> &str;      // 当前保留原样（含后�
   不显示 JSON；点同一条笔记或「打开画布」重新进画布。
 - 把当前活动笔记重命名为 `.excalidraw` 时立即重开画布（不闪 JSON 源码）。
 
+## 5.1 左下角配置带 + “下一笔样式”面板（2026-12-01）
+
+对齐上游新版 Excalidraw（参考用户在 Obsidian Excalidraw 里的截图）：
+
+- **配置带在左下角**：主菜单（☰）、撤销/重做、缩放从左到右排成一行；
+  属性/工具面板浮在配置带正上方（`bottom = 16 + 36 + 8`），不再从工具栏下沿展开。
+- 菜单弹层从 ☰ **向上**展开；语言/首选项弹层贴在菜单右侧并与菜单底边对齐；
+  颜色/字体弹层贴在属性面板右侧，同样与底边对齐；画布背景弹层贴在菜单弹层右侧。
+- **无选区时**，画笔/矩形/菱形/椭圆/箭头/直线的“下一笔样式”面板包含：
+  描边颜色（形状另有背景色与填充样式）、描边宽度、描边样式、粗糙度、透明度；
+  画笔另有 **Pressure**（按运笔速度模拟线宽 / 等宽线条）。
+- **面板默认收起，由底栏调色板按钮展开**（对齐上游/参考做法）：选中画笔/形状/
+  线条工具时，底栏 ☰ 旁边出现调色板按钮 `tool-style-toggle`（展开时高亮）；
+  点它展开/收起面板，面板自身**不带关闭按钮**。工具与已配置样式始终保留；
+  面板展开时切换绘图工具，面板跟着换成新工具的选项（状态跨工具保留）。
+- **画笔宽度 5 档：0.25 / 0.5 / 1 / 2 / 4**（0.25 约 1px 墨迹，适合手写批注）；
+  形状/线条沿用 1/2/4。档位按钮自绘横线，粗细与档位一致。
+- **Pressure 默认关闭**：开启后线宽随运笔速度快慢大幅变化，会把面板里选的粗细盖住
+  （真机反馈“配置看着没效果”）；想要手写笔触的用户可自己打开。
+- **预览与落笔同一条路径**：画的过程用与提交相同的 `streamline_points` +
+  `free_draw_outline`（同一 Pressure 开关），不再出现“画的时候细、松手变粗”。
+- 面板控件写入 `document.style`（对应上游的 `currentItemStyle`），下一次落笔由
+  `current_style_options()` 带进新元素；有选区时仍显示选中元素面板，行为不变
+  （选中 freedraw 元素时宽度同样给 5 档）。
+- 切到绘图工具会**清空选区**，否则面板显示旧元素的样式（真机反馈：要的是下笔前调线宽）。
+- 面板高度上限 = **画布内容区**高度 − 底带 − 工具栏下沿（用 `self.viewport`，
+  不是整窗高度；否则嵌入笔记内容区时顶部会被裁掉）；内容超出时可滚动（600px 高的
+  窗口放不下整套元素面板，底部行需滚动；滑块测试用 800×760）。
+- 回归：`drawing_tools_open_a_style_panel_at_the_bottom_left`、
+  `the_footer_style_toggle_opens_and_closes_the_tool_panel`、
+  `the_main_menu_and_preferences_open_from_the_bottom_left`、
+  `the_style_panel_anchors_to_the_embedded_canvas_not_the_window`（侧栏 264px +
+  覆盖层，验证面板按内容区定位）；渲染层
+  `constant_width_ink_follows_the_stroke_width_setting`（0.25 档约 1px、预览与
+  落笔轮廓一致）。
+
 ## 6. 固定 selector（headless 断言用）
 
 | selector | 含义 |
@@ -94,6 +130,11 @@ pub fn display_title(title: &str) -> &str;      // 当前保留原样（含后�
 | `drawing-save` | 「保存并关闭」 |
 | `drawing-close` | 「关闭（不保存）」 |
 | `drawing-editor` | Excalidraw 编辑器容器（填满内容区） |
+| `legend-stroke-width` / `legend-stroke-style` / `legend-sloppiness` | 绘图工具的“下一笔样式”面板分组 |
+| `legend-pressure` / `pressure-simulated` / `pressure-constant` | 画笔压感模拟开关（默认关） |
+| `width-hairline` / `width-slim` / `width-thin` / `width-bold` / `width-extra` | 宽度 5 档（画笔；形状只有后 3 档） |
+| `tool-style-toggle` | 底栏调色板按钮：展开/收起“下一笔样式”面板（仅绘图工具出现） |
+| `legend-fill` / `color-trigger-bg` | 仅形状工具出现的填充样式与背景色 |
 
 ## 7. 测试
 
@@ -152,4 +193,8 @@ pub fn display_title(title: &str) -> &str;      // 当前保留原样（含后�
 - 画布笔记的**搜索/图谱**仍按普通笔记处理（正文是 JSON 源码，不做场景内检索）。
 - Excalidraw 的**语言**跟随 vendor `Language::detect()`（`LANG`），**不**跟随应用
   `language.json`；主题跟随应用 `theme_id()`（浅色/深色）。
-- 真实 Windows 真机（DPI/输入法/像素）未验。
+- **“下一笔样式”面板只覆盖画笔/形状/线条**：文本/框架/便签/图片工具没有工具面板
+  （文本属性仍走选中元素面板）；形状面板不含圆角（`ElementStyle` 尚无 roundness）。
+- **Pressure 只是速度模拟开关**：真实压感/倾斜仍未接入（ADR 0034 后置）；默认关闭
+  （等宽），开启后按速度快慢变化；已有旧画布里的 `simulatePressure: true` 元素保持原样。
+- 真实 Windows 真机（DPI/输入法/像素/左下角面板观感）未验。

@@ -66,6 +66,87 @@ fn ctrl(
     }
 }
 
+/// 描边宽度档位。画笔额外提供 0.25 / 0.5 两个更细的档（手写/批注用），
+/// 形状与线条沿用上游的 1 / 2 / 4。
+fn stroke_width_presets(freedraw: bool) -> &'static [(f64, &'static str)] {
+    const DETAILED: [(f64, &str); 5] = [
+        (0.25, "width-hairline"),
+        (0.5, "width-slim"),
+        (1.0, "width-thin"),
+        (2.0, "width-bold"),
+        (4.0, "width-extra"),
+    ];
+    const BASIC: [(f64, &str); 3] = [
+        (1.0, "width-thin"),
+        (2.0, "width-bold"),
+        (4.0, "width-extra"),
+    ];
+    if freedraw { &DETAILED } else { &BASIC }
+}
+
+/// 宽度档位按钮：一条粗细随档位变化的横线。
+///
+/// 上游只有 thin/bold/extraBold 三个图标，表达不了 0.25 这种更细的档；
+/// 自绘横线还能让“选中哪一档”在视觉上直接可读。
+fn width_ctrl(
+    id: &'static str,
+    width: f64,
+    checked: bool,
+    tokens: Tokens,
+) -> crate::chrome::Button {
+    let fg = if checked {
+        tokens.selected_fg()
+    } else {
+        tokens.surface_text()
+    };
+    let thickness = (1.0 + width * 1.5) as f32;
+    let base = div()
+        .id(id)
+        .test_support()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size::BUTTON))
+        .rounded(px(size::RADIUS_MD))
+        .border_1()
+        .border_color(if checked {
+            tokens.selected_bg()
+        } else {
+            tokens.border()
+        })
+        .child(
+            div()
+                .w(px(18.0))
+                .h(px(thickness))
+                .rounded(px(thickness / 2.0))
+                .bg(fg),
+        );
+    if checked {
+        base.bg(tokens.selected_bg())
+    } else {
+        base.hover(move |s| s.bg(tokens.hover()))
+    }
+}
+
+/// 一组宽度档位按钮；`apply` 决定写到选中元素还是“下一笔样式”。
+fn stroke_width_controls(
+    current: f64,
+    freedraw: bool,
+    tokens: Tokens,
+    cx: &Context<Editor>,
+    apply: impl Fn(&mut Editor, f64) + Copy + 'static,
+) -> Vec<AnyElement> {
+    stroke_width_presets(freedraw)
+        .iter()
+        .map(|&(width, id)| {
+            width_ctrl(id, width, (current - width).abs() < 0.01, tokens)
+                .on_click(Editor::act(cx, move |this, _, _, _| apply(this, width)))
+                .into_any_element()
+        })
+        .collect()
+}
+
 fn swatch(id: String, color: Rgba, checked: bool, tokens: Tokens) -> Stateful<Div> {
     let swatch = div()
         .id(id)
@@ -101,6 +182,12 @@ fn legend(id: &'static str, label: &str, tokens: Tokens) -> impl IntoElement {
         .text_size(px(size::prop::LEGEND_FONT))
         .text_color(tokens.surface_text())
         .child(SharedString::from(label.to_owned()))
+}
+
+/// 宽度档位排成一条紧凑的 segmented 行：5 档（32px + 2px 间距）刚好塞进 195px 面板，
+/// 不会因为 8px 的常规间距换行。
+fn width_row(children: Vec<AnyElement>) -> Div {
+    div().flex().flex_row().gap(px(2.0)).children(children)
 }
 
 /// A legend above its row, spaced like upstream's `legend { margin-bottom }`.
@@ -275,7 +362,7 @@ fn color_picker_row(
                 tokens,
             )
             .on_click(Editor::act(cx, move |this, _, _, _| match target {
-                ColorTarget::Stroke => this.document.set_selected_stroke_color(c),
+                ColorTarget::Stroke => this.set_stroke_color(c),
                 ColorTarget::Background => this.set_background_color(c),
                 ColorTarget::CanvasBackground => {
                     this.document.view_background_color = c.to_string()
@@ -474,10 +561,10 @@ impl Render for OpacityDrag {
 /// thumb. The thumb travels between the track's ends inset by its own radius,
 /// which is where the browser stops a native range input too.
 fn opacity_row(editor: &mut Editor, tokens: Tokens, cx: &mut Context<Editor>) -> Div {
-    // With the bucket armed and nothing selected the slider edits the fill's
-    // shared style instead of an element.
-    let bucket = editor.document.selected.is_empty() && editor.document.tool == Tool::BucketFill;
-    let opacity = if bucket {
+    // With nothing selected the slider edits the style of the next element
+    // (the drawing-tool / bucket panel), instead of an element.
+    let tool_style = editor.document.selected.is_empty();
+    let opacity = if tool_style {
         editor.document.style.opacity
     } else {
         editor
@@ -598,14 +685,9 @@ fn opacity_row(editor: &mut Editor, tokens: Tokens, cx: &mut Context<Editor>) ->
     )
 }
 
-pub fn render_properties_panel(
-    editor: &mut Editor,
-    cx: &mut Context<Editor>,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let tokens = tokens_of(editor);
-    let is_empty = editor.document.selected.is_empty();
-
-    let mut panel = div()
+/// 属性面板的容器外观（选中元素面板与工具面板共用）。
+fn panel_frame(tokens: Tokens) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
         .id("properties-panel")
         .w(px(size::PROPERTIES_PANEL_WIDTH))
         .flex()
@@ -615,7 +697,26 @@ pub fn render_properties_panel(
         .overflow_y_scroll()
         .bg(tokens.island())
         .rounded(px(size::RADIUS_LG))
-        .shadow(island_shadow());
+        .shadow(island_shadow())
+}
+
+pub fn render_properties_panel(
+    editor: &mut Editor,
+    cx: &mut Context<Editor>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let tokens = tokens_of(editor);
+    let is_empty = editor.document.selected.is_empty();
+
+    if is_empty && editor.document.tool != Tool::BucketFill {
+        // 画笔/形状/线条工具：没有选区时面板配置“下一笔样式”，
+        // 落笔前就能调线宽、颜色、填充、透明度（真机反馈）。
+        if crate::editor::tool_has_style(editor.document.tool) {
+            return render_tool_panel(editor, cx);
+        }
+        return panel_frame(tokens);
+    }
+
+    let mut panel = panel_frame(tokens);
 
     if is_empty {
         // The bucket tool configures only the fill it paints: its colour, fill
@@ -632,7 +733,7 @@ pub fn render_properties_panel(
             .map(|(style, icon_name, id)| {
                 ctrl(id, icon_name, fill_style == style, tokens)
                     .on_click(Editor::act(cx, move |this, _, _, _| {
-                        this.document.style.fill_style = style;
+                        this.set_fill_style(style);
                     }))
                     .into_any_element()
             })
@@ -806,20 +907,13 @@ pub fn render_properties_panel(
     .collect();
 
     let stroke_width = base.stroke_width;
-    let width_controls: Vec<AnyElement> = [
-        (1.0f64, "StrokeWidthBaseIcon", "width-thin"),
-        (2.0, "StrokeWidthBoldIcon", "width-bold"),
-        (4.0, "StrokeWidthExtraBoldIcon", "width-extra"),
-    ]
-    .into_iter()
-    .map(|(w, icon_name, id)| {
-        ctrl(id, icon_name, (stroke_width - w).abs() < 0.01, tokens)
-            .on_click(Editor::act(cx, move |this, _, _, _| {
-                this.document.set_selected_stroke_width(w);
-            }))
-            .into_any_element()
-    })
-    .collect();
+    let width_controls = stroke_width_controls(
+        stroke_width,
+        matches!(element, crate::core::element::Element::Freedraw(_)),
+        tokens,
+        cx,
+        |this, width| this.document.set_selected_stroke_width(width),
+    );
 
     let stroke_style = base.stroke_style;
     let stroke_controls: Vec<AnyElement> = [
@@ -864,7 +958,7 @@ pub fn render_properties_panel(
             .child(fieldset(
                 "legend-stroke-width",
                 &editor.i18n.t("labels.strokeWidth"),
-                row(width_controls),
+                width_row(width_controls),
                 tokens,
             ))
             .child(fieldset(
@@ -1072,6 +1166,156 @@ pub fn render_properties_panel(
             ]),
             tokens,
         ))
+}
+
+/// 画笔/形状/线条工具的“下一笔样式”面板（无选区时显示）。
+///
+/// 和选中元素的面板共用同一批控件与 selector，区别是写入
+/// `document.style`：参数在这里定好，下一次落笔就用它。
+fn render_tool_panel(
+    editor: &mut Editor,
+    cx: &mut Context<Editor>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let tokens = tokens_of(editor);
+    let tool = editor.document.tool;
+    let style = editor.document.style.clone();
+    // 只有形状带“背景 + 填充样式”；画笔/线条只有描边相关项。
+    let is_shape = matches!(tool, Tool::Rectangle | Tool::Diamond | Tool::Ellipse);
+
+    // 面板由底栏的调色板按钮（`tool-style-toggle`）展开/收起，自身不带关闭按钮。
+    let mut panel = panel_frame(tokens);
+    panel = panel.child(color_picker_row(
+        editor,
+        ColorTarget::Stroke,
+        &style.stroke_color,
+        tokens,
+        cx,
+    ));
+    if is_shape {
+        panel = panel.child(color_picker_row(
+            editor,
+            ColorTarget::Background,
+            &style.background_color,
+            tokens,
+            cx,
+        ));
+    }
+    panel = panel.child(rule(tokens));
+
+    if is_shape {
+        let fill_controls: Vec<AnyElement> = [
+            (FillStyle::Hachure, "FillHachureIcon", "fill-hachure"),
+            (FillStyle::CrossHatch, "FillCrossHatchIcon", "fill-cross"),
+            (FillStyle::Solid, "FillSolidIcon", "fill-solid"),
+            (FillStyle::Zigzag, "FillZigZagIcon", "fill-zigzag"),
+        ]
+        .into_iter()
+        .map(|(value, icon_name, id)| {
+            ctrl(id, icon_name, style.fill_style == value, tokens)
+                .on_click(Editor::act(cx, move |this, _, _, _| {
+                    this.set_fill_style(value);
+                }))
+                .into_any_element()
+        })
+        .collect();
+        panel = panel.child(fieldset(
+            "legend-fill",
+            &editor.i18n.t("labels.fill"),
+            row(fill_controls),
+            tokens,
+        ));
+    }
+
+    let width_controls = stroke_width_controls(
+        style.stroke_width,
+        tool == Tool::FreeDraw,
+        tokens,
+        cx,
+        |this, width| this.set_stroke_width(width),
+    );
+
+    let stroke_controls: Vec<AnyElement> = [
+        (StrokeStyle::Solid, "StrokeStyleSolidIcon", "style-solid"),
+        (StrokeStyle::Dashed, "StrokeStyleDashedIcon", "style-dashed"),
+        (StrokeStyle::Dotted, "StrokeStyleDottedIcon", "style-dotted"),
+    ]
+    .into_iter()
+    .map(|(value, icon_name, id)| {
+        ctrl(id, icon_name, style.stroke_style == value, tokens)
+            .on_click(Editor::act(cx, move |this, _, _, _| {
+                this.set_stroke_style(value);
+            }))
+            .into_any_element()
+    })
+    .collect();
+
+    let sloppiness_controls: Vec<AnyElement> = [
+        (0.0f64, "SloppinessArchitectIcon", "sloppy-architect"),
+        (1.0, "SloppinessArtistIcon", "sloppy-artist"),
+        (2.0, "SloppinessCartoonistIcon", "sloppy-cartoonist"),
+    ]
+    .into_iter()
+    .map(|(value, icon_name, id)| {
+        ctrl(
+            id,
+            icon_name,
+            (style.roughness - value).abs() < 0.01,
+            tokens,
+        )
+        .on_click(Editor::act(cx, move |this, _, _, _| {
+            this.set_roughness(value);
+        }))
+        .into_any_element()
+    })
+    .collect();
+
+    panel = panel
+        .child(fieldset(
+            "legend-stroke-width",
+            &editor.i18n.t("labels.strokeWidth"),
+            width_row(width_controls),
+            tokens,
+        ))
+        .child(fieldset(
+            "legend-stroke-style",
+            &editor.i18n.t("labels.strokeStyle"),
+            row(stroke_controls),
+            tokens,
+        ))
+        .child(fieldset(
+            "legend-sloppiness",
+            &editor.i18n.t("labels.sloppiness"),
+            row(sloppiness_controls),
+            tokens,
+        ));
+
+    // 画笔才有压感模拟（上游 Pen 面板的 Pressure）：默认按速度粗细变化，
+    // 关掉就是等宽线条。真实压感仍后置（ADR 0034）。
+    if tool == Tool::FreeDraw {
+        let pressure_controls: Vec<AnyElement> = [
+            (true, "strokeIcon", "pressure-simulated"),
+            (false, "StrokeWidthBaseIcon", "pressure-constant"),
+        ]
+        .into_iter()
+        .map(|(enabled, icon_name, id)| {
+            ctrl(id, icon_name, style.simulate_pressure == enabled, tokens)
+                .on_click(Editor::act(cx, move |this, _, _, _| {
+                    this.set_simulate_pressure(enabled);
+                }))
+                .into_any_element()
+        })
+        .collect();
+        panel = panel.child(fieldset(
+            "legend-pressure",
+            &editor.i18n.t("labels.pressure"),
+            row(pressure_controls),
+            tokens,
+        ));
+    }
+
+    panel
+        .child(rule(tokens))
+        .child(opacity_row(editor, tokens, cx))
 }
 
 fn picker_surface(tokens: Tokens, width: f32) -> Div {

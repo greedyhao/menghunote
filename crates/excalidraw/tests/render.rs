@@ -457,6 +457,69 @@ fn the_preview_outline_matches_the_committed_ink() {
     assert_eq!(preview.len(), committed.len() - 1);
 }
 
+/// 关闭 Pressure 后，线宽档位直接决定墨迹粗细（真机反馈“配置看着没效果”）：
+/// 0.25 档应明显细于 1 档；预览与落笔后必须同一条轮廓。
+#[test]
+fn constant_width_ink_follows_the_stroke_width_setting() {
+    let mean_thickness = |width: f64| -> f64 {
+        let mut el = straight_stroke(2.0, 30);
+        if let Element::Freedraw(f) = &mut el {
+            f.base.stroke_width = width;
+            f.simulate_pressure = false;
+        }
+        let ds = render_element(&el);
+        let ink = ds[0].ink.as_ref().expect("freedraw outline");
+        let pts: Vec<(f64, f64)> = ink
+            .iter()
+            .filter_map(|op| match op {
+                Op::MoveTo(x, y) | Op::LineTo(x, y) => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        let mut area = 0.0;
+        for i in 0..pts.len() {
+            let j = (i + 1) % pts.len();
+            area += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
+        }
+        // 直线长 29 步 × 2px = 58px。
+        (area.abs() / 2.0) / 58.0
+    };
+
+    let hairline = mean_thickness(0.25);
+    let base = mean_thickness(1.0);
+    assert!(
+        (hairline - 1.06).abs() < 0.35,
+        "the 0.25 width should ink about 1px, got {hairline:.2}"
+    );
+    assert!(
+        base > hairline * 3.0,
+        "the 1 width should be clearly thicker: {base:.2} vs {hairline:.2}"
+    );
+
+    // 预览（同一组点、同样关闭 Pressure）与落笔后的轮廓一致。
+    let mut el = straight_stroke(2.0, 30);
+    let stroke_width = el.base().stroke_width;
+    let pts: Vec<Point> = match &el {
+        Element::Freedraw(f) => f
+            .points
+            .iter()
+            .map(|p| Point::new(el.base().x + p.x, el.base().y + p.y))
+            .collect(),
+        _ => unreachable!(),
+    };
+    if let Element::Freedraw(f) = &mut el {
+        f.simulate_pressure = false;
+    }
+    let ds = render_element(&el);
+    let committed = ds[0].ink.as_ref().expect("committed outline");
+    let preview = free_draw_outline(&pts, stroke_width, false);
+    assert_eq!(
+        preview.len(),
+        committed.len() - 1,
+        "the preview outline must match the committed ink"
+    );
+}
+
 #[test]
 fn faster_strokes_render_thinner_than_slow_ones() {
     let thickness = |step: f64| -> f64 {

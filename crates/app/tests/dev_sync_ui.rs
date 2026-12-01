@@ -331,6 +331,9 @@ async fn host_managed_status_click_emits_event_without_opening_shell_settings(
                     host.sync_events += 1;
                     cx.notify();
                 }
+                // 侧栏折叠事件与本用例无关（`AppShellEvent` 新增变体后这里必须保持穷尽）。
+                menghunote_app::shell::AppShellEvent::CompactSidebarChanged(_)
+                | menghunote_app::shell::AppShellEvent::SidebarCollapsedChanged(_) => {}
             },
         );
         host._sub = Some(sub);

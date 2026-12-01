@@ -10293,6 +10293,14 @@ fn prop_label_strings() -> HashMap<&'static str, HashMap<&'static str, &'static 
             .or_default()
             .insert("labels.background", background);
     }
+    // 上游的 Pressure 行在各语言界面里都显示英文 "Pressure"（参考真机截图），
+    // 这里照搬；真实压感尚未接入（ADR 0034），先不另编一套译名。
+    for (code, _) in PROP_LABELS.iter() {
+        labels
+            .entry(*code)
+            .or_default()
+            .insert("labels.pressure", "Pressure");
+    }
     labels
 }
 

@@ -116,6 +116,10 @@ pub struct Editor {
 
     show_more_tools: bool,
 
+    /// 底栏“下一笔样式”开关：绘图工具选中时出现调色板按钮，点它才展开面板
+    /// （对齐上游/参考做法；面板不再自带关闭按钮）。
+    show_tool_panel: bool,
+
     show_prefs: bool,
 
     show_lang: bool,
@@ -265,6 +269,7 @@ impl Editor {
             active_locked_id: None,
             show_menu: false,
             show_more_tools: false,
+            show_tool_panel: false,
             show_prefs: false,
             show_lang: false,
             status: None,
@@ -367,14 +372,21 @@ impl Editor {
         self.laser_points.clear();
         self.laser_active = false;
         self.pending_bucket_fill = None;
-        if tool == Tool::BucketFill {
-            // The bucket panel is the background picker; a lingering selection
-            // would show the element style panel instead.
+        if tool_has_style(tool) || tool == Tool::BucketFill {
+            // 画笔/形状/线条工具是“要画新的”：留着选区只会让属性面板显示
+            // 旧元素的样式（真机反馈要的是**下笔前**调线宽）。油漆桶同理：
+            // 它的面板是填充色，残留选区会顶掉面板。
             self.document.clear_selection();
+            self.show_link_dialog = false;
         }
         if tool != Tool::Text {
             self.commit_text_edit();
         }
+    }
+
+    /// 底栏调色板按钮：展开/收起“下一笔样式”面板（工具与已配置的样式都保留）。
+    pub(crate) fn toggle_tool_panel(&mut self) {
+        self.show_tool_panel = !self.show_tool_panel;
     }
 
     pub fn set_language(&mut self, language: Language) {
@@ -591,7 +603,7 @@ impl Editor {
         let Some(value) = self.opacity_at(position) else {
             return;
         };
-        let current = if self.bucket_style_active() {
+        let current = if self.edits_tool_style() {
             self.document.style.opacity
         } else {
             self.document
@@ -614,14 +626,16 @@ impl Editor {
         }
     }
 
-    /// With the bucket armed and nothing selected the style rows edit the
-    /// fill's shared settings instead of an element.
-    fn bucket_style_active(&self) -> bool {
-        self.document.selected.is_empty() && self.document.tool == Tool::BucketFill
+    /// With nothing selected the style rows edit the style the *next* element
+    /// is drawn with (upstream's `currentItemStyle`), instead of an element.
+    /// This is what the drawing-tool panel configures (pen / shapes / lines)
+    /// and it is also why the bucket's colour lands in the shared style.
+    fn edits_tool_style(&self) -> bool {
+        self.document.selected.is_empty()
     }
 
     fn apply_opacity(&mut self, value: f64) {
-        if self.bucket_style_active() {
+        if self.edits_tool_style() {
             self.document.style.opacity = value;
         } else {
             self.document.set_selected_opacity(value);
@@ -1586,7 +1600,12 @@ impl Editor {
         match self.document.tool {
             Tool::FreeDraw => {
                 let pts = streamline_points(&self.current_points, 0.35);
-                self.document.scene.add(new_freedraw(pts, &opts));
+                let mut element = new_freedraw(pts, &opts);
+                if let Element::Freedraw(freedraw) = &mut element {
+                    // 画笔面板的 Pressure 开关：默认按速度模拟粗细，关掉等宽。
+                    freedraw.simulate_pressure = self.document.style.simulate_pressure;
+                }
+                self.document.scene.add(element);
             }
             Tool::Rectangle | Tool::Diamond | Tool::Ellipse | Tool::Frame => {
                 if let Some(start) = start {
@@ -3284,11 +3303,19 @@ impl Editor {
         if target == ColorTarget::CanvasBackground {
             return self.document.view_background_color.clone();
         }
-        if target == ColorTarget::Background
-            && self.document.tool == Tool::BucketFill
-            && self.document.selected.is_empty()
-        {
-            return self.bucket_fill_color();
+        // Nothing selected: the panel edits the style of the next element.
+        if self.edits_tool_style() {
+            return match target {
+                ColorTarget::Stroke => self.document.style.stroke_color.clone(),
+                ColorTarget::Background => {
+                    if self.document.tool == Tool::BucketFill {
+                        self.bucket_fill_color()
+                    } else {
+                        self.document.style.background_color.clone()
+                    }
+                }
+                ColorTarget::CanvasBackground => String::new(),
+            };
         }
         self.document
             .selected_elements()
@@ -3348,7 +3375,7 @@ impl Editor {
 
     pub(crate) fn apply_color(&mut self, target: ColorTarget, color: &str) {
         match target {
-            ColorTarget::Stroke => self.document.set_selected_stroke_color(color),
+            ColorTarget::Stroke => self.set_stroke_color(color),
             ColorTarget::Background => self.set_background_color(color),
             ColorTarget::CanvasBackground => {
                 self.document.view_background_color = color.to_string()
@@ -3357,14 +3384,64 @@ impl Editor {
         self.hex_buffer = color.trim_start_matches('#').to_string();
     }
 
+    /// 描边颜色：有选区改选中元素，无选区改“下一笔样式”。
+    pub(crate) fn set_stroke_color(&mut self, color: &str) {
+        if self.edits_tool_style() {
+            self.document.style.stroke_color = color.to_string();
+        } else {
+            self.document.set_selected_stroke_color(color);
+        }
+    }
+
     /// Background colors picked while the bucket tool is active choose the
     /// paint color; with a selection they restyle the selected elements.
     pub(crate) fn set_background_color(&mut self, color: &str) {
-        if self.document.tool == Tool::BucketFill && self.document.selected.is_empty() {
+        if self.edits_tool_style() {
             self.document.style.background_color = color.to_string();
         } else {
             self.document.set_selected_background_color(color);
         }
+    }
+
+    /// 填充样式：有选区改选中元素，无选区改“下一笔样式”。
+    pub(crate) fn set_fill_style(&mut self, style: crate::core::types::FillStyle) {
+        if self.edits_tool_style() {
+            self.document.style.fill_style = style;
+        } else {
+            self.document.set_selected_fill_style(style);
+        }
+    }
+
+    /// 描边宽度：有选区改选中元素，无选区改“下一笔样式”。
+    pub(crate) fn set_stroke_width(&mut self, width: f64) {
+        if self.edits_tool_style() {
+            self.document.style.stroke_width = width;
+        } else {
+            self.document.set_selected_stroke_width(width);
+        }
+    }
+
+    /// 描边样式：有选区改选中元素，无选区改“下一笔样式”。
+    pub(crate) fn set_stroke_style(&mut self, style: StrokeStyle) {
+        if self.edits_tool_style() {
+            self.document.style.stroke_style = style;
+        } else {
+            self.document.set_selected_stroke_style(style);
+        }
+    }
+
+    /// 粗糙度（sloppiness）：有选区改选中元素，无选区改“下一笔样式”。
+    pub(crate) fn set_roughness(&mut self, roughness: f64) {
+        if self.edits_tool_style() {
+            self.document.style.roughness = roughness;
+        } else {
+            self.document.set_selected_roughness(roughness);
+        }
+    }
+
+    /// 画笔压感模拟：只作用于下一笔（真实压感仍后置，见 ADR 0034）。
+    pub(crate) fn set_simulate_pressure(&mut self, enabled: bool) {
+        self.document.style.simulate_pressure = enabled;
     }
 
     pub(crate) fn set_shade(&mut self, target: ColorTarget, shade: usize) {
@@ -4814,6 +4891,15 @@ fn convert_target_slug(target: ConvertTarget) -> &'static str {
     }
 }
 
+/// 画笔/形状/线条工具：这些工具落笔前可以先把线宽、颜色等“下一笔样式”调好。
+/// 文本/框架/便签等工具不走这个面板（它们的样式另走文本属性或固定值）。
+pub(crate) fn tool_has_style(tool: Tool) -> bool {
+    matches!(
+        tool,
+        Tool::FreeDraw | Tool::Rectangle | Tool::Diamond | Tool::Ellipse | Tool::Arrow | Tool::Line
+    )
+}
+
 pub fn split_hint(s: &str) -> Vec<(String, bool)> {
     let mut parts = Vec::new();
     let mut rest = s;
@@ -4986,8 +5072,11 @@ impl Render for Editor {
         let pending_cursor = self.cursor_world;
 
         let preview = self.drag_preview();
-        let ink = self.freedraw_preview().map(|p| p.to_vec());
+        // 预览必须和落笔后的笔画同一条路径：同样的 streamline + 同样的
+        // Pressure 开关，否则“画的时候一种粗细、松手变另一种”（真机反馈）。
+        let ink = self.freedraw_preview().map(|p| streamline_points(p, 0.35));
         let ink_width = self.document.style.stroke_width;
+        let ink_pressure = self.document.style.simulate_pressure;
         let ink_color = crate::properties::parse_hex(&self.document.style.stroke_color);
         let selection_color = tokens.accent();
 
@@ -5204,8 +5293,11 @@ impl Render for Editor {
                         if let Some(pts) = &ink {
                             crate::canvas::paint_ink(
                                 pts,
-                                ink_width,
-                                ink_color,
+                                crate::canvas::InkStyle {
+                                    stroke_width: ink_width,
+                                    simulate_pressure: ink_pressure,
+                                    color: ink_color,
+                                },
                                 zoom,
                                 paint_scroll_x,
                                 paint_scroll_y,
@@ -5292,6 +5384,9 @@ impl Render for Editor {
             size::CONTAINER_PADDING + size::TOOLBAR_PADDING * 2.0 + size::BUTTON_LG;
         let dock_top = toolbar_bottom + size::CONTAINER_PADDING;
         let hint_top = toolbar_bottom + 8.0;
+        // 左下角是唯一常驻的“配置带”（对齐上游新版 UI）：主菜单、撤销/重做、
+        // 缩放三块从左到右排成一行；属性/工具配置面板浮在它正上方。
+        let panel_bottom = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
         let hint_bar = div()
             .absolute()
             .left(px(0.0))
@@ -5311,17 +5406,27 @@ impl Render for Editor {
                     .children(hint_children),
             );
 
-        let menu_island = chrome::rail_island(tokens)
-            .absolute()
-            .left(px(size::CONTAINER_PADDING))
-            .top(px(size::CONTAINER_PADDING))
-            .occlude()
-            .child(
-                chrome::tool_button("menu", "HamburgerMenuIcon", None, self.show_menu, tokens)
-                    .on_click(Self::act(cx, |this, _, _, _| {
-                        this.set_menu_open(!this.show_menu);
-                    })),
+        // 主菜单从左上角移到左下角配置带的首位：菜单、撤销/重做、缩放同一行。
+        // 绘图工具选中时，菜单旁边多一个调色板按钮（参考上游做法），点它才展开
+        // “下一笔样式”面板；面板本身不带关闭按钮。
+        let mut menu_island = chrome::rail_island(tokens).occlude().child(
+            chrome::tool_button("menu", "HamburgerMenuIcon", None, self.show_menu, tokens)
+                .on_click(Self::act(cx, |this, _, _, _| {
+                    this.set_menu_open(!this.show_menu);
+                })),
+        );
+        if tool_has_style(self.document.tool) {
+            menu_island = menu_island.child(
+                chrome::tool_button(
+                    "tool-style-toggle",
+                    "palette",
+                    None,
+                    self.show_tool_panel,
+                    tokens,
+                )
+                .on_click(Self::act(cx, |this, _, _, _| this.toggle_tool_panel())),
             );
+        }
 
         let top_centre = div()
             .absolute()
@@ -5374,6 +5479,19 @@ impl Render for Editor {
             .flex_row()
             .items_center()
             .gap(px(10.0))
+            .child(menu_island)
+            .child(
+                chrome::rail_island(tokens)
+                    .occlude()
+                    .child(
+                        chrome::chrome_button("undo", "UndoIcon", undo_enabled, tokens)
+                            .on_click(Self::act(cx, |this, _, _, _| this.on_undo())),
+                    )
+                    .child(
+                        chrome::chrome_button("redo", "RedoIcon", redo_enabled, tokens)
+                            .on_click(Self::act(cx, |this, _, _, _| this.on_redo())),
+                    ),
+            )
             .child(
                 chrome::rail_island(tokens)
                     .occlude()
@@ -5389,42 +5507,38 @@ impl Render for Editor {
                         chrome::chrome_button("zoom-in", "ZoomInIcon", true, tokens)
                             .on_click(Self::act(cx, |this, _, _, _| this.on_zoom_in())),
                     ),
-            )
-            .child(
-                chrome::rail_island(tokens)
-                    .occlude()
-                    .child(
-                        chrome::chrome_button("undo", "UndoIcon", undo_enabled, tokens)
-                            .on_click(Self::act(cx, |this, _, _, _| this.on_undo())),
-                    )
-                    .child(
-                        chrome::chrome_button("redo", "RedoIcon", redo_enabled, tokens)
-                            .on_click(Self::act(cx, |this, _, _, _| this.on_redo())),
-                    ),
             );
 
-        let panel_limit =
+        // 右侧面板（库/图层）仍从工具栏下沿开始向下展开。
+        let side_panel_limit =
             (window.viewport_size().height.to_f64() as f32 - dock_top - 16.0).max(120.0);
+        // 左下角配置面板从底带上沿向上展开，上限到工具栏下沿，避免被顶部工具条盖住。
+        // 用**画布内容区**高度（`self.viewport`，已扣掉侧栏/顶栏原点），不是整窗高度：
+        // 覆盖层嵌在笔记内容区里时，整窗高度会把上限放大到面板顶被裁掉。
+        let panel_limit =
+            (self.viewport.1 as f32 - panel_bottom - (toolbar_bottom + 8.0)).max(160.0);
 
-        let properties =
-            if self.document.selected.is_empty() && self.document.tool != Tool::BucketFill {
-                div().into_any_element()
-            } else {
-                crate::properties::render_properties_panel(self, cx)
-                    .absolute()
-                    .left(px(size::CONTAINER_PADDING))
-                    .top(px(dock_top))
-                    .max_h(px(panel_limit))
-                    .occlude()
-                    .into_any_element()
-            };
+        let show_properties = !self.document.selected.is_empty()
+            || self.document.tool == Tool::BucketFill
+            || (tool_has_style(self.document.tool) && self.show_tool_panel);
+        let properties = if show_properties {
+            crate::properties::render_properties_panel(self, cx)
+                .absolute()
+                .left(px(size::CONTAINER_PADDING))
+                .bottom(px(panel_bottom))
+                .max_h(px(panel_limit))
+                .occlude()
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         let library_panel = if self.document.show_library {
             crate::library::render_library_panel(self, cx)
                 .absolute()
                 .right(px(size::CONTAINER_PADDING))
                 .top(px(dock_top))
-                .max_h(px(panel_limit))
+                .max_h(px(side_panel_limit))
                 .occlude()
                 .into_any_element()
         } else {
@@ -5436,7 +5550,7 @@ impl Render for Editor {
                 .absolute()
                 .right(px(size::CONTAINER_PADDING))
                 .bottom(px(size::CONTAINER_PADDING + size::BUTTON_LG + 8.0))
-                .max_h(px(panel_limit))
+                .max_h(px(side_panel_limit))
                 .occlude()
                 .into_any_element()
         } else {
@@ -5589,7 +5703,6 @@ impl Render for Editor {
         if !zen {
             root = root
                 .child(hint_bar)
-                .child(menu_island)
                 .child(top_centre)
                 .child(right_rail)
                 .child(footer)
@@ -5597,6 +5710,8 @@ impl Render for Editor {
                 .child(library_panel)
                 .child(layers_panel);
 
+            // 弹层都从底部配置带向上展开：颜色/字体弹层贴在面板右侧，
+            // 画布背景弹层贴在菜单弹层右侧，语言与首选项也贴着菜单。
             let popup_left =
                 size::CONTAINER_PADDING + size::PROPERTIES_PANEL_WIDTH + size::MENU_PANEL_GAP;
 
@@ -5605,17 +5720,12 @@ impl Render for Editor {
             } else {
                 popup_left
             };
-            let popup_top = if self.color_popup() == Some(ColorTarget::CanvasBackground) {
-                size::CONTAINER_PADDING + size::BUTTON_LG + 8.0
-            } else {
-                dock_top
-            };
             if self.color_popup().is_some() {
                 root = root.child(
                     crate::properties::render_color_picker(self, cx)
                         .absolute()
                         .left(px(popup_left))
-                        .top(px(popup_top))
+                        .bottom(px(panel_bottom))
                         .max_h(px(panel_limit))
                         .occlude(),
                 );
@@ -5625,7 +5735,7 @@ impl Render for Editor {
                     crate::properties::render_font_picker(self, cx)
                         .absolute()
                         .left(px(popup_left))
-                        .top(px(dock_top))
+                        .bottom(px(panel_bottom))
                         .max_h(px(panel_limit))
                         .occlude(),
                 );
@@ -5910,7 +6020,8 @@ impl Editor {
         let tokens = crate::design::Tokens::for_palette(palette_of(self.document.theme));
         let t = |k: &str| self.i18n.t(k);
 
-        let top = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
+        // 菜单从底部的 ☰ 向上展开（对齐上游新版 UI 的左下角菜单）。
+        let bottom = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
 
         let rule = || {
             div()
@@ -5926,7 +6037,7 @@ impl Editor {
             .test_support()
             .w(px(size::MENU_WIDTH))
             .left(px(size::CONTAINER_PADDING))
-            .top(px(top))
+            .bottom(px(bottom))
             .max_h(px(self.menu_max_height()))
             .overflow_y_scroll()
             .child(
@@ -6190,14 +6301,14 @@ impl Editor {
     fn render_language_panel(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let tokens = Tokens::for_palette(palette_of(self.document.theme));
         let current = self.i18n.language();
-        let top = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
+        let bottom = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
         let mut panel = chrome::dropdown(tokens)
             .id("lang-list")
             .test_support()
             .left(px(size::CONTAINER_PADDING
                 + size::MENU_WIDTH
                 + size::MENU_PANEL_GAP))
-            .top(px(top))
+            .bottom(px(bottom))
             .max_h(px(self.menu_max_height()))
             .overflow_y_scroll();
         for language in Language::all() {
@@ -6236,13 +6347,13 @@ impl Editor {
     fn render_prefs_panel(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let tokens = crate::design::Tokens::for_palette(palette_of(self.document.theme));
         let t = |k: &str| self.i18n.t(k);
-        let top = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
+        let bottom = size::CONTAINER_PADDING + size::BUTTON_LG + 8.0;
         chrome::dropdown(tokens)
             .min_w(px(250.0))
             .left(px(size::CONTAINER_PADDING
                 + size::MENU_WIDTH
                 + size::MENU_PANEL_GAP))
-            .top(px(top))
+            .bottom(px(bottom))
             .child(Self::prefs_segment(
                 "prefs-select",
                 &t("prefs.selectOn"),

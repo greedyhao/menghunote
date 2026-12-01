@@ -634,10 +634,17 @@ pub fn paint_lasso(
     }
 }
 
+/// 画笔预览墨迹的样式：宽度、是否按速度模拟压感、颜色。
+#[derive(Clone, Copy)]
+pub struct InkStyle {
+    pub stroke_width: f64,
+    pub simulate_pressure: bool,
+    pub color: Rgba,
+}
+
 pub fn paint_ink(
     points: &[crate::core::geometry::Point],
-    stroke_width: f64,
-    color: Rgba,
+    style: InkStyle,
     zoom: f64,
     scroll_x: f64,
     scroll_y: f64,
@@ -646,7 +653,11 @@ pub fn paint_ink(
     if points.is_empty() {
         return;
     }
-    let outline = crate::render::shape::free_draw_outline(points, stroke_width, true);
+    let outline = crate::render::shape::free_draw_outline(
+        points,
+        style.stroke_width,
+        style.simulate_pressure,
+    );
     let mut ib = PathBuilder::fill();
     for (i, pt) in outline.iter().enumerate() {
         let x = (scroll_x + pt[0] * zoom) as f32;
@@ -659,7 +670,7 @@ pub fn paint_ink(
     }
     ib.close();
     if let Ok(path) = ib.build() {
-        window.paint_path(path, color);
+        window.paint_path(path, style.color);
     }
 }
 
