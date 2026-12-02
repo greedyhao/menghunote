@@ -1143,6 +1143,28 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   `the_style_panel_anchors_to_the_embedded_canvas_not_the_window`、
   `render::constant_width_ink_follows_the_stroke_width_setting`；vendor 48 UI +
   app `headless_excalidraw` 34 全绿。**Windows 真机观感待用户验收**。
+  **画布跟随远端刷新（2026-12-02，真机反馈「笔记不重开就不更新」）**：另一台开着
+  同一画布时，远端 adopt 只更新隐藏的 `EditorView`，覆盖层是打开时的快照，必须
+  重开笔记才看到新内容。现在覆盖层打开期间每 500ms 跟踪一拍：正文被外部改过时，
+  干净则重载场景（保留本机 zoom/scroll/主题），脏则保留本机笔迹并提示一次冲突、
+  暂停后台刷新。脏判定只比**场景内容**（基线用默认 appState 序列化），平移/缩放
+  视口不算改动，否则会误判冲突而停止刷新。**不做定时自动保存**（用户决定）：
+  写回正文仍只有「保存并关闭」/`Ctrl+S`/离开画布三条显式路径。回归：
+  `headless_excalidraw::external_body_update_refreshes_the_open_canvas_without_reopening`、
+  `a_dirty_canvas_keeps_local_ink_and_does_not_overwrite_remote_updates`、
+  `panning_the_canvas_is_not_dirty_and_still_follows_remote_updates`、
+  `drawing::tests::reload_from_external_preserves_the_local_viewport`（画布 37）；
+  另修 `dev_sync_ui` 的 `AppShellEvent` 穷尽匹配（侧栏折叠事件新增后
+  `--features dev-sync` 测试编不过）。**两机同步观感待 Windows 真机验收**。
+  **内嵌画布预览跟随更新（2026-12-02）**：`![[x.excalidraw]]` 预览原来只在
+  `EditorView` 重建时重渲染（目标保存后要重开笔记）。现在 `AppShell` 构造期订阅
+  库变更事件（`Vault::subscribe_events`，500ms 排空），收到
+  `StorageEvent::BodyMaterialized { note_id }` 且活动笔记正嵌入该笔记时，调
+  `EditorView::invalidate_drawing_preview(target)` → `ImageService::invalidate`
+  （带失效代数，在途旧结果丢弃）→ 下一帧重渲染。回归：
+  `headless_excalidraw::embedded_canvas_preview_follows_a_target_body_update`、
+  `editor::object_image::tests::invalidate_drops_the_cached_preview_and_reloads_the_new_bytes`
+  （画布 38、app 默认 1269）。**Windows 真机观感待验收**。
 
 - **i18n 文案迁移收口（2026-11-27）**：ADR 0020 §9.5 的文案项全部迁完——
   图谱/搜索 **44**、同步面板 **168**、onboarding **117**、编辑器 **47**、

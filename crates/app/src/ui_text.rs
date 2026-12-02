@@ -923,6 +923,12 @@ pub fn drawing_save_failed(reason: &str) -> String {
     t_with(msg::drawing::SAVE_FAILED, &[("reason", reason)])
 }
 
+/// 画布在别处被更新、而本机还有未保存改动时的提示。
+#[must_use]
+pub fn drawing_remote_conflict() -> String {
+    t(msg::drawing::REMOTE_CONFLICT)
+}
+
 /// 画布关闭后的占位标题（**不显示 JSON 源码**）。
 #[must_use]
 pub fn drawing_placeholder() -> String {

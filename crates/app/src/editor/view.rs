@@ -1695,6 +1695,32 @@ impl EditorView {
         self.images.state(&self.drawing_preview_key(drawing))
     }
 
+    /// 当前正文里所有内嵌画布的目标（`![[...excalidraw]]`；不含笔记嵌入 / `.base`）。
+    ///
+    /// 宿主用它判断"目标画布正文更新了，哪些预览该失效"（见
+    /// `AppShell::invalidate_embedded_drawing_previews`）。
+    #[must_use]
+    pub fn drawing_embed_targets(&self) -> Vec<String> {
+        self.controller
+            .objects()
+            .iter()
+            .filter(|object| object.kind().is_drawing())
+            .filter_map(|object| self.controller.drawing_of(object))
+            .filter(|drawing| !drawing.is_note_embed() && !is_base_embed_target(drawing.target()))
+            .map(|drawing| drawing.target().to_owned())
+            .collect()
+    }
+
+    /// 内嵌画布预览失效：宿主确认目标画布正文已更新后调用。
+    ///
+    /// 只失效**当前主题**的合成 key（另一主题的 key 若从未请求过，本来就会重新渲染）；
+    /// 下一帧 `request_object_images` 会重新登记，完成后由图片 pump 触发重绘。
+    pub fn invalidate_drawing_preview(&mut self, target: &str, cx: &mut Context<Self>) {
+        self.images
+            .invalidate(&crate::drawing::drawing_asset_key(target));
+        cx.notify();
+    }
+
     /// 画布对象的显示尺寸（逻辑像素）：就绪按内容宽度等比，否则占位框。
     fn drawing_size_for_state(&self, state: &ImageState, content_width: f32) -> (f32, f32) {
         match state {

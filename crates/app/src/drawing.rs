@@ -195,15 +195,18 @@ pub fn display_title(title: &str) -> &str {
 
 /// 画布会话：Excalidraw 编辑器实体 + 打开时的场景基准。
 ///
-/// `initial_json` 是**打开时**的场景序列化结果，用于：
+/// `saved_content` 是**打开时 / 上次保存时**的**场景内容**序列化结果，用于：
 ///
-/// - `dirty` 判定（initial vs current 的 JSON 比较，不依赖 vendor 内部状态）；
+/// - `dirty` 判定（内容 vs 当前，不依赖 vendor 内部状态）；
 /// - 诊断/日志（"打开时有多少元素"）。
+///
+/// 序列化时用默认 [`AppState`]：**平移/缩放画布不算改动**。否则"只是拖着看了一圈"
+/// 也会被当成脏数据写回正文、并让另一台设备的远端更新被误判成冲突。
 pub struct DrawingSession {
     /// Excalidraw 编辑器实体（场景 + 撤销栈 + 工具态都在里面）。
     editor: Entity<Editor>,
-    /// 打开时的场景 JSON（脏判定基准）。
-    initial_json: String,
+    /// 打开/上次保存时的场景**内容** JSON（不含 appState 的缩放/滚动）。
+    saved_content: String,
 }
 
 impl DrawingSession {
@@ -216,7 +219,7 @@ impl DrawingSession {
         });
         let mut session = Self {
             editor,
-            initial_json: String::new(),
+            saved_content: String::new(),
         };
         session.load_scene_json(source, cx);
         session
@@ -236,9 +239,9 @@ impl DrawingSession {
                 editor.replace_scene(Scene::new(), AppState::default());
             });
         }
-        // 基准必须取**规范化后**的 JSON：源文是空串时，基准是空场景信封而不是空串，
+        // 基准必须取**规范化后**的内容：源文是空串时，基准是空场景信封而不是空串，
         // 否则"打开即脏"。
-        self.initial_json = self.scene_json(cx).unwrap_or_default();
+        self.saved_content = self.content_json(cx).unwrap_or_default();
     }
 
     /// 当前场景的 `.excalidraw` JSON 信封。
@@ -249,11 +252,42 @@ impl DrawingSession {
         self.editor.read(cx).scene_json()
     }
 
-    /// 场景是否与打开时不同（initial vs current 的 JSON 比较）。
+    /// 场景**内容**的 JSON（不含 appState 的缩放/滚动/主题，但**含**嵌入文件）。
+    ///
+    /// 平移/缩放只改视口，不算画布改动；用它做脏判定与自动保存的"内容是否变了"。
+    /// `files` 必须带上：画布里粘贴的图片只改 `document.files`，不带就会漏掉这类改动。
+    #[must_use]
+    pub fn content_json(&self, cx: &App) -> Option<String> {
+        let editor = self.editor.read(cx);
+        let app_state = AppState {
+            files: editor.document.files.clone(),
+            ..AppState::default()
+        };
+        gpui_excalidraw::scene_to_json(&editor.document.scene, &app_state).ok()
+    }
+
+    /// 场景内容是否与打开/上次保存时不同（**不含**平移/缩放）。
     #[must_use]
     pub fn dirty(&self, cx: &App) -> bool {
-        self.scene_json(cx)
-            .map_or(true, |current| current != self.initial_json)
+        self.content_json(cx)
+            .is_none_or(|current| current != self.saved_content)
+    }
+
+    /// 用**外部来源**（远端 adopt / 其它写入）的新正文重载场景，但保留本机视口。
+    ///
+    /// 远端写回的 `appState` 是对方设备的缩放/滚动；直接 `load_scene_json` 会把本机
+    /// 视口拽到对方的位置。这里记录本机 zoom/scroll、重载后恢复，并把主题按本机
+    /// 应用主题重新绑定（画布主题不跟随 JSON 里的 appState）。
+    pub fn reload_preserving_view(&mut self, source: &str, cx: &mut App) {
+        let (zoom, scroll) = self.editor.update(cx, |editor, _| {
+            (editor.document.zoom, editor.document.scroll)
+        });
+        self.load_scene_json(source, cx);
+        self.editor.update(cx, |editor, _| {
+            editor.document.zoom = zoom;
+            editor.document.scroll = scroll;
+            editor.set_theme(editor_theme());
+        });
     }
 
     /// 把当前场景记为**已保存**（`Ctrl+S` 就地保存后调用）。
@@ -261,8 +295,8 @@ impl DrawingSession {
     /// 只更新脏判定基准，不写正文（写正文由宿主 `AppShell` 完成）；序列化失败时
     /// 保持旧基准，下一次离开仍会触发自动保存，不会静默丢改动。
     pub fn mark_saved(&mut self, cx: &App) {
-        if let Ok(current) = self.scene_json(cx) {
-            self.initial_json = current;
+        if let Some(current) = self.content_json(cx) {
+            self.saved_content = current;
         }
     }
 
@@ -308,6 +342,11 @@ pub struct DrawingOverlay {
     title: String,
     /// 场景会话。
     session: DrawingSession,
+    /// 本覆盖层场景对应的**正文源文**（打开时 / 每次写回后的文本）。
+    ///
+    /// 宿主用它判断"正文是不是被外部（远端 adopt）改过"：与活动视图的
+    /// `source_text()` 不一致 = 场景已过期，干净时重载、脏时提示冲突。
+    base_source: String,
 }
 
 impl DrawingOverlay {
@@ -316,7 +355,28 @@ impl DrawingOverlay {
         Self {
             title: title.into(),
             session: DrawingSession::new(source, cx),
+            base_source: source.to_owned(),
         }
+    }
+
+    /// 场景对应的正文源文（外部更新检测用）。
+    #[must_use]
+    pub fn base_source(&self) -> &str {
+        &self.base_source
+    }
+
+    /// 记下"当前场景已写回这份源文"（保存 / 自动保存后调用）。
+    pub fn set_base_source(&mut self, source: &str) {
+        self.base_source = source.to_owned();
+    }
+
+    /// 正文被外部改过：用新源文重载场景（保留本机视口与主题）。
+    ///
+    /// 只有宿主确认覆盖层**不脏**（没有未写回的本地改动）时才应调用；脏时调用会
+    /// 丢掉用户还没保存的笔迹。
+    pub fn reload_from_external(&mut self, source: &str, cx: &mut App) {
+        self.session.reload_preserving_view(source, cx);
+        self.base_source = source.to_owned();
     }
 
     /// 笔记标题。
@@ -344,7 +404,7 @@ impl DrawingOverlay {
         self.session.load_scene_json(source, cx);
     }
 
-    /// 场景是否与打开时不同。
+    /// 场景是否与打开/上次保存时不同（不含平移/缩放）。
     #[must_use]
     pub fn dirty(&self, cx: &App) -> bool {
         self.session.dirty(cx)
@@ -539,6 +599,29 @@ mod tests {
                     ));
             });
             assert!(session.dirty(cx), "场景变了必须算脏");
+        });
+    }
+
+    /// 外部更新重载场景时不能把本机视口拽到对方设备的缩放/滚动上。
+    #[gpui::test]
+    fn reload_from_external_preserves_the_local_viewport(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut session = DrawingSession::new("", cx);
+            let editor = session.editor().clone();
+            editor.update(cx, |editor, _| {
+                editor.document.zoom = 2.25;
+                editor.document.scroll = gpui_excalidraw::Point::new(30.0, -40.0);
+            });
+            session.reload_preserving_view(&rectangle_scene_json(), cx);
+            editor.update(cx, |editor, _| {
+                assert!(
+                    (editor.document.zoom - 2.25).abs() < 1e-9,
+                    "刷新不能改本机缩放"
+                );
+                assert_eq!(editor.document.scroll.x, 30.0);
+                assert_eq!(editor.document.scroll.y, -40.0);
+                assert_eq!(editor.document.scene.len(), 1, "新场景必须载入");
+            });
         });
     }
 

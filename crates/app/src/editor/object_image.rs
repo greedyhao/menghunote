@@ -307,6 +307,8 @@ enum CacheSlot {
 struct Inner {
     cache: HashMap<String, CacheSlot>,
     inflight: HashSet<String>,
+    /// 每个 key 的"失效代数"：`invalidate` 之后旧的在途结果不能覆盖新请求。
+    versions: HashMap<String, u64>,
     bytes: usize,
     tick: u64,
     completed: usize,
@@ -377,7 +379,7 @@ impl Inner {
 }
 
 enum Job {
-    Load(String),
+    Load { hash: String, version: u64 },
     Shutdown,
 }
 
@@ -447,9 +449,17 @@ impl ImageService {
         if inner.cache.contains_key(hash) || inner.inflight.contains(hash) {
             return;
         }
+        let version = inner.versions.get(hash).copied().unwrap_or(0);
         inner.inflight.insert(hash.to_owned());
         drop(inner);
-        if self.tx.send(Job::Load(hash.to_owned())).is_err() {
+        if self
+            .tx
+            .send(Job::Load {
+                hash: hash.to_owned(),
+                version,
+            })
+            .is_err()
+        {
             let mut inner = Inner::lock(&self.inner);
             inner.inflight.remove(hash);
             inner.insert(
@@ -460,6 +470,21 @@ impl ImageService {
             inner.completed = inner.completed.saturating_add(1);
             self.wake.notify_all();
         }
+    }
+
+    /// 让某个 key 的缓存失效（内嵌画布正文在别处更新后由宿主调用）。
+    ///
+    /// 已缓存的终态被移除、在途结果作废（代数不匹配），下一帧 [`Self::request`] 会
+    /// 重新提交；渲染完成由既有的 `take_completed()` + pump 重绘驱动。
+    pub fn invalidate(&self, hash: &str) {
+        let mut inner = Inner::lock(&self.inner);
+        if let Some(CacheSlot::Ready(entry)) = inner.cache.remove(hash) {
+            inner.bytes = inner.bytes.saturating_sub(entry.byte_len());
+        }
+        inner.inflight.remove(hash);
+        *inner.versions.entry(hash.to_owned()).or_insert(0) += 1;
+        drop(inner);
+        self.wake.notify_all();
     }
 
     /// 当前状态（`Missing` 也包含“尚未请求”，调用方应先 [`Self::request`]）。
@@ -549,7 +574,7 @@ fn worker_loop(
     budget: usize,
 ) {
     while let Ok(job) = rx.recv() {
-        let Job::Load(hash) = job else {
+        let Job::Load { hash, version } = job else {
             break;
         };
         let slot = match provider.read_asset(&hash) {
@@ -564,8 +589,11 @@ fn worker_loop(
         };
         let mut inner = Inner::lock(&inner);
         inner.inflight.remove(&hash);
-        inner.insert(hash, slot, budget);
-        inner.completed = inner.completed.saturating_add(1);
+        // 失效发生在读取期间：这份结果是旧内容的，丢弃（新请求已经登记过代数）。
+        if inner.versions.get(&hash).copied().unwrap_or(0) == version {
+            inner.insert(hash, slot, budget);
+            inner.completed = inner.completed.saturating_add(1);
+        }
         drop(inner);
         wake.notify_all();
     }
@@ -703,6 +731,45 @@ mod tests {
         inner.insert("missing".to_owned(), CacheSlot::Missing, 0);
         assert!(matches!(inner.state("missing"), ImageState::Missing));
         assert_eq!(inner.bytes, decoded.byte_len);
+    }
+
+    #[test]
+    fn invalidate_drops_the_cached_preview_and_reloads_the_new_bytes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // 同一个 key 的内容在"远端更新"后变了：宽度 8 → 16。
+        let width = Arc::new(AtomicU32::new(8));
+        let provider: SharedAssetProvider = {
+            let width = Arc::clone(&width);
+            Arc::new(move |_hash: &str| Some(png_bytes(width.load(Ordering::SeqCst), 8)))
+        };
+        let service = ImageService::new(provider);
+        let key = "drawing://light/流程图.excalidraw";
+        service.request(key);
+        assert!(
+            service.wait_idle(Duration::from_secs(10)),
+            "首次解码必须收敛"
+        );
+        let ImageState::Ready(before) = service.state(key) else {
+            panic!("首次解码必须 Ready");
+        };
+        assert_eq!(before.width, 8);
+
+        width.store(16, Ordering::SeqCst);
+        service.invalidate(key);
+        assert!(
+            matches!(service.state(key), ImageState::Missing),
+            "失效后不能继续命中旧缓存"
+        );
+        service.request(key);
+        assert!(
+            service.wait_idle(Duration::from_secs(10)),
+            "重新解码必须收敛"
+        );
+        let ImageState::Ready(after) = service.state(key) else {
+            panic!("重新解码必须 Ready");
+        };
+        assert_eq!(after.width, 16, "失效后必须重新读取新内容");
     }
 
     #[test]

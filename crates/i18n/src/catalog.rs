@@ -702,6 +702,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("drawing.save", "保存并关闭"),
     ("drawing.save_failed", "画布保存失败：{reason}"),
     ("drawing.saved", "画布已保存"),
+    (
+        "drawing.remote_conflict",
+        "画布已被其它设备更新；本机未保存的改动仍保留，保存时将以本机为准覆盖远端",
+    ),
     ("drawing.handwriting_on", "手写模式：开"),
     ("drawing.handwriting_off", "手写模式：关"),
     ("drawing.placeholder", "画布笔记"),
@@ -2124,6 +2128,10 @@ pub const EN: &[(&str, &str)] = &[
     ("drawing.save", "Save & close"),
     ("drawing.save_failed", "Saving the canvas failed: {reason}"),
     ("drawing.saved", "Canvas saved"),
+    (
+        "drawing.remote_conflict",
+        "This canvas was updated on another device; your unsaved changes are kept, and saving will overwrite the remote version with this device's canvas.",
+    ),
     ("drawing.handwriting_on", "Handwriting: on"),
     ("drawing.handwriting_off", "Handwriting: off"),
     ("drawing.placeholder", "Canvas note"),

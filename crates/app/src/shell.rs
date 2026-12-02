@@ -110,6 +110,15 @@ pub const DEFAULT_PEER_ID: u64 = 1;
 /// 菜单刚打开时的"失焦宽限期"：gpui 的 active 标志在把焦点交给菜单面板后会短暂
 /// 变 false，这段时间内的失焦事件忽略（实测会立刻把菜单关掉）。
 const DEACTIVATE_GUARD: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 画布覆盖层的跟踪节拍：远端正文变化 → 重载场景（见 `AppShell::drawing_tick`）。
+const DRAWING_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 库变更事件（正文物化）的排空间隔：内嵌画布预览据此失效重渲染。
+const STORAGE_EVENT_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 库变更事件队列容量（发布端 `try_send`：满则丢事件并置对账标记）。
+const STORAGE_EVENT_CAPACITY: usize = 1024;
 /// 菜单刚打开后的"手势余波"窗口：这段时间内的遮罩点击不关菜单。
 const OPEN_GUARD: std::time::Duration = std::time::Duration::from_millis(100);
 /// `MENGHUNOTE_TRACE_MOUSE=1` 时才输出窗口级鼠标日志（排查输入链路用）。
@@ -1155,6 +1164,15 @@ pub struct AppShell {
     drawing: Option<Entity<DrawingOverlay>>,
     /// 画布覆盖层的保存/关闭事件订阅（关闭时 drop = 取消订阅）。
     drawing_events: Option<gpui::Subscription>,
+    /// 画布覆盖层跟踪 ticker 是否已启动（覆盖层关闭后下一拍自动退出并复位）。
+    drawing_ticker_started: bool,
+    /// 覆盖层有未保存改动、同时正文被外部（远端）改过：不在后台丢弃本机笔迹，
+    /// 只提示一次冲突，等用户自己决定保存还是关闭。
+    drawing_remote_conflict: bool,
+    /// 库变更事件订阅（`BodyMaterialized` → 内嵌画布预览失效重渲染）。
+    storage_events: Option<menghunote_storage::StorageEventSubscriber>,
+    /// 库变更事件排空 ticker 是否已启动。
+    storage_event_ticker_started: bool,
     /// 选择器事件订阅（关闭时 drop = 取消订阅）。
     template_picker_events: Option<gpui::Subscription>,
     /// 关闭选择器后下一帧把焦点还给编辑器（事件回调里拿不到 `&mut Window`）。
@@ -1320,6 +1338,93 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    /// 启动库变更事件 ticker（每 [`STORAGE_EVENT_TICK`] 排空一次事件队列）。
+    ///
+    /// 目前只消费 `BodyMaterialized`：内嵌画布预览（`![[x.excalidraw]]`）据此失效
+    /// 重渲染，不必重开笔记。发布端是 `try_send`（队列满就丢并置对账标记），
+    /// 500ms 的排空频率远高于正常写路径，不会积压。
+    fn spawn_storage_event_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.storage_event_ticker_started {
+            return;
+        }
+        self.storage_event_ticker_started = true;
+        let timers = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| loop {
+            timers.timer(STORAGE_EVENT_TICK).await;
+            let updated = this.update(cx, |shell, cx| shell.drain_storage_events(cx));
+            if updated.is_err() {
+                // 实体已释放（窗口关闭）：结束循环。
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// 排空库变更事件：被物化的画布笔记若正被活动笔记嵌入 → 预览失效。
+    ///
+    /// headless 测试用 `executor().advance_clock(STORAGE_EVENT_TICK)` 显式推进；
+    /// 没有画布嵌入时是常数级空转（不读正文、不渲染）。
+    fn drain_storage_events(&mut self, cx: &mut Context<Self>) {
+        let Some(subscriber) = self.storage_events.as_ref() else {
+            return;
+        };
+        let mut materialized = Vec::new();
+        while let Some(event) = subscriber.try_recv() {
+            if let menghunote_storage::StorageEvent::BodyMaterialized { note_id } = event {
+                materialized.push(note_id);
+            }
+        }
+        if materialized.is_empty() {
+            return;
+        }
+        self.invalidate_embedded_drawing_previews(&materialized, cx);
+    }
+
+    /// 目标画布正文更新后失效内嵌预览（只失效**当前活动笔记**里真正嵌入的那些）。
+    ///
+    /// 预览图按合成 key `drawing://<theme>/<target>` 缓存在 `ImageService`；
+    /// 失效后下一帧重新登记渲染，源文/目标标题都不改写。
+    fn invalidate_embedded_drawing_previews(
+        &mut self,
+        note_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let view = active.view.clone();
+        let targets = view.read(cx).drawing_embed_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let mut stale = Vec::new();
+        for target in targets {
+            let Some(index) = resolve_drawing_target(&self.tree, &target) else {
+                continue;
+            };
+            let Some(note_id) = self
+                .tree
+                .get(index)
+                .and_then(|entry| entry.note_id.as_deref())
+            else {
+                continue;
+            };
+            if note_ids.iter().any(|changed| changed == note_id) {
+                stale.push(target);
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        view.update(cx, |view, cx| {
+            for target in &stale {
+                view.invalidate_drawing_preview(target, cx);
+            }
+        });
+        eprintln!("[menghunote] 内嵌画布预览失效重渲染：{stale:?}");
+        cx.notify();
     }
 
     /// 当前 active 源文与基线不同才捕获一个版本（失败只提示，不影响正文）。
@@ -2361,6 +2466,8 @@ impl AppShell {
         let property_types = crate::property_types::PropertyTypes::load(&vault);
         let property_suggestions = crate::property_suggestions::PropertySuggestions::new(&vault);
         let wiki_notes = std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
+        // 内嵌画布预览跟随正文物化（本地保存 / 远端 adopt 后都会发事件）。
+        let storage_events = Some(vault.subscribe_events(STORAGE_EVENT_CAPACITY));
         let mut shell = Self {
             vault,
             peer_id,
@@ -2459,6 +2566,10 @@ impl AppShell {
             template_picker_events: None,
             drawing: None,
             drawing_events: None,
+            drawing_ticker_started: false,
+            drawing_remote_conflict: false,
+            storage_events,
+            storage_event_ticker_started: false,
             pending_focus_editor: false,
             pending_template_picker: None,
             #[cfg(feature = "sync-ui")]
@@ -2486,6 +2597,8 @@ impl AppShell {
         // ADR 0024 H1：2 秒周期检查 active 源文是否变化；变化才写本地历史版本。
         // 首次打开时 `open_entry` 已把当前源文设为基线，所以不会立刻写。
         shell.spawn_history_timer(cx);
+        // 内嵌画布预览：正文物化事件 → 预览失效（不重开笔记也能看到新内容）。
+        shell.spawn_storage_event_ticker(cx);
         shell
     }
 
@@ -3105,9 +3218,11 @@ impl AppShell {
             "[menghunote] 打开画布覆盖层「{title}」（源文 {} 字节）",
             source.len()
         );
+        self.drawing_remote_conflict = false;
         self.drawing = Some(overlay);
         self.drawing_events = Some(events);
         self.notice = None;
+        self.spawn_drawing_ticker(cx);
         cx.notify();
     }
 
@@ -3158,6 +3273,79 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 启动画布覆盖层的跟踪 ticker（每 [`DRAWING_TICK`] 一拍）。
+    ///
+    /// 只在覆盖层存在时运行；覆盖层关闭后下一拍返回 `false` 并退出循环，
+    /// 下次打开画布会重新启动（`drawing_ticker_started` 复位）。
+    fn spawn_drawing_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.drawing_ticker_started {
+            return;
+        }
+        self.drawing_ticker_started = true;
+        let timers = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| loop {
+            timers.timer(DRAWING_TICK).await;
+            let keep_going = this
+                .update(cx, |shell, cx| shell.drawing_tick(cx))
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// 画布覆盖层的一拍：正文被外部改过时跟随刷新。
+    ///
+    /// 生产由 [`Self::spawn_drawing_ticker`] 每 500ms 调用；headless 测试显式调用。
+    /// 返回 `false` = 覆盖层已关闭（ticker 退出）。画布**不做定时自动保存**：
+    /// 写回正文只有「保存并关闭」/`Ctrl+S`/离开画布三条显式路径。
+    pub fn drawing_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.drawing.is_none() {
+            self.drawing_ticker_started = false;
+            return false;
+        }
+        self.refresh_drawing_from_external(cx);
+        true
+    }
+
+    /// 正文被外部（远端 adopt / 其它写入）改过时跟随刷新覆盖层。
+    ///
+    /// - 覆盖层**干净**：用新正文重载场景（保留本机缩放/滚动/主题），另一台设备的
+    ///   更新会像普通笔记一样立刻出现在打开的画布上，不必重开笔记；
+    /// - 覆盖层**有未保存改动**：不覆盖本机笔迹（本机还没写回正文），只提示一次
+    ///   冲突；用户手动保存时才会以本机为准覆盖远端。
+    fn refresh_drawing_from_external(&mut self, cx: &mut Context<Self>) {
+        let Some(overlay) = self.drawing.clone() else {
+            return;
+        };
+        let Some(view) = self.active.as_ref().map(|active| active.view.clone()) else {
+            return;
+        };
+        let source = view.read(cx).source_text();
+        if overlay.read(cx).base_source() == source {
+            return;
+        }
+        if overlay.read(cx).dirty(cx) {
+            if !self.drawing_remote_conflict {
+                self.drawing_remote_conflict = true;
+                self.notice = Some(crate::ui_text::drawing_remote_conflict());
+                eprintln!(
+                    "[menghunote] 画布正文被外部更新，但本机有未保存改动：保留本机场景（保存会覆盖远端）"
+                );
+                cx.notify();
+            }
+            return;
+        }
+        overlay.update(cx, |overlay, cx| overlay.reload_from_external(&source, cx));
+        self.drawing_remote_conflict = false;
+        eprintln!(
+            "[menghunote] 画布已跟随外部正文刷新（{} 字节）",
+            source.len()
+        );
+        cx.notify();
+    }
+
     /// `Ctrl/Cmd+S`：把场景 JSON 写回活动编辑器，但**保持覆盖层打开**。
     ///
     /// 与「保存并关闭」共用同一条写回路径，区别只在收尾：成功后把覆盖层当前
@@ -3188,7 +3376,12 @@ impl AppShell {
             cx.notify();
             return;
         }
-        overlay.update(cx, |overlay, cx| overlay.mark_saved(cx));
+        overlay.update(cx, |overlay, cx| {
+            overlay.mark_saved(cx);
+            // 记下这次写回的正文：下一拍跟踪据此判断"正文是否被外部改过"。
+            overlay.set_base_source(&json);
+        });
+        self.drawing_remote_conflict = false;
         eprintln!("[menghunote] 画布已保存（Ctrl+S，{} 字节）", json.len());
         self.notice = Some(crate::ui_text::drawing_saved());
         cx.notify();

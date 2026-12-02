@@ -423,6 +423,7 @@ define_messages! {
         CLOSE = "drawing.close";
         SAVED = "drawing.saved";
         SAVE_FAILED = "drawing.save_failed";
+        REMOTE_CONFLICT = "drawing.remote_conflict";
         HANDWRITING_ON = "drawing.handwriting_on";
         HANDWRITING_OFF = "drawing.handwriting_off";
         PLACEHOLDER = "drawing.placeholder";

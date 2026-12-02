@@ -24,7 +24,8 @@ use menghunote_app::drawing::DrawingOverlay;
 use menghunote_app::editor::view::ObjectImageState;
 use menghunote_app::shell::AppShell;
 use menghunote_storage::{
-    append_updates, list_tree_sorted, load_body_doc, StructureWriter, TreeSort, UpdateRecord, Vault,
+    append_updates, list_notes, list_tree_sorted, load_body_doc, materialize_body,
+    MaterializeOutcome, StructureWriter, TreeSort, UpdateRecord, Vault,
 };
 use tempfile::{Builder as TempDirBuilder, TempDir};
 
@@ -148,29 +149,97 @@ fn overlay_scene_json(overlay: &Entity<DrawingOverlay>, cx: &mut VisualTestConte
     cx.update(|_window, app| overlay.read(app).scene_json(app).expect("场景必须能序列化"))
 }
 
-/// 注入一个矩形（模拟用户在画布上画了一笔；不模拟画布点击——vendor 的命中用
-/// 窗口坐标，headless 下不可靠）。
-fn inject_rectangle(overlay: &Entity<DrawingOverlay>, cx: &mut VisualTestContext) {
+/// 一个最小 `.excalidraw` 场景（一个矩形）：注入用、也用来模拟“另一台设备写回的正文”。
+fn rectangle_scene_json() -> String {
+    scene_json_with_rect(12.0, 24.0)
+}
+
+/// 指定左上角坐标的矩形场景（冲突用例要能区分“本机的笔”和“远端的笔”）。
+fn scene_json_with_rect(x: f64, y: f64) -> String {
     let mut scene = gpui_excalidraw::core::scene::Scene::new();
     scene.add(gpui_excalidraw::core::factory::new_rectangle(
-        12.0,
-        24.0,
+        x,
+        y,
         120.0,
         80.0,
         &gpui_excalidraw::core::factory::ElementOptions::default(),
     ));
-    let json =
-        gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
-            .expect("序列化注入场景失败");
-    // 直接写 vendor 编辑器：**不要**走 `DrawingOverlay::load_scene_json`——那会把
-    // 打开时的基准一起重置（`dirty == false`），模拟不出"用户画了但没保存"。
+    gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
+        .expect("序列化注入场景失败")
+}
+
+/// 直接把一个场景写进 vendor 编辑器：**不要**走 `DrawingOverlay::load_scene_json`——
+/// 那会把打开时的基准一起重置（`dirty == false`），模拟不出"用户画了但没保存"。
+fn inject_scene_json(overlay: &Entity<DrawingOverlay>, json: &str, cx: &mut VisualTestContext) {
     let editor = cx.update(|_window, app| overlay.read(app).editor_entity());
     cx.update(|_window, app| {
         editor.update(app, |editor, _| {
-            editor.load_scene_json(&json).expect("注入场景失败");
+            editor.load_scene_json(json).expect("注入场景失败");
         });
     });
     cx.run_until_parked();
+}
+
+/// 注入一个矩形（模拟用户在画布上画了一笔；不模拟画布点击——vendor 的命中用
+/// 窗口坐标，headless 下不可靠）。
+fn inject_rectangle(overlay: &Entity<DrawingOverlay>, cx: &mut VisualTestContext) {
+    inject_scene_json(overlay, &rectangle_scene_json(), cx);
+}
+
+/// 画一帧：`run_until_parked` 不负责重绘，而 `debug_bounds`/预览请求都发生在帧里。
+fn force_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// 一个明显更大的矩形场景：预览尺寸会随之变化，方便断言"内容真的换了"。
+fn large_rectangle_scene_json() -> String {
+    let mut scene = gpui_excalidraw::core::scene::Scene::new();
+    scene.add(gpui_excalidraw::core::factory::new_rectangle(
+        0.0,
+        0.0,
+        900.0,
+        700.0,
+        &gpui_excalidraw::core::factory::ElementOptions::default(),
+    ));
+    gpui_excalidraw::scene_to_json(&scene, &gpui_excalidraw::core::scene::AppState::default())
+        .expect("序列化大场景失败")
+}
+
+/// 模拟"另一台设备写回正文"：整篇替换 + 追加更新 + 物化（发 `BodyMaterialized`）。
+///
+/// 物化事件是内嵌画布预览失效的信号；真实远端路径由 `DevLocal` 的
+/// `materialize_changed_bodies` 发同一个事件。
+fn replace_body_externally(vault: &Vault, title: &str, text: &str, peer: u64) {
+    let entry = list_notes(vault)
+        .expect("读笔记失败")
+        .into_iter()
+        .find(|entry| entry.title == title)
+        .unwrap_or_else(|| panic!("找不到目标笔记「{title}」"));
+    let note_id = entry.note_id.clone().expect("笔记必须有 note_id");
+    let doc_id = entry.body_doc_id.clone().expect("笔记必须有正文 doc");
+    let (doc, head) = load_body_doc(vault, &doc_id, peer, None).expect("加载正文失败");
+    let chars = doc.text().chars().count();
+    doc.replace_scalars(0, chars, text)
+        .expect("整篇替换正文失败");
+    let base = head.version_vector().expect("解码 head VV 失败");
+    let update = doc.pending_update(&base).expect("导出正文增量失败");
+    let seq = head.head_seq + 1;
+    append_updates(
+        vault,
+        &doc_id,
+        head.head_seq,
+        &[UpdateRecord::new("headless-excalidraw-remote", update)],
+    )
+    .expect("A 事务写入正文失败");
+    let outcome = materialize_body(vault, &note_id, &doc_id, seq, peer).expect("物化外部更新失败");
+    assert!(
+        matches!(outcome, MaterializeOutcome::Applied { .. }),
+        "外部更新必须真的物化（{outcome:?}）"
+    );
 }
 
 /// 侧栏（目录优先 + 文件名 A-Z）里标题对应的先序下标。
@@ -180,6 +249,146 @@ fn tree_row(vault: &Vault, title: &str) -> usize {
         .iter()
         .position(|entry| entry.title == title)
         .unwrap_or_else(|| panic!("结构树里找不到「{title}」"))
+}
+
+fn scene_element_count(json: &str) -> usize {
+    gpui_excalidraw::json_to_scene(json)
+        .expect("场景 JSON 必须合法")
+        .0
+        .len()
+}
+
+#[gpui::test]
+async fn external_body_update_refreshes_the_open_canvas_without_reopening(cx: &mut TestAppContext) {
+    // 用户在 A 设备改画布 → 同步到 B；B 的这篇画布**开着**，不重开笔记也必须
+    // 跟着更新（真机反馈：以前只有关掉文再打开才看到内容）。
+    let (_dir, vault) = temp_vault("remote-refresh");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    let view = active_view(&host, cx);
+    assert_eq!(
+        scene_element_count(&overlay_scene_json(&overlay, cx)),
+        0,
+        "新建画布是空场景"
+    );
+
+    // 模拟另一台设备写回的正文（等价于 dev-sync adopt 落到活动视图）。
+    let remote = rectangle_scene_json();
+    view.update(cx, |view, cx| {
+        assert!(
+            view.replace_source_text(&remote, cx),
+            "外部正文写回必须成功"
+        );
+    });
+
+    // 跑一拍画布跟踪：覆盖层应当跟随外部正文刷新。
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| assert!(shell.drawing_tick(cx)))
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        scene_element_count(&overlay_scene_json(&overlay, cx)),
+        1,
+        "打开的画布必须跟随外部更新出现矩形（不用重开笔记）"
+    );
+    assert!(overlay_open(&host, cx), "跟随刷新不能关闭覆盖层");
+}
+
+#[gpui::test]
+async fn panning_the_canvas_is_not_dirty_and_still_follows_remote_updates(cx: &mut TestAppContext) {
+    // 只是拖着/缩放看画布不是"改动"：不能自动写回正文，也不能让远端更新被当成冲突。
+    let (_dir, vault) = temp_vault("canvas-pan");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    let view = active_view(&host, cx);
+    let editor = cx.update(|_window, app| overlay.read(app).editor_entity());
+    cx.update(|_window, app| {
+        editor.update(app, |editor, _| {
+            editor.document.zoom = 2.0;
+            editor.document.scroll = gpui_excalidraw::Point::new(120.0, 64.0);
+        });
+    });
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| {
+            assert!(shell.drawing_tick(cx));
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(source_of(&view, cx), "", "平移/缩放不能把空画布写成正文");
+    let dirty = cx.update(|_window, app| overlay.read(app).dirty(app));
+    assert!(!dirty, "平移/缩放不算画布改动");
+
+    // 视口变化之后，远端更新仍然跟随刷新（不会被误判成冲突而卡住）。
+    let remote = rectangle_scene_json();
+    view.update(cx, |view, cx| {
+        assert!(view.replace_source_text(&remote, cx));
+    });
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| {
+            assert!(shell.drawing_tick(cx));
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        scene_element_count(&overlay_scene_json(&overlay, cx)),
+        1,
+        "平移过视口也必须能跟随远端更新"
+    );
+}
+
+#[gpui::test]
+async fn a_dirty_canvas_keeps_local_ink_and_does_not_overwrite_remote_updates(
+    cx: &mut TestAppContext,
+) {
+    // 本机还有未保存笔迹时收到远端更新：不能拿远端覆盖本机，也不能在后台
+    // 静默反写远端。
+    let (_dir, vault) = temp_vault("canvas-conflict");
+    seed_note(&vault, "普通笔记", "普通正文");
+    let (host, cx) = open_shell(cx, vault.clone());
+
+    click_selector(cx, "sidebar-new-drawing");
+    let overlay = overlay_entity(&host, cx).expect("覆盖层实体必须存在");
+    let view = active_view(&host, cx);
+    // 本机的笔在 (300, 400)，远端写回的笔在 (12, 24)：只数元素个数区分不了谁赢。
+    inject_scene_json(&overlay, &scene_json_with_rect(300.0, 400.0), cx);
+
+    let remote = rectangle_scene_json();
+    view.update(cx, |view, cx| {
+        assert!(view.replace_source_text(&remote, cx));
+    });
+    cx.update(|_window, app| {
+        let shell = host.read(app).shell.clone();
+        shell.update(app, |shell, cx| {
+            assert!(shell.drawing_tick(cx));
+        })
+    });
+    cx.run_until_parked();
+
+    let local = gpui_excalidraw::json_to_scene(&overlay_scene_json(&overlay, cx))
+        .expect("场景 JSON 必须合法")
+        .0;
+    assert_eq!(local.len(), 1, "本机的矩形必须保留（不能被远端覆盖掉）");
+    assert_eq!(
+        local.elements[0].base().x,
+        300.0,
+        "保留下来的必须是本机那一笔（x=300），不是远端写回的 x=12"
+    );
+    assert_eq!(
+        source_of(&view, cx),
+        remote,
+        "冲突时后台刷新必须暂停，不能拿本机场景静默覆盖远端正文"
+    );
+    assert!(overlay_open(&host, cx));
 }
 
 #[gpui::test]
@@ -1163,6 +1372,67 @@ async fn embedded_drawing_renders_with_the_real_vault_provider(cx: &mut TestAppC
         source_of(&view, cx),
         "前文\n\n![[流程图.excalidraw]]\n\n后文\n",
         "渲染预览不得改写正文"
+    );
+}
+
+#[gpui::test]
+async fn embedded_canvas_preview_follows_a_target_body_update(cx: &mut TestAppContext) {
+    // 另一台设备保存了这张画布 → 本机开着嵌入页时，预览必须自己更新（不必重开笔记）。
+    let (_dir, vault) = temp_vault("embed-refresh");
+    seed_note(&vault, "流程图.excalidraw", &rectangle_scene_json());
+    seed_note(&vault, "嵌入页", "![[流程图.excalidraw]]\n");
+    let (host, cx) = open_shell(cx, vault.clone());
+    let embed_row = tree_row(&vault, "嵌入页");
+    let selector: &'static str = Box::leak(format!("tree-row-{embed_row}").into_boxed_str());
+    click_selector(cx, selector);
+    let view = active_view(&host, cx);
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(
+                view.settle_images(std::time::Duration::from_secs(10), cx),
+                "首次画布预览必须在有界时间内完成解码"
+            );
+        });
+    });
+    force_frame(cx);
+    let before = cx.update(|_window, app| view.read(app).drawing_snapshots());
+    assert_eq!(before[0].state, ObjectImageState::Ready);
+    let size_before = before[0].size.expect("就绪预览必须有尺寸");
+
+    // 外部（远端）整篇替换画布正文并物化：内容从 120×80 变成 900×700。
+    replace_body_externally(
+        &vault,
+        "流程图.excalidraw",
+        &large_rectangle_scene_json(),
+        2,
+    );
+    // 排空 `BodyMaterialized` 事件的 ticker（500ms 一拍）。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    cx.run_until_parked();
+
+    // 失效后下一帧会重新登记渲染。
+    force_frame(cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            assert!(
+                view.settle_images(std::time::Duration::from_secs(10), cx),
+                "失效后的预览必须重新渲染完成"
+            );
+        });
+    });
+    force_frame(cx);
+    let after = cx.update(|_window, app| view.read(app).drawing_snapshots());
+    assert_eq!(
+        after[0].state,
+        ObjectImageState::Ready,
+        "刷新后必须仍是就绪态"
+    );
+    let size_after = after[0].size.expect("刷新后预览必须有尺寸");
+    assert_ne!(
+        size_before, size_after,
+        "预览尺寸必须跟随新场景变化（旧图没有失效重渲染才会相等）"
     );
 }
 

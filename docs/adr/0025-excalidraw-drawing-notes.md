@@ -67,3 +67,16 @@
 > 面板自身不带关闭按钮；画笔线宽 5 档（0.25/0.5/1/2/4）；Pressure 默认关闭，
 > 预览与落笔走同一条 freehand 轮廓，避免“速度盖住线宽”。
 > 详见 [`docs/notes/excalidraw.md`](../notes/excalidraw.md) §5.1。
+>
+> 实施记录（2026-12-02，同步跟随）：另一台打开同一画布时，远端 adopt 只更新隐藏的
+> `EditorView`，覆盖层是打开时的快照，必须重开笔记才看到新内容。现覆盖层打开期间
+> 每 500ms 跟踪一拍：正文被外部改过时，干净则重载场景（保留本机视口/主题），脏则
+> 保留本机并提示冲突。**不做定时自动保存**（用户决定）：写回正文仍只有
+> 「保存并关闭」/`Ctrl+S`/离开画布三条显式路径。详见
+> [`docs/notes/excalidraw.md`](../notes/excalidraw.md) §4.5。
+>
+> 同一记录（内嵌预览）：`![[x.excalidraw]]` 的预览图按合成 key 缓存在
+> `ImageService`，目标正文更新后不会自动失效。现宿主订阅库的
+> `BodyMaterialized` 事件（500ms 排空），命中活动笔记嵌入的目标就
+> `ImageService::invalidate`（带失效代数），下一帧重渲染；不必重开笔记。详见
+> [`docs/notes/excalidraw-embed.md`](../notes/excalidraw-embed.md) §5.4。

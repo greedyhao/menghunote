@@ -31,6 +31,9 @@
   把空串/纯空白按空场景导出）；
 - **离开画布自动保存**（2026-11-27）：切换笔记 / 重命名 / 删除 / 关窗时先写回未提交
   场景，避免"画了但没点保存 → 重新打开空白"；「关闭（不保存）」仍显式丢弃。
+- **预览跟随目标正文更新（2026-12-02，真机反馈）**：目标画布被保存（本机另一个窗口
+  的更新，或另一台设备同步回来的更新）后，正开着的嵌入页**不必重开笔记**：宿主订阅
+  库的 `BodyMaterialized` 事件，按目标笔记 ID 失效对应预览 key，下一帧重新渲染。
 - `![[A.excalidraw|别名]]` 的 target 取 `|` **之前**（`A.excalidraw`），别名只用于占位；
 - 混排行内 `![[a.excalidraw]]`、代码块/围栏/表格/引用/列表/标题里的嵌入、
   目标不以 `.excalidraw` 结尾（大小写不敏感）的嵌入**都不是**画布对象，继续按普通
@@ -148,6 +151,12 @@ pub fn scene_json_to_png(scene_json: &str, dark: bool) -> Result<Vec<u8>, String
    `AppShell::open_wiki_link` 按标题/路径打开目标画布笔记；打开后现有画布覆盖层逻辑
    自动接管（未找到只提示，不自动建）。
 3. **主题切换**：key 变化，下一帧自动重新请求；缓存按 theme+target 分开。
+4. **预览失效（2026-12-02）**：`AppShell` 在构造期订阅库变更事件
+   （`Vault::subscribe_events`），每 500ms 排空一次；收到
+   `StorageEvent::BodyMaterialized { note_id }` 时，若活动笔记里正好嵌入了该笔记，
+   调 `EditorView::invalidate_drawing_preview(target)`（`ImageService::invalidate`
+   + 代数递增），下一帧 `request_object_images` 重新登记、后台重渲染。
+   `ImageService` 的失效带**代数**：失效前已在途的旧结果会被丢弃，不会覆盖新图。
 
 ## 6. 测试
 
@@ -157,24 +166,24 @@ pub fn scene_json_to_png(scene_json: &str, dark: bool) -> Result<Vec<u8>, String
 | `cargo test -p menghunote-editor --lib drawing` | 7 个：Object 载荷/投影占位/源码模式/别名/非画布保持原文/`drawing_of` |
 | `cargo test -p menghunote-app --lib drawing::tests` | 10 个（含既有画布覆盖层用例）：key 协议往返/非法 key/两种主题 PNG/损坏 JSON 不 panic/空串导出空白 PNG |
 | `cargo test -p menghunote-app --test headless_excalidraw_embed` | 2 个：真实 `EditorView` + fake provider（Ready/缺失/几何/点击事件/正文不变）|
-| `cargo test -p menghunote-app --test headless_excalidraw` | 32 个（含真实 vault provider 渲染预览、点击嵌入打开目标画布、空画布嵌入空白预览、离开画布自动保存、`Ctrl+S` 就地保存且不弹 vendor 对话框、块外空白点击不误开、重命名时键盘焦点在输入框、改名联动改写内嵌、常驻放大按钮、整行空白只选中块、改后缀提醒）|
+| `cargo test -p menghunote-app --test headless_excalidraw` | 38 个（含真实 vault provider 渲染预览、点击嵌入打开目标画布、空画布嵌入空白预览、预览跟随目标正文更新、离开画布自动保存、`Ctrl+S` 就地保存且不弹 vendor 对话框、块外空白点击不误开、重命名时键盘焦点在输入框、改名联动改写内嵌、常驻放大按钮、整行空白只选中块、改后缀提醒）|
 
 headless 集成测试的 fake provider 命中 `drawing://` key 时返回 8×8 PNG；断言
 `display_text` 不出现 `![[...]]`、对象矩形 8×8、点击发出 `WikiLinkRequested`
 （target 正确）、provider 缺失时「画布笔记不存在」占位且正文逐字节不变。
 
-app 默认 **592** / `--features dev-sync` **743** / `--no-default-features` **470**；
-markdown **53** / editor **299**；fmt/clippy 干净。
+app 默认 **1269**（2026-12-02）；`--features dev-sync` 至少 `dev_sync_ui` 5（本次只跑
+该目标 + 全量编译检查）；`--no-default-features` 编译通过；fmt/clippy 干净。
 
 ## 7. 已知限制
 
 - 预览图不随编辑器缩放/DPI 变化重新渲染（`DRAWING_PREVIEW_SCALE = 1.0`）；
 - 无「打开画布」悬浮按钮（点击预览本身就是打开）；无右键菜单项；
 - 目标画布正文的读取/缓存/失效策略在宿主 provider（本切片不读库）；
-- **预览缓存 key 只含主题 + target**：目标画布在别的视图里被修改后，已解码的预览
-  不会自动失效（切走再回来会重建 `EditorView`/`ImageService`，缓存自然重来；
-  同一视图内保持打开时可能看到旧图）。后续可把 body 修订/内容哈希并入 key，或由
-  宿主在画布保存后清对应 key；
+- **预览缓存 key 只含主题 + target**（不含内容哈希）：失效靠宿主订阅
+  `BodyMaterialized` 后显式 `ImageService::invalidate`，因此只在**当前活动笔记**里
+  生效；`![[note]]` 子视图里再嵌的画布、或未收到物化事件的历史数据，仍要切走再回来
+  才会重建（`EditorView`/`ImageService` 重建后缓存自然重来）。
 - `![[a.excalidraw]]` 在**行首缩进**（1 个及以上空格）时不投影（保持普通段落），
   与图片/表格/围栏的 Object 判定一致；
 - 真实 Windows 真机像素/DPI 仍需验证（headless 只证明几何/状态机/事件链）。
