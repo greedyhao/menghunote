@@ -14,7 +14,7 @@
 
 | 项 | 决策 |
 | --- | --- |
-| UI 框架 | **`gpui-kit` 0.11.0**（门面：`gpui-pre` 0.3.14 + `gpui-base` + `gpui-component`；2026-11-10 起用 GPUI Kit，2026-11-25 升到 0.11.0，见 ADR 0004） |
+| UI 框架 | **`gpui-kit` 0.12.0**（门面：`gpui-pre` 0.3.15 + `gpui-base` + `gpui-component`；2026-11-10 起用 GPUI Kit，2026-12-03 升到 0.12.0，见 ADR 0004） |
 | 语言 | Rust（edition 2021+） |
 | **编辑模型** | **Typora 式原位所见即所得**：编辑器内文本即 Markdown 源码（`**` 等标记真实存在，默认不绘制、光标进入时显现）；持久化真源是 SQLite 单库（见 ADR 0001）。详见 [`docs/briefs/0002-editor-core.md`](docs/briefs/0002-editor-core.md) |
 | 首要平台 | **Windows 桌面**（开发机即 Windows） |
@@ -26,25 +26,28 @@
 > 因此：**每完成一个可见特性就立刻在 Windows 上跑一遍**，不要攒到最后；
 > 平台相关代码必须收敛在 `cfg(target_os = ...)` 或独立模块内，禁止散落在业务逻辑里。
 
-> **依赖基线（ADR 0004，2026-11-10 切换到 GPUI Kit，2026-11-25 升到 0.11.0）**：
+> **依赖基线（ADR 0004，2026-11-10 切换到 GPUI Kit，2026-12-03 升到 0.12.0）**：
 > ```toml
 > [dependencies]
 > # 别名把 lib 名固定成 `gpui`：代码里 `use gpui::*` 与 `gpui::platform::application()` 都靠它
-> gpui = { package = "gpui-kit", version = "=0.11.0" }   # 精确 pin
+> gpui = { package = "gpui-kit", version = "=0.12.0" }   # 精确 pin
 > ```
-> - `gpui-kit` 是 **longbridge 的 meta crate**（不是 Zed 官方再发布）：它依赖 `gpui-base 0.11.0` +
->   `gpui-pre 0.3.14` + `gpui-component 0.11.0`，其中 **`gpui-pre` 才是 Zed 主干的再发布**
+> - `gpui-kit` 是 **longbridge 的 meta crate**（不是 Zed 官方再发布）：它依赖 `gpui-base 0.12.0` +
+>   `gpui-pre 0.3.15` + `gpui-component 0.12.0`，其中 **`gpui-pre` 才是 Zed 主干的再发布**
 >   （`repository = zed-industries/zed`）；
 > - 选它的理由是**未来能直接用 `gpui-component` 的组件与测试基座**，不是"比 zed 新鲜"；
-> - **升级机制（重要）**：`gpui-kit` 自己**精确 pin** 了 `gpui-pre =0.3.14`，但 `gpui-base` / `gpui-component` /
->   `gpui-kit-assets` 在 kit 的清单里是 **caret（`^0.11.0`）**——也就是说 `cargo update -p gpui-base` 能在 kit 不动的情况下
->   把 base 挪到 kit 未验证过的组合。真正焊死整套的是**本项目 Cargo.toml 的 `"=0.11.0"` + 提交进仓库的 `Cargo.lock`**。
+> - **升级机制（重要）**：`gpui-kit` 自己**精确 pin** 了 `gpui-pre =0.3.15`，但 `gpui-base` / `gpui-component` /
+>   `gpui-kit-assets` 在 kit 的清单里是 **caret（`^0.12.0`）**——也就是说 `cargo update -p gpui-base` 能在 kit 不动的情况下
+>   把 base 挪到 kit 未验证过的组合。真正焊死整套的是**本项目 Cargo.toml 的 `"=0.12.0"` + 提交进仓库的 `Cargo.lock`**。
 >   升级做法：**只改 `gpui-kit` 版本** → 让 cargo 重新解算整套 → 跑三绿 + UI smoke + 真机验 → 提交（含 lockfile）；
 >   **禁止**单独 `cargo update -p gpui-base` 或手工指定 base/component 版本。
->   **`crates/excalidraw` 是 vendored 源码，自带一处 `gpui-kit = "=0.11.0"` 精确 pin（普通 + dev 依赖），
->   升级时必须与 `crates/app` 同步改，否则会出现两套 GPUI 类型**（ADR 0025 后果节）。
-> - `gpui-kit 0.11.0` 起 kit 额外提供可选的 **`gpui-fast`** 后端（`gpui-fast* 0.1.19`）；本项目**不启用**，
->   继续用默认的 `gpui-pre` 语义（默认 feature 仍是 `component` + `assets` + `x11`）。
+>   **`crates/excalidraw` 是 vendored 源码，自带一处 `gpui-kit = "=0.12.0"` 精确 pin（普通 + dev 依赖），
+>   升级时必须与 `crates/app` 同步改，否则会出现两套 GPUI 类型**（ADR 0025 后果节）；
+>   **`crates/gpui-mobile` / `crates/android-bridge` 也各自 pin 了 `gpui-pre =0.3.15`（含 `gpui-pre-wgpu`），
+>   同样必须同步**（ADR 0036）。
+> - `gpui-kit 0.12.0` 起 kit 额外提供可选的 **`gpui-fast`** 后端（`gpui-fast* 0.1.20`）；本项目**不启用**，
+>   继续用默认的 `gpui-pre` 语义（默认 feature = `gpui-pre` + `component` + `assets` + `x11` + `web-threads`；
+>   0.12.0 起 `gpui-pre` 本身也变成可被关掉的 feature，但默认开启）。
 > - 平台入口从 `gpui_platform::application()` 变成 **`gpui::platform::application()`**
 >   （迁移分支 `feat/gpui-kit`；探针结论：0 签名变化、0 trait 不匹配、仅 1 处平台入口）；
 > - **crates.io 上的官方 `gpui` 停在 0.2.2（2025-10），已过时，不要用。**
@@ -53,7 +56,7 @@
 >
 > | 血脉 | crate | 备注 |
 > | --- | --- | --- |
-> | **Zed 主干再发布** | `gpui-pre`（+ `gpui-pre-platform` 等） | `repository = zed-industries/zed`，0.3.14 |
+> | **Zed 主干再发布** | `gpui-pre`（+ `gpui-pre-platform` 等） | `repository = zed-industries/zed`，0.3.15 |
 > | **longbridge 组件系（本项目现状）** | `gpui-kit` → `gpui-base` / `gpui-pre` / `gpui-component` | 组件最丰富；`gpui-kit` 只是门面，**内核仍是 `gpui-pre`** |
 > | 旧基线（已弃用） | `gpui-unofficial` + `gpui-platform-gpui-unofficial` | 1.27，迁移前用；已切走，勿再引回 |
 > | Zed 官方发布 | `gpui` 0.2.2 | 停在 2025-10，过时 |
@@ -1817,3 +1820,34 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   `--features dev-sync` **1371** / 其余 workspace **2615** 测试通过、0 failed；真实 TLS 用例
   默认 `#[ignore]`。生产门禁仍是 Windows+TLS+DPAPI 组合、吊销/轮换/relay 重启缓存失效与 soak；
   盘点与待办见 [`docs/notes/backlog-20261128.md`](docs/notes/backlog-20261128.md)。
+
+- **GPUI Kit 升级 0.11.0 → 0.12.0（2026-12-03）**：
+  按 ADR 0004 的升级规则只改 `gpui-kit` 版本并让 cargo 重解整套：`gpui-kit` / `gpui-base` /
+  `gpui-component` / `gpui-component-macros` / `gpui-kit-assets` 全部 **0.12.0**；
+  `gpui-pre` 由 kit 精确 pin 到 **0.3.15**（Zed 快照 `a36d485`）；`gpui-fast*` 0.1.19 → 0.1.20
+  （可选后端**未启用**，仍走 `gpui-pre` 语义；0.12.0 起 `gpui-pre` 变成默认开启的 feature）。
+  `crates/app` 两处 `=0.12.0`；**`crates/excalidraw`（vendor `gpui-excalidraw 0.1.9`）普通 + dev
+  两处 pin 同步到 `=0.12.0`**；**`crates/gpui-mobile`（`gpui-pre` / `gpui-pre-wgpu` 四处）与
+  `crates/android-bridge`（`gpui-pre` / `gpui-kit` 两处）同步到 `=0.3.15` / `=0.12.0`**，
+  全仓只有一套 `gpui-pre 0.3.15`（`cargo tree -i gpui-pre` 实测）。
+  **Android 侧另有一个依赖级修正**：`crates/gpui-mobile` 的 `accesskit_android` 0.7.5 →
+  **0.9.1**——`gpui-pre 0.3.15` 把 `accesskit` 从 0.24 升到 **0.25.2**，而 0.7.5 钉 0.24.1，
+  vendored accesskit 注入层跨两版传 `TreeUpdate`/Handler，Android 编译必失败；0.9.1 的
+  accesskit/consumer 要求正好 0.25.2/0.39.2（`cargo tree --target aarch64-linux-android`
+  -p gpui-pre-mobile` 实测各只有一套；0.7.5→0.9.1 的 public API 与 dex/Java 字节未变，只改依赖）。
+  业务代码：**零改动**（0.3.14 → 0.3.15 的公开 API 只有新增：`App::text_scale_factor` /
+  `on_text_scale_factor_change`、`Animation::with_steps`、`Window::request_keyed_measured_layout`；
+  删除项均为 `pub(crate)`/测试专用；`WgpuContext::new` 签名不变）。
+  传递依赖被动升级：`resvg` / `usvg` 0.46 → 0.49、`notify` 8 → 9、`imagesize` 0.14 → 0.15、
+  新增 `harfrust` / `tiny-skia 0.12`；excalidraw 自己 pin 的 `resvg 0.45.1` 保持两套（vendored
+  源码不动）。
+  About 文案中英 `GPUI Kit 0.12.0` 同步。
+  验证（Linux 本机，`--offline`）：`cargo check -p menghunote-app --all-targets`（默认 /
+  `--features dev-sync` / `--no-default-features`）、`-p gpui-excalidraw --all-targets`、
+  `-p gpui-pre-mobile`、`-p menghunote-android-bridge` 全部通过；测试 app 默认 **1298** /
+  `--features dev-sync` **1468**（6 ignored）/ `--no-default-features` **1078** /
+  `gpui-excalidraw` **468** / 其余 workspace **2362**（7 ignored），0 failed；
+  `cargo fmt --all -- --check` 与 `clippy --workspace --all-targets -D warnings` 干净。
+  **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪/工具栏观感）仍需用户验收**；
+  Android 目标（`gpui-pre-wgpu` 0.3.15）本机无法交叉编译，静态核对 `WgpuSurfaceConfig` /
+  `WgpuContext::new` 签名未变，仍需在 Android 构建机复验。

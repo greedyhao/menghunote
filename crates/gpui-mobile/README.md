@@ -8,14 +8,14 @@ Android 上的 `gpui::Platform` 实现。决策与验收记录见
 ## 为什么 vendor 而不是直接依赖 crates.io
 
 crates.io 上的 `gpui-pre-mobile 0.1.0` 精确 pin `gpui-pre =0.3.5`，而本仓库的
-`gpui-kit =0.11.0` 锁死 `gpui-pre =0.3.14`，两者无交集（隔离探针实测 Cargo 解算
+`gpui-kit =0.12.0` 锁死 `gpui-pre =0.3.15`，两者无交集（隔离探针实测 Cargo 解算
 直接失败）。上游 GitHub main 已跟进到 `=0.3.10`，且 0.3.10→0.3.14 新增的
-10 个平台 trait 方法全部带默认实现，因此只需对齐版本号即可复用整套实现，
-不必自研平台后端，也不必 fork 上游仓库。
+10 个平台 trait 方法全部带默认实现（0.3.14→0.3.15 只有新增默认方法），
+因此只需对齐版本号即可复用整套实现，不必自研平台后端，也不必 fork 上游仓库。
 
 ## 相对上游的改动
 
-1. `Cargo.toml` 四处 `=0.3.10` → `=0.3.14`（与 gpui-kit 0.11.0 对齐）；
+1. `Cargo.toml` 四处 `=0.3.10` → `=0.3.15`（与 gpui-kit 0.12.0 对齐）；
 2. 去掉只服务 `offscreen` feature 的 `[patch.crates-io]` 及对应的
    `gpui_wgpu/offscreen` 引用，默认禁用该功能；
 3. `src/android/window.rs` 的 `WgpuContext::new` 补 `&WgpuSurfaceConfig` 参数

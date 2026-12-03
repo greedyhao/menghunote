@@ -128,3 +128,45 @@ GPUI 的输入法链路要求焦点实体实现 `EntityInputHandler`（本项目
   `crates/excalidraw` **301**（16 suites，0 failed）；workspace（除 app/excalidraw）**2217**；
   `cargo fmt` / `clippy --all-targets -D warnings` 干净（见提交说明）；
 - **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪/工具栏观感）仍需用户验收**。
+
+## 2026-12-03 升级记录：0.11.0 → 0.12.0
+
+按本 ADR 的升级规则，只改 kit 版本 + 各处 vendored pin，让 cargo 重解整套：
+
+- `gpui-kit` / `gpui-base` / `gpui-component` / `gpui-component-macros` / `gpui-kit-assets` = **0.12.0**；
+- `gpui-pre` 由 kit 精确 pin 到 **0.3.15**（Zed 快照 `a36d485`）；`gpui-fast*` 0.1.19 → 0.1.20
+  （可选后端**未启用**，仍走 `gpui-pre` 语义；0.12.0 起 `gpui-pre` 本身变成默认开启的 feature，
+  默认 feature = `gpui-pre` + `component` + `assets` + `x11` + `web-threads`，`web-threads`
+  只影响 `gpui_web`，桌面无行为变化）；
+- `crates/app` 两处 `gpui = { package = "gpui-kit", version = "=0.12.0" }`（普通 + `test-support` dev 依赖）；
+- **`crates/excalidraw`（vendor `gpui-excalidraw 0.1.9`）两处 pin 同步改为 `=0.12.0`**；
+  **`crates/gpui-mobile`（`gpui-pre` / `gpui-pre-wgpu` 四处）与 `crates/android-bridge`
+  （`gpui-pre` / `gpui-kit` 两处）同步到 `=0.3.15` / `=0.12.0`**——否则 lock 里会出现两套
+  `gpui-pre`（两套 `Element`/`Entity` 类型）。实测 `cargo tree -i gpui-pre` 只有 **0.3.15** 一套；
+- **`crates/gpui-mobile` 的 Android `accesskit_android` 0.7.5 → `0.9.1`**：`gpui-pre 0.3.15`
+  精确依赖 `accesskit 0.25.2` / `accesskit_consumer 0.39.2`（0.3.14 是 0.24.x），而 0.7.5
+  钉 `accesskit 0.24.1` → lock 里两套 `accesskit`。vendored 的 accesskit 注入层
+  （`crates/gpui-mobile/src/android/accesskit_adapter.rs`）在同一条路径上既用
+  `gpui::accesskit` 的 `TreeUpdate` / Handler，又用 `accesskit_android::Adapter`，跨版本
+  必然类型不匹配（Android 编译失败；Linux 桌面因 cfg 掉该模块而不报）。0.9.1 的
+  `accesskit` / `accesskit_consumer` 要求正好是 0.25.2 / 0.39.2，实测
+  `cargo tree --target aarch64-linux-android -p gpui-pre-mobile` 的 Android 图里两者各只有一套；
+  已核对 0.7.5 → 0.9.1 的 public API 与 Java/dex 字节（`Delegate.java` / `classes.dex` 哈希）
+  完全一致，因此只改依赖、vendored 注入层与 dex 不动；
+- 业务代码：**零改动**。0.3.14 → 0.3.15 的公开 API 只有新增（`App::text_scale_factor` /
+  `App::on_text_scale_factor_change`、`Animation::with_steps`、`Window::request_keyed_measured_layout`、
+  `App::is_read_without_view`），删除项都是 `pub(crate)` 或测试专用；`WgpuContext::new` /
+  `WgpuSurfaceConfig` 签名未变（Android 侧只需改 pin）；
+- 传递依赖被动升级：`resvg` / `usvg` 0.46 → 0.49、`notify` 8 → 9、`imagesize` 0.14 → 0.15，
+  新增 `harfrust` / `tiny-skia 0.12`；`crates/excalidraw` 自己 pin 的 `resvg 0.45.1` 不动
+  （vendored 源码保持原样，lock 里两套 resvg 属既有状态）；
+- 未改 storage/schema/sync/relay/wire；`About` 文案中英 `GPUI Kit 0.12.0` 同步；
+- 验证（Linux 本机，`--offline`）：`cargo check -p menghunote-app --all-targets`（默认 /
+  `--features dev-sync` / `--no-default-features`）、`-p gpui-excalidraw --all-targets`、
+  `-p gpui-pre-mobile`、`-p menghunote-android-bridge` 全部通过；
+  测试 app 默认 **1298** / `--features dev-sync` **1468**（6 ignored，真实 TLS 用例）/
+  `--no-default-features` **1078** / `gpui-excalidraw` **468** / 其余 workspace **2362**（7 ignored），
+  0 failed；`cargo fmt --all -- --check` 与 `clippy --workspace --all-targets -D warnings` 干净；
+- **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪/工具栏观感）仍需用户验收**；
+  Android 目标本机无法交叉编译，已静态核对 `WgpuContext::new` / `WgpuSurfaceConfig` 签名未变，
+  仍需在 Android 构建机复验。

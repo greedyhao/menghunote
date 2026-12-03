@@ -130,8 +130,9 @@
 
 **先回答一个容易误判的问题**：不是「底层没用 gpui-pre-mobile」。证据：
 
-- `crates/excalidraw` 的依赖是 `gpui-kit = "=0.11.0"`，与 app 同一条
-  `gpui-pre 0.3.14` 血脉；`Cargo.lock` 里只有一套 `gpui-pre`，不存在两套类型。
+- `crates/excalidraw` 的依赖是 `gpui-kit = "=0.12.0"`（2026-12-03 升级后；当时为
+  `=0.11.0`），与 app 同一条 `gpui-pre 0.3.15` 血脉；`Cargo.lock` 里只有一套
+  `gpui-pre`，不存在两套类型。
 - 画布源码里没有 `Application` / `open_window` / `WgpuContext` / `gpui_kit::platform`
   的引用，它不创建独立窗口或渲染后端，而是作为 `AppRoot` 的子视图画在同一个
   gpui-pre-mobile 窗口里。

@@ -33,9 +33,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # 依赖基线见 AGENTS.md §1 / ADR 0004：gpui-kit 是 gpui-pre 的门面（含 gpui-base/gpui-component）。
 # **精确 pin**：升级必须整体对齐（kit/pre/base/component 版本互相约束），不能单边升。
 # 用依赖别名把 lib 名固定成 `gpui`，代码里 `use gpui::*` 与 `gpui::platform::` 保持不变。
-gpui = { package = "gpui-kit", version = "=0.11.0" }
+gpui = { package = "gpui-kit", version = "=0.12.0" }
 # 画布笔记（`.excalidraw`）的编辑器：vendor 的 Excalidraw 视图（MIT，见
-# `crates/excalidraw/README.md`）。默认 feature 即可（它自己精确 pin gpui-kit 0.11.0），
+# `crates/excalidraw/README.md`）。默认 feature 即可（它自己精确 pin gpui-kit 0.12.0），
 # 三种构建（默认 / dev-sync / --no-default-features）都编进来；不引入新的版本解算。
 gpui-excalidraw = { path = "../excalidraw" }
 # ADR 0003 §3：app 可以依赖 editor / storage / text，反向不允许
@@ -103,7 +103,7 @@ syntect = { version = "5.3.0", default-features = false, features = [
 # 原生 headless UI 测试（`#[gpui::test]` + `TestAppContext`）。
 # 与主依赖**同名同包**：feature 只在测试构建里并集生效，`cargo build -p menghunote-app`
 # 的产物不包含 test-support（不引入测试平台代码）。
-gpui = { package = "gpui-kit", version = "=0.11.0", features = ["test-support"] }
+gpui = { package = "gpui-kit", version = "=0.12.0", features = ["test-support"] }
 # 每个测试一个独立临时库；目录建在 `CARGO_TARGET_TMPDIR` 下（AGENTS.md §6 禁止用 %TEMP%）。
 tempfile = "3"
 # ADR 0009 切片 4c-1：app 的 dev-sync 启动生命周期测试需要真实进程内 relay

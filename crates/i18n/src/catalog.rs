@@ -25,7 +25,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.about.title", "关于"),
     (
         "settings.about.version",
-        "menghunote {version}（GPUI Kit 0.11.0；SQLite 单库为持久化真源）",
+        "menghunote {version}（GPUI Kit 0.12.0；SQLite 单库为持久化真源）",
     ),
     ("settings.nav.trash", "回收站"),
     ("settings.nav.about", "关于"),
@@ -1388,7 +1388,7 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.about.title", "About"),
     (
         "settings.about.version",
-        "menghunote {version} (GPUI Kit 0.11.0; single SQLite database is the source of truth)",
+        "menghunote {version} (GPUI Kit 0.12.0; single SQLite database is the source of truth)",
     ),
     ("settings.nav.trash", "Trash"),
     ("settings.nav.about", "About"),

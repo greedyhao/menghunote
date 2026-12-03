@@ -28,7 +28,7 @@
 | `crates/app/src/ui_text.rs` + `crates/i18n/**` | 固定文案（`drawing.*` / `sidebar.new_drawing`），中英双语。 |
 
 依赖：`crates/app` 新增 `gpui-excalidraw = { path = "../excalidraw" }`（默认 feature）。
-vendor 自己精确 pin `gpui-kit = 0.11.0`，与仓库基线一致，**不引入新的版本解算**；
+vendor 自己精确 pin `gpui-kit = 0.12.0`，与仓库基线一致，**不引入新的版本解算**；
 三种构建（默认 / `--features dev-sync` / `--no-default-features`）都编进来。
 
 ## 3. 识别与命名
