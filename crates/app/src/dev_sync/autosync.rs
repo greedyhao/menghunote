@@ -77,13 +77,23 @@ pub struct Backlog {
     pub outbox: u64,
     /// `sync_inbox` 里已验证、落在 durable 连续前缀内、尚未集成的行数（已接收·待应用）。
     pub inbox: u64,
+    /// **已知远端**还没拉下来的事件数（`confirmed_highwater - received_seq`）。
+    ///
+    /// 与 `inbox` 不同：这些事件**还没到本地**（不是"已接收·待应用"）。它只在
+    /// 上一轮 pull 命中页上限（`MAX_PULL_PAGES` = 8 页）后才可能 > 0——一轮只拉
+    /// 一页会把大差异切碎，用户必须反复点「同步」。收尾时用它决定"立刻续批"
+    /// （手动/自动都续），直到本地游标追平已知远端头。
+    pub remote_pending: u64,
 }
 
 impl Backlog {
-    /// 是否还有任何 durable 待办（启动/聚焦探测的判据）。
+    /// 是否还有任何已知待办（启动/聚焦探测的判据）。
+    ///
+    /// 包含"已知远端落后"：上一轮 pull 命中页上限时，重启/重新聚焦也应该继续追平，
+    /// 不能只等 45s 周期。
     #[must_use]
     pub const fn has_work(self) -> bool {
-        self.outbox > 0 || self.inbox > 0
+        self.outbox > 0 || self.inbox > 0 || self.remote_pending > 0
     }
 }
 
@@ -109,7 +119,21 @@ pub fn durable_backlog(vault: &menghunote_storage::Vault) -> Backlog {
         })
         .unwrap_or(0);
     let inbox = menghunote_storage::count_inbox_ready(vault).unwrap_or(0);
-    Backlog { outbox, inbox }
+    // 已知远端头 - 本地已接收前缀：> 0 表示上一轮 pull 没追平（页上限/中断）。
+    // 读失败按 0 处理：宁可少续一批，也不能因为诊断读失败卡住调度。
+    let remote_pending = menghunote_storage::sync_cursor_state(vault)
+        .ok()
+        .and_then(|cursor| {
+            cursor
+                .confirmed_highwater
+                .map(|highwater| highwater.saturating_sub(cursor.received_seq))
+        })
+        .unwrap_or(0);
+    Backlog {
+        outbox,
+        inbox,
+        remote_pending,
+    }
 }
 
 /// 安全暂停的**脱敏类别**（ADR 0013 §4：状态栏只显示类别，不显示秘密/原始响应）。
@@ -1006,7 +1030,9 @@ impl AutoSync {
         backlog: Backlog,
         now: Instant,
     ) -> Decision {
-        let origin = self.origin.take();
+        // 清掉在途标记；本轮来源（手动/自动）不再影响续批：两者都应该把这一波
+        // 已知差异追平（见下面的成功分支）。
+        let _origin = self.origin.take();
         let round = self.round.take();
         self.gate_wait_since = None;
         // 1) durable 事实优先：状态行显示的是库里的真实计数，不是本轮报告。
@@ -1025,19 +1051,17 @@ impl AutoSync {
             return Decision::Idle;
         }
 
-        let is_auto = origin == Some(OpOrigin::Auto);
         if outcome.success {
             self.status.state = StatusState::Synced {
                 at: SystemTime::now(),
             };
             let settled = self.scheduler.on_finished_idle(Finished::Success, now);
-            // 手动轮成功也是"用户确认过"：清掉自动退避（不计失败）。
-            if !is_auto {
-                return settled;
-            }
-            // 2) 跨操作公平续批：还有 durable 待应用才考虑继续；有进展才继续。
+            // 2) 跨操作公平续批：还有 durable 待应用或已知远端落后才考虑继续；
+            //    有进展才继续。手动轮同样续批——用户点一次「同步」就应该把这一波
+            //    差异追平，而不是把剩下的留给 45s 周期轮（2026-12 现场回归：
+            //    Prepare 一轮只拉一页导致"要点好几次同步"）。
             let remaining = backlog.inbox;
-            if remaining > 0 {
+            if remaining > 0 || backlog.remote_pending > 0 {
                 let progress = round
                     .as_ref()
                     .is_some_and(|round| round_progress(round, backlog));
@@ -1048,8 +1072,10 @@ impl AutoSync {
                     return self.scheduler.on_continuation(now, CONTINUATION_DELAY);
                 }
                 // 连续无进展：暂停这一轮，如实显示剩余（等新依赖/新数据）。
-                self.status.state = StatusState::NoProgress { remaining };
-                return Decision::Idle;
+                if remaining > 0 {
+                    self.status.state = StatusState::NoProgress { remaining };
+                    return Decision::Idle;
+                }
             }
             return settled;
         }
@@ -1405,6 +1431,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 1,
             inbox: 0,
+            remote_pending: 0,
         };
         let trigger = Trigger::Startup;
         auto.begin_auto_round(trigger, backlog);
@@ -1465,6 +1492,7 @@ mod tests {
             Backlog {
                 outbox: 1,
                 inbox: 1,
+                remote_pending: 0,
             },
             clock.now(),
         );
@@ -1487,6 +1515,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 1,
             inbox: 0,
+            remote_pending: 0,
         };
         let start = clock.now();
         assert!(auto.on_startup(start).is_start());
@@ -1564,6 +1593,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 1,
             inbox: 0,
+            remote_pending: 0,
         };
         let start = clock.now();
         assert!(auto.on_startup(start).is_start());
@@ -1603,6 +1633,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 1,
             inbox: 0,
+            remote_pending: 0,
         };
         let start = clock.now();
         assert!(auto.on_startup(start).is_start());
@@ -1646,6 +1677,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 0,
             inbox: 2,
+            remote_pending: 0,
         };
         let start = clock.now();
         // 必须由调度器真的启动一次（最小启动间隔才以这次为基准）。
@@ -1663,6 +1695,7 @@ mod tests {
             Backlog {
                 outbox: 0,
                 inbox: 1,
+                remote_pending: 0,
             },
             start + Duration::from_secs(1),
         );
@@ -1693,6 +1726,7 @@ mod tests {
             Backlog {
                 outbox: 0,
                 inbox: 1,
+                remote_pending: 0,
             },
         );
         auto.note_integrated(0, 1);
@@ -1706,6 +1740,7 @@ mod tests {
             Backlog {
                 outbox: 0,
                 inbox: 1,
+                remote_pending: 0,
             },
             now + Duration::from_secs(1),
         );
@@ -1717,6 +1752,128 @@ mod tests {
         assert!(auto.status().line(now).contains("续批暂停：无进展"));
     }
 
+    /// 远端还有已知未拉取的事件（上一轮命中页上限）：手动轮收尾后也必须立刻续批，
+    /// 不能把剩下的留给 45s 周期轮（现场回归：Prepare 一轮只拉一页，用户要点好几次同步）。
+    #[test]
+    fn manual_round_continues_while_remote_pages_remain() {
+        let clock = TestClock::new();
+        let mut auto = auto_with(&clock, AutoSyncConfig::new().no_ticker());
+        let before = Backlog {
+            outbox: 0,
+            inbox: 0,
+            remote_pending: 7,
+        };
+        let start = clock.now();
+        assert!(auto.request_manual(start).is_start());
+        auto.begin_manual_round(before);
+        // 本轮拉走并应用了 256 条，但远端已知还有 7 条（highwater-received = 7）。
+        auto.note_integrated(256, 0);
+        let decision = auto.finish_round(
+            RoundOutcome {
+                success: true,
+                ..RoundOutcome::default()
+            },
+            Backlog {
+                outbox: 0,
+                inbox: 0,
+                remote_pending: 7,
+            },
+            start + Duration::from_secs(1),
+        );
+        assert!(!decision.is_start(), "收尾路径不重入派发：{decision:?}");
+        assert!(
+            matches!(decision, Decision::Wait(SkipReason::NotDue)),
+            "必须留下续批 pending：{decision:?}"
+        );
+        assert!(
+            auto.status().error_line().is_none(),
+            "还没追平但不是失败，不能显示需要处理"
+        );
+        // 续批延迟（1s）后真的会启动下一轮。
+        let next = auto.tick(start + Duration::from_secs(2));
+        assert!(
+            matches!(next, Decision::Start(Trigger::Continuation)),
+            "续批必须启动下一轮：{next:?}"
+        );
+    }
+
+    /// 追平（远端没有待拉取、inbox 也清空）后不排续批：避免空转。
+    #[test]
+    fn caught_up_round_does_not_schedule_continuation() {
+        let clock = TestClock::new();
+        let mut auto = auto_with(&clock, AutoSyncConfig::new().no_ticker());
+        let start = clock.now();
+        assert!(auto.request_manual(start).is_start());
+        auto.begin_manual_round(Backlog {
+            outbox: 0,
+            inbox: 0,
+            remote_pending: 3,
+        });
+        auto.note_integrated(3, 0);
+        let decision = auto.finish_round(
+            RoundOutcome {
+                success: true,
+                ..RoundOutcome::default()
+            },
+            Backlog {
+                outbox: 0,
+                inbox: 0,
+                remote_pending: 0,
+            },
+            start + Duration::from_secs(1),
+        );
+        assert!(matches!(decision, Decision::Idle), "{decision:?}");
+        assert!(
+            !matches!(
+                auto.tick(start + Duration::from_secs(2)),
+                Decision::Start(_)
+            ),
+            "追平后不应再启动一轮"
+        );
+    }
+
+    /// `durable_backlog` 把 durable 计数与"已知远端落后"一起读出来；读失败不阻塞。
+    #[test]
+    fn durable_backlog_reports_known_remote_events() {
+        // 单元测试拿不到集成测试的 `CARGO_TARGET_TMPDIR`，沿用 storage 单测的固定做法：
+        // 临时根放 `target/tmp`（不用 %TEMP%，本机 cargo 子进程对它无写权限）。
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("autosync-backlog-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("创建 target/tmp 下的测试根目录失败");
+        let dir = tempfile::Builder::new()
+            .prefix("vault-")
+            .tempdir_in(&root)
+            .expect("创建临时目录失败");
+        let vault = menghunote_storage::Vault::open(dir.path().join("vault.sqlite3"))
+            .expect("打开临时 vault 失败");
+
+        // 新库：没有任何待办。
+        assert_eq!(durable_backlog(&vault), Backlog::default());
+
+        // 上一轮 pull 看到了远端头 7、本地只收到 3：还剩 4 条没拉下来。
+        vault
+            .set_meta(
+                menghunote_storage::META_SYNC_RECEIVED_SEQ,
+                &3u64.to_be_bytes(),
+            )
+            .expect("写 received");
+        menghunote_storage::set_confirmed_highwater(&vault, 7).expect("写 highwater");
+        let backlog = durable_backlog(&vault);
+        assert_eq!(backlog.remote_pending, 4);
+        assert!(backlog.has_work(), "已知远端落后也算待办");
+
+        // 追平后归零（高水位不倒退，received 前进）。
+        vault
+            .set_meta(
+                menghunote_storage::META_SYNC_RECEIVED_SEQ,
+                &7u64.to_be_bytes(),
+            )
+            .expect("写 received");
+        assert_eq!(durable_backlog(&vault).remote_pending, 0);
+        assert!(!durable_backlog(&vault).has_work());
+    }
+
     #[test]
     fn manual_merges_into_a_running_auto_round_and_is_never_preempted() {
         let clock = TestClock::new();
@@ -1724,6 +1881,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 1,
             inbox: 0,
+            remote_pending: 0,
         };
         auto.begin_auto_round(Trigger::Startup, backlog);
         // 自动轮在跑：手动点击只合并，不派发第二条。
@@ -1746,6 +1904,7 @@ mod tests {
             Backlog {
                 outbox: 0,
                 inbox: 0,
+                remote_pending: 0,
             },
             clock.now(),
         );
@@ -1777,6 +1936,7 @@ mod tests {
             Backlog {
                 outbox: 2,
                 inbox: 3,
+                remote_pending: 0,
             },
             clock.now(),
         );
@@ -1807,6 +1967,7 @@ mod tests {
         let backlog = Backlog {
             outbox: 301,
             inbox: 15,
+            remote_pending: 0,
         };
         auto.begin_auto_round(Trigger::Startup, backlog);
         assert!(auto.origin().is_some());
@@ -1824,6 +1985,7 @@ mod tests {
             Backlog {
                 outbox: 0,
                 inbox: 15,
+                remote_pending: 0,
             },
             clock.now(),
         );

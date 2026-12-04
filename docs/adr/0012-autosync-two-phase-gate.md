@@ -222,3 +222,25 @@ C（无闸并发 integrate / 会话重构）、wire/DDL 变更、自动轮换/�
 - **仍未做（后续）**：`key_epoch` 轮换与 metadata 事件认证/对账（task-121…124）；
   Windows 真机验收（自动同步/输入法/失焦降频都需要真机复核）；平台网络回调（当前用
   周期 + 聚焦探测代替"网络恢复"信号）。
+
+### 补记：两阶段多页拉取与追平续批（2026-12-05）
+
+- **问题**：两阶段 Prepare 一直走单页 `pull_with_state`（每轮最多 `page_limit` =
+  256 条），多页 `pull_all` 只接进了旧整轮 `sync_once`。现场日志（op=#5 一轮拉
+  256 条、op=#6 再拉 7 条，`confirmed_highwater=7070` 而 `received=7063`）证明：
+  点一次「同步」没有把远端差异拉完，用户必须反复点击或等 45s 周期轮。
+- **决策 1（多页）**：Prepare 改用 `SyncEngine::pull_all_with_state(state)`——复用
+  Prepare 已读的 `/state`（ADR 0033），一轮最多 `MAX_PULL_PAGES` = 8 页，与
+  `sync_once` 的多页语义对齐；页数上限保留（Prepare 不持闸，但要在追平速度与
+  单轮时长之间取折中）。单页 `pull_with_state` 保留给测试/精确一页调用方。
+- **决策 2（续批）**：`Backlog` 增加 `remote_pending`
+  （`confirmed_highwater - received_seq`，只读诊断）；成功轮收尾时若
+  `inbox > 0` 或 `remote_pending > 0` 且本轮有进展，就 `on_continuation` 续批。
+  **手动轮同样续**：用户点一次就应把这一波已知差异追平，而不是把剩余留给周期轮；
+  零进展仍转 `NoProgress`，不空转。`Backlog::has_work` 也计入
+  `remote_pending`（重启/聚焦时已知落后同样触发追平）。
+- **测试**：`two_phase_prepare_consumes_multiple_pages_in_one_round`（真实
+  dev-relay，`page_limit=1` 放大页边界）、
+  `manual_round_continues_while_remote_pages_remain`、
+  `caught_up_round_does_not_schedule_continuation`、
+  `durable_backlog_reports_known_remote_events`。

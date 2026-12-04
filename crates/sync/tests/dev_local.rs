@@ -24,7 +24,7 @@ use menghunote_sync::dev_local::{
     CreatedVault, DevLocal, JoinedVault, SyncOnceOptions, INITIAL_RECOVERY_SLOT_META,
     INITIAL_SLOT_UPLOADED_META, PUBLISHED_BASELINE_META,
 };
-use menghunote_sync::engine::{IntegrateConfig, RELAY_CURSOR_META};
+use menghunote_sync::engine::{EngineConfig, IntegrateConfig, RELAY_CURSOR_META};
 use menghunote_sync::http_relay::{RelayControlCache, RelayTokenCache};
 use menghunote_sync::http_transport::DEFAULT_TRANSPORT_TIMEOUTS;
 use menghunote_sync::random::OsRandom;
@@ -897,6 +897,63 @@ fn two_phase_integrate_converges_structure_before_body_in_one_round() {
         .expect("B Finish 失败");
     assert_eq!(finish.ack.integrated_seq, cursor.integrated_seq);
     assert_eq!(finish.ack.received_seq, cursor.received_seq);
+}
+
+/// 两阶段 Prepare 一轮消费**多页**：页满时不能只拉 256 条就停。
+///
+/// 现场回归：`sync_prepare` 曾走单页 `pull_with_state`，大差异同步一轮只拉
+/// `page_limit`（256）条，剩下的事件要用户再点「同步」或等 45s 周期轮才能追平。
+/// 用 `page_limit = 1` 放大页边界：3 条事件必须在一轮内全部落成 durable inbox。
+#[test]
+fn two_phase_prepare_consumes_multiple_pages_in_one_round() {
+    let fixture = establish("prepare-multipage");
+    let relay_url = fixture.relay.base_url().to_owned();
+    let peer = fixture.a.identity.loro_peer_id();
+    let epoch = fixture.a.identity.current_epoch;
+    // A 连续写 3 次正文 → relay 上多出 3 条 UPDATE；B 的游标仍停在初始同步之后。
+    for index in 0..3 {
+        append_body(
+            &fixture.a.vault,
+            &fixture.note.doc_id,
+            peer,
+            epoch,
+            &format!("多页增量 {index}\n"),
+        );
+    }
+    DevLocal::sync_once(&relay_url, &fixture.a.vault, &fixture.a.identity)
+        .expect("A 推送多页增量失败");
+    let before = sync_cursor_state(&fixture.b.vault).expect("读 B 游标失败");
+
+    let prepare = DevLocal::sync_prepare_with_config(
+        &relay_url,
+        &fixture.b.vault,
+        &fixture.b.identity,
+        None,
+        EngineConfig {
+            page_limit: 1,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("B Prepare 失败");
+
+    assert_eq!(
+        prepare.pull.events, 3,
+        "一轮必须消费全部 3 条事件（不能只拉一页）：{prepare:?}"
+    );
+    assert!(
+        prepare.pull.pages >= 3,
+        "page_limit=1 时 3 条事件至少 3 页：{prepare:?}"
+    );
+    assert_eq!(
+        count_inbox_ready(&fixture.b.vault).expect("读 B inbox 失败"),
+        3,
+        "多页事件必须全部 durable 待应用"
+    );
+    let after = sync_cursor_state(&fixture.b.vault).expect("读 B 游标失败");
+    assert!(
+        after.received_seq >= before.received_seq + 3,
+        "游标必须前进到最后一页：before={before:?} after={after:?}"
+    );
 }
 
 /// S2b 用例 2a：批次上限（32 对象 / 1MiB / 50ms 软预算）真实生效，并且**有进展才继续**。

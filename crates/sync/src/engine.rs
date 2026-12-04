@@ -1459,6 +1459,16 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
     /// `sync_once` 才感知——这是为避免每页重复 `/state` 的有意权衡。
     pub fn pull_all(&mut self) -> Result<PullReport, SyncError> {
         let state = self.client.state()?;
+        self.pull_all_with_state(state)
+    }
+
+    /// 用调用方刚读到的 `/state` 连续拉取**多页**（两阶段 Prepare 的 state 去重）。
+    ///
+    /// 与 [`Self::pull_all`] 完全同语义（同样受 [`MAX_PULL_PAGES`] 上限约束），
+    /// 唯一差别是**不再自己读 `/state`**：本轮所有页复用调用方刚认证过的同一份
+    /// state（ADR 0033）。调用方保证它是本 client 刚读到、尚未过期的 state；逐页
+    /// epoch/回滚校验仍然生效。
+    pub fn pull_all_with_state(&mut self, state: RelayState) -> Result<PullReport, SyncError> {
         self.pull_state_override = Some(state);
         let result = self.pull_pages_inner();
         self.prefetch_pages = false;
@@ -1467,9 +1477,11 @@ impl<'a, C: RelayClient> SyncEngine<'a, C> {
         result
     }
 
-    /// 用调用方刚读到的 `/state` 拉取**一页**（Prepare 阶段的 state 去重）。
+    /// 用调用方刚读到的 `/state` 拉取**一页**（测试/精确一页调用方）。
     ///
     /// 只在本轮内复用同一份 state；调用方保证它是刚认证且未过期的 state。
+    /// 完整同步路径请用 [`Self::pull_all_with_state`]：两阶段 Prepare 一轮只拉一页
+    /// 会让大差异同步按 256 条/轮切碎，需要多轮（多次点击）才能追平。
     pub fn pull_with_state(&mut self, state: RelayState) -> Result<PullReport, SyncError> {
         self.pull_state_override = Some(state);
         let result = self.pull_inner();

@@ -580,6 +580,17 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > `/state`，连续消费最多 8 页（页未满/无进展提前停）；每页仍单独 durable 提交
 > cursor/inbox，控制链缓存跨页复用，避免每页重复 `/state`+`/control`。
 > 单页 `pull` 语义保留（测试/精确一页调用方）。回归：`pull_all_consumes_multiple_pages_*`。
+> **两阶段多页拉取 + 追平续批（2026-12-05）**：两阶段 Prepare 原先走单页
+> `pull_with_state`（一轮最多 256 条），多页只接进了旧 `sync_once`——现场日志
+> （一轮拉 256 条、下一轮再拉 7 条）证明点一次「同步」追不平远端差异。现在 Prepare
+> 改走 `pull_all_with_state`（复用 ADR 0033 的 `/state`，一轮最多 8 页，与
+> `sync_once` 对齐）；`Backlog` 增加 `remote_pending`
+> （`confirmed_highwater - received_seq`），成功轮收尾只要 inbox 或远端落后还有量
+> 且本轮有进展，就续批——**手动轮同样续**，不再把剩余留给 45s 周期轮；零进展仍转
+> `NoProgress`。回归：`two_phase_prepare_consumes_multiple_pages_in_one_round`、
+> `manual_round_continues_while_remote_pages_remain`、
+> `caught_up_round_does_not_schedule_continuation`、
+> `durable_backlog_reports_known_remote_events`。
 > **两阶段 `/state` 复用（ADR 0033，2026-11-27）**：Prepare 的 state 直接传给
 > `pull_with_state`；Finish ACK 的 state 直接传给 `members_with_state`，两阶段不再各
 > 多读一次 `/state`；仍走回滚/auth_rev/epoch 校验，不跨 client/轮次缓存 state。

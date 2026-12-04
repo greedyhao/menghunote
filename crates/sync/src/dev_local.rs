@@ -776,15 +776,33 @@ impl DevLocal {
     // - `sync_integrate`：integrate（外加授权 head 复核），**不** ack；
     // - `sync_finish`：push tail（若有）→ ack。
 
-    /// 两阶段同步的 **Prepare** 阶段：加密待发送意图 → 推送 → 拉取一页。
+    /// 两阶段同步的 **Prepare** 阶段：加密待发送意图 → 推送 → 连续拉取多页。
     ///
     /// 明确**不**做 `integrate`/`ack`：本阶段只把远端变化落成 durable inbox 并推进
     /// pull 游标，正文/结构 head 一律不动。因此 UI 在网络阶段不需要持闸、可以继续编辑。
+    ///
+    /// 拉取走 [`SyncEngine::pull_all_with_state`]（最多 8 页），复用本阶段已读到的
+    /// `/state`：一轮只拉一页会把大差异切碎成 256 条/轮，用户必须反复点「同步」
+    /// 或等周期轮才能追平（2026-12 现场回归）。
     pub fn sync_prepare<T: RelayTarget + ?Sized>(
         target: &T,
         vault: &Vault,
         identity: &LocalIdentityV1,
         transport: Option<TransportTimeouts>,
+    ) -> Result<PrepareReport, SyncError> {
+        Self::sync_prepare_with_config(target, vault, identity, transport, EngineConfig::default())
+    }
+
+    /// 同 [`Self::sync_prepare`]，但显式指定引擎配置（测试/诊断用）。
+    ///
+    /// 生产路径固定用 [`EngineConfig::default`]；测试用较小的 `page_limit` 覆盖
+    /// "一轮消费多页"的回归，不必真的造 257 条事件。
+    pub fn sync_prepare_with_config<T: RelayTarget + ?Sized>(
+        target: &T,
+        vault: &Vault,
+        identity: &LocalIdentityV1,
+        transport: Option<TransportTimeouts>,
+        config: EngineConfig,
     ) -> Result<PrepareReport, SyncError> {
         let context = target.relay_context(transport)?;
         let cache_before = context.cache_hit_totals();
@@ -820,8 +838,7 @@ impl DevLocal {
             signing_key,
             peer_id: identity.loro_peer_id(),
         };
-        let mut engine = SyncEngine::new(vault, &mut client, engine_identity, root);
-        let config = EngineConfig::default();
+        let mut engine = SyncEngine::with_config(vault, &mut client, engine_identity, root, config);
         let encrypted = engine.encrypt_pending(config.send_batch)?;
         let push = engine.push()?;
         // ADR 0012 两阶段路径的资产上传点：与完整 `sync_once` 同一阶段（正文之后、
@@ -830,7 +847,7 @@ impl DevLocal {
         let mut pull = if catchup.is_some() {
             PullReport::default()
         } else {
-            engine.pull_with_state(state)?
+            engine.pull_all_with_state(state)?
         };
         drop(engine);
         let cache_after = client.cache_hit_totals();

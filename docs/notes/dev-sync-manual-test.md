@@ -566,15 +566,18 @@ stdout 的最终排版由 `main` 打印、人工核对；不对字节级输出�
 
 ### 什么时候会自动同步
 
-1. **进入 Main**：只有 durable `sync_outbox`（pending/encrypted）或 `sync_inbox`
-   （verified 连续前缀）有待办时才排一次（重启恢复）；没有待办就等周期；
+1. **进入 Main**：只有 durable `sync_outbox`（pending/encrypted）、`sync_inbox`
+   （verified 连续前缀）或已知远端落后（`confirmed_highwater > received_seq`，上一轮
+   Prepare 命中页上限）有待办时才排一次（重启恢复）；没有待办就等周期；
 2. **本地编辑**：编辑器拿到 `DurableAck` 后**尾缘 2s**（连续输入只算最后一次）；
    远端 adopt 产生的 ACK **不触发**（不产生本地编辑代数）；
 3. **周期**：45s 一次探测（可配 30–60s）；**窗口失焦**降到 60s；
 4. **重新聚焦**：有 durable 待办时合并一次探测；
 5. **失败重试**：只有明确 retryable（传输/5xx/BUSY/head CAS/超时）才退避重试；
-6. **续批**：一轮 integrate 因批次预算/依赖留下 deferred 时，收尾后按"有进展才继续"
-   再排一批（受 ≥5s 自动启动间隔约束），零进展就暂停这一轮并显示剩余。
+6. **续批**：一轮收尾时 inbox 还有 durable 待应用、或远端已知还有未拉取事件
+   （`confirmed_highwater - received_seq > 0`，Prepare 一轮最多 8 页）时，按"有进展才
+   继续"再排一批（受 ≥5s 自动启动间隔约束），零进展就暂停这一轮并显示剩余。
+   **手动轮同样续批**：点一次「同步」会把这一波已知差异追平，不需要反复点击。
 
 自动请求同一时刻**只有一个**合并 pending；**不抢占**已开始的事务。手动「同步」/
 「发布基线」/设备命令优先：自动轮在跑时点「同步」只提示"已合并"，本轮结束后立即补一次；
