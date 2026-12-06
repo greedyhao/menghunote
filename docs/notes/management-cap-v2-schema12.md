@@ -1,6 +1,6 @@
 # ManagementCapV2 schema 12 与迁移（ADR 0015 S4a2）
 
-> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；原始版本见 `backup/dev-20261122`，旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
+> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
 
 
 > 状态：S4a2 已实现（`crates/relay/src/db/schema.rs`）。**未启用 V2**：本切片只落

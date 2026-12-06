@@ -114,7 +114,7 @@ if ($Configuration -eq "Release" -and -not $NoStrip) {
 
 $javaRoot = Join-Path $androidDir "app\src\main\java"
 $manifest = Join-Path $androidDir "app\src\main\AndroidManifest.xml"
-$unsigned = Join-Path $outDir "menghunote-0.2.0-arm64-v8a.apk"
+$unsigned = Join-Path $outDir "menghunote-0.3.0-arm64-v8a.apk"
 
 Write-Host "[1/6] javac (--release 8) ..."
 # -Xlint:-options silences javac's "--release 8 is obsolete" warnings, which
@@ -147,8 +147,8 @@ $linkArgs = @(
     "--manifest", $manifest,
     "--min-sdk-version", "26",
     "--target-sdk-version", "34",
-    "--version-code", "1",
-    "--version-name", "0.2.0",
+    "--version-code", "2",
+    "--version-name", "0.3.0",
     # Compiled res/ arrives as an overlay package; without this aapt2 rejects
     # values/*.arsc.flat with "does not override an existing resource".
     "--auto-add-overlay"
@@ -192,7 +192,7 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
     throw "sign-apk.ps1 failed with exit code $LASTEXITCODE"
 }
 
-$signed = Join-Path $outDir "menghunote-0.2.0-arm64-v8a-signed.apk"
+$signed = Join-Path $outDir "menghunote-0.3.0-arm64-v8a-signed.apk"
 Write-Host "[6/6] done."
 Write-Host "Signed APK: $signed"
 Write-Host "Install   : adb install -r `"$signed`""

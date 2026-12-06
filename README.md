@@ -105,14 +105,15 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 | [`docs/outdated/`](docs/outdated/README.md) | **已作废 / 被取代**文档的归档，仅用于追溯，不作当前状态依据 |
 | [`scripts/README.md`](scripts/README.md) | 开发期自动化脚本（UI 冒烟等） |
 
-2026-11-22 文档整理时，Phase 1A/1B 期间生成的一次性评审稿与代码快照（约 8.1 MB）已删除，可从 `backup/dev-20261122` 找回。
+2026-11-22 文档整理时，Phase 1A/1B 期间生成的一次性评审稿与代码快照（约 8.1 MB）已删除；正式评审结论已并入对应 ADR。
 
 ## 分支与历史
 
-- **当前版本 `0.2.0`**（2026-11-29）：`Cargo.toml` 的 `[workspace.package] version` 由 `0.1.0` 升为 `0.2.0`，14 个 `menghunote-*` crate 通过 `version.workspace = true` 继承；设置页 About 由 `env!("CARGO_PKG_VERSION")` 自动显示。发布点为 annotated tag **`0.2.0`**；`0.1.0` 仍是指向云端基座 `d52f841` 的 lightweight tag，未移动。**仍非生产放行版本**，请勿用于生产数据。
-- **`main`** 是开发主线：2026-11-22 从零重建为 **30 组主题语义提交**（独立 root）；2026-11-28 以 `origin/main` / tag `0.1.0` 为云端基座，把其后 **161 个提交整理为 29 组语义提交**，最终 **60 个提交**。整理结果已推送，`origin/main` 与本地同步（0 ahead），后续 push 为快进、无需 force。
-- 整理前 303 个提交完整保留在 **`backup/dev-20261122`**；161 个整理前提交保留在 **`backup/main-20261128`**；6 个 annotated tag（`v0.1-slice6` … `v0.5-sync-web`）均未移动。
-- 逐组映射、分支/tag 状态与验证结果见 [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)；2026-11-28 那次的组映射见各新提交 message 与 `backup/main-20261128`。
+- **当前版本 `0.3.0`（2026-12-06，待打 tag）**：`Cargo.toml` 的 `[workspace.package] version` 由 `0.2.0` 升为 `0.3.0`，15 个 `menghunote-*` crate 通过 `version.workspace = true` 继承；设置页 About 由 `env!("CARGO_PKG_VERSION")` 自动显示。annotated tag **`0.3.0` 尚未创建**；`0.2.0` 与指向云端基座 `d52f841` 的 lightweight tag `0.1.0` 均未移动。**仍非生产放行版本**，请勿用于生产数据。
+- **`0.3.0` 主要变化**：新增 Android 平台后端、离线 APK 打包/签名链与平板手写笔验收；完成窄/宽屏侧栏折叠、ribbon、编辑器滚过末尾、画布底栏调色板与远端刷新；升级 `gpui-kit` 至 `0.12.0`；纳入触摸支持、附件面板，以及两阶段 Prepare 一轮拉多页的同步修复。
+- **`main`** 是开发主线：2026-11-22 从零重建为 **30 组主题语义提交**（独立 root）；2026-11-28 以 `origin/main` / tag `0.1.0` 为云端基座，把其后 **161 个提交整理为 29 组语义提交**；2026-12-06 再以 `origin/main` = `b3939c3` 为基线，把其后 **33 个未推送提交整理为 8 组语义提交**。历史整理后 `main` 共 **68 个提交 / ahead origin 8**，`origin/main` 是祖先，后续 push 为快进、无需 force。
+- 6 个早期 annotated tag（`v0.1-slice6` … `v0.5-sync-web`）与 `0.2.0` 均未移动。
+- 逐组映射、tag 状态与验证结果见 [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)；2026-11-28 与 2026-12-06 两次的组映射见各语义提交的 message。
 
 ## 开发约定（摘要）
 

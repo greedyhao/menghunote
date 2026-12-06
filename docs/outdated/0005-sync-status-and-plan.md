@@ -2,14 +2,14 @@
 
 > **已归档（2026-11-22 文档整理）**：本文被判定为「已作废 / 被取代 / 已完成的待办」，移入 `docs/outdated/` 保留追溯，**不作为当前状态依据**。归档说明见 [`docs/outdated/README.md`](README.md)。
 
-> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；原始版本见 `backup/dev-20261122`，旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
+> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
 
 
-> 历史文档：以下 commit 哈希属于 2026-11-16 整理前历史；映射与 backup 分支见 [history-rewrite-20261116](../notes/history-rewrite-20261116.md)。
+> 历史文档：以下 commit 哈希属于 2026-11-16 整理前历史；映射见 [history-rewrite-20261116](../notes/history-rewrite-20261116.md)。
 
 
-> **历史留档**：本文写于 2026-11-12 历史整理前；文中哈希（如 旧基线、旧基线）只在
-> `backup/dev-20261113` 可达，见 [`docs/notes/history-rewrite-20261113.md`](../notes/history-rewrite-20261113.md)。
+> **历史留档**：本文写于 2026-11-12 历史整理前；文中哈希（如 旧基线、旧基线）已不再对应当前主线，
+> 见 [`docs/notes/history-rewrite-20261113.md`](../notes/history-rewrite-20261113.md)。
 
 > 状态：2026-11-12，分支 `dev`，HEAD 旧基线（restart 执行链）；全仓测试在 旧基线 基线绿，之后 sync 新增 restart/repack/bugfix 在途。
 > 关联：[ADR 0006](../adr/0006-sync-v1.md)（§1–§30）、评审 0001（原文已随 2026-11-22 清理，结论见 ADR 0006 §28）、[ADR 0001](../adr/0001-storage-format.md)、[ADR 0003](../adr/0003-module-boundaries.md)。

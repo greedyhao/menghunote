@@ -1,12 +1,12 @@
 # 提交归属说明（并发事故记录）
 
-> 2026-11-22 历史整理：本文是整理前的历史映射/归因账本，表中哈希保留原值以便追溯；最新映射见 `docs/notes/history-rewrite-20261122.md`，整理前历史见 `backup/dev-20261122`。
+> 2026-11-22 历史整理：本文是整理前的历史映射/归因账本，表中哈希保留原值以便追溯；最新映射见 `docs/notes/history-rewrite-20261122.md`。
 
 
-> 历史文档：以下 commit 哈希属于 2026-11-16 整理前历史；映射与 backup 分支见 [history-rewrite-20261116](../notes/history-rewrite-20261116.md)。
+> 历史文档：以下 commit 哈希属于 2026-11-16 整理前历史；映射见 [history-rewrite-20261116](../notes/history-rewrite-20261116.md)。
 
 
-> **历史留档**：本文写于 2026-11-13 历史整理前；表中哈希只在 `backup/dev-20261113` 可达，
+> **历史留档**：本文写于 2026-11-13 历史整理前；表中哈希已不再对应当前主线，
 > 见 [`history-rewrite-20261113.md`](history-rewrite-20261113.md)。
 
 2026-11-12 多路 subagent 在同一工作区并行 `git add/commit`，发生 index 混入，导致部分提交的 message 与实际内容不符。

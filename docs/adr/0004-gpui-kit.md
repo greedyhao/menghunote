@@ -50,7 +50,7 @@
    删除 `gpui-unofficial` 与 `gpui-platform-gpui-unofficial`。
 2. `crates/app/src/main.rs`：`gpui_platform::application()` → `gpui::platform::application()`。
 3. `crates/text`、`crates/editor`、`crates/storage` **一行不改**（无 GPUI 依赖）。
-4. 更新 AGENTS §1 依赖基线；保留旧分支/`backup/main-wip-20261110` 供回退。
+4. 更新 AGENTS §1 依赖基线；需要回退时用发布点 tag。
 
 ## 验收门（全部通过才合并 `dev`）
 

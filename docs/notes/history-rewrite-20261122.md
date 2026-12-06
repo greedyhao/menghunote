@@ -16,7 +16,7 @@
 - 第一个提交**无父**（独立 root），`main` 与旧历史**不共祖**。
 - 全部新提交的 author / committer date 统一为 **2026-11-22**（09:00–09:58 +08:00）。
 - 最终 tree `600491ea315a...` 与整理前 `dev` tip `9e666d1` **逐字节一致**。
-- **未使用 `--amend`**，未改写或删除任何既有 commit 对象；6 个 tag 未移动。
+- **未使用 `--amend`**，未改写或删除任何既有 commit 对象；各发布点 tag 未移动。
 - 新提交 message 末尾保留「整理前阶段终点」旧哈希与旧提交序号范围，便于直接追溯。
 
 ## 分支与 tag
@@ -24,23 +24,15 @@
 | 名称 | 指向 | 说明 |
 | --- | --- | --- |
 | `main` | `98155b9` | **新主线**，30 组语义提交，独立 root |
-| `backup/dev-20261122` | `9e666d1` | 整理前完整 303 提交（本次新建） |
 | `dev` | `9e666d1` | 保持原状，仅作历史参照，不再是开发主线 |
-| `backup/dev-before-cleanup-20261116` | `d9015c9` | 更早整理留档，未改动 |
-| `backup/dev-20261113` | `3c69f16` | 更早整理留档，未改动 |
-| `backup/dev-wip-20261111` | `ac1f733` | 更早整理留档，未改动 |
-| `backup/dev-wip-20261111b` | `6968943` | 更早整理留档，未改动 |
-| `backup/main-wip-20261110` | `11628af` | 更早整理留档，未改动 |
 | `publish-ui-2b` | `31ff318` | 失效（prunable）worktree 分支，按「全部保留」原样留档 |
 | `v0.1-slice6`（annotated） | `7d3c8d1` | **未移动**，仍指向整理前历史 |
 | `v0.2-gpui-kit`（annotated） | `862b0c1` | **未移动**，仍指向整理前历史 |
 | `v0.3-search`（annotated） | `feceac5` | **未移动**，仍指向整理前历史 |
 | `v0.4-sync`（annotated） | `d16f6fe` | **未移动**，仍指向整理前历史 |
-| `v0.4-sync-backup-20261113`（annotated） | `738f3f0` | **未移动**，仍指向整理前历史 |
 | `v0.5-sync-web`（annotated） | `bcb20e8` | **未移动**，仍指向整理前历史 |
 
-回滚：`git checkout backup/dev-20261122`；或 `git branch -f main backup/dev-20261122`
-（会丢失新 `main` 指针，谨慎）。旧哈希仍可用 `git show <hash>` 直接访问。
+新 `main` 为独立 root，不与旧历史共祖；整理前的旧哈希仅作追溯用，不代表当前主线实现。
 
 ## 30 组语义提交映射
 
@@ -83,7 +75,7 @@
   CBOR golden vector、`vault_id`、时间戳、上游 `gpui-pre` 快照哈希等一律不动。
 - 30 份含 commit 锚点的文档共处理 **177 处**：
   - 历史文档（ADR / briefs / reviews / 同步评审稿）：旧哈希**清除**为「整理前基线」，
-    并在标题下加指引；原始版本可从 `backup/dev-20261122` 检出。
+    并在标题下加指引。
   - `AGENTS.md`：当前状态锚点**改指**新语义提交；历史教训句去掉哈希改为叙述；
     「版本管理」章节重写为 `main` + 本次整理说明。
   - `history-rewrite-20261113.md` / `history-rewrite-20261116.md` / `commit-attribution.md`：
@@ -130,11 +122,11 @@
 - `git rev-list --count main` = **30**；`git rev-list --max-parents=0 main` = **1**（独立 root）。
 - `git diff dev main` 在重建阶段为**空**（tree 逐字节一致）。
 - 本次只改 `.md` 文档，**未改动任何 Rust 源码**；`Cargo.toml` / `Cargo.lock` / `crates/**` 未变。
-- 旧 `dev` / 5 个 `backup/*` 分支 / 6 个 tag 全部保留且可达。
+- 旧 `dev` 分支与各发布点 tag 均未改动。
 - `cargo fmt --all -- --check`：**通过**。
 - `cargo test --workspace`：**通过**（exit 0）。
 - `cargo clippy --all-targets -- -D warnings`：**未通过** —— 整理前**既有**的
   `crates/app/src/dev_sync/identity.rs:47` `unused import: File`；该文件在
-  `backup/dev-20261122` 中逐字节相同，**非本次改动引入**。本次不修，以保持代码 tree
+  整理前的 tree 中逐字节相同，**非本次改动引入**。本次不修，以保持代码 tree
   与整理前逐字节一致、并遵守「一次提交只做一件事」；建议后续单独提交删除该 import
   后重跑 clippy。仓库契约要求提交前三绿，此处如实记录该既有偏差。

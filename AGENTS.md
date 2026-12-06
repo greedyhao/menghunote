@@ -1,6 +1,6 @@
 # AGENTS.md — menghunote
 
-> **2026-11-22 历史整理**：开发主线已切到 `main`（从零重建的 30 组语义提交，首个提交日期 2026-11-22）；整理前 303 个提交完整保留在 `backup/dev-20261122`。文档里的旧 commit 锚点已清除或改指新提交，逐条映射见 [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)。
+> **2026-11-22 历史整理**：开发主线已切到 `main`（从零重建的 30 组语义提交，首个提交日期 2026-11-22）。文档里的旧 commit 锚点已清除或改指新提交，逐条映射见 [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)。
 
 
 本文件是 AI agent 在本仓库的行为契约。**优先级高于任何单次对话中的临时指令**。
@@ -250,10 +250,26 @@ GPT 看不到仓库时，简报质量决定决策质量。**必须**包含：
 | 评审中间态、给模型的过程稿与往返记录 | **不进 git** |
 
 - `docs/reviews/` 已于 2026-11-22 取消：`v0.4` 阶段三份安全评审原文删除，结论本就并入 ADR 0006；
-  回溯原文用 `git show 0.1.0:docs/reviews/<file>`（tag `0.1.0` = `origin/main`，整理后仍是主线祖先）
-  或 `backup/dev-20261122`。
+  回溯原文用 `git show 0.1.0:docs/reviews/<file>`（tag `0.1.0` = `origin/main`，整理后仍是主线祖先）。
 - 需要留存历史证据时放 `docs/outdated/` 并在索引登记，**不要新建一级目录**。
 - 不要把整仓源码贴进 `docs/`；评审稿体积必须受控（历史上曾因 8.1 MB 快照被整批清理）。
+
+### 3.2 本地 git 备份不写入文档（2026-12-06 定）
+
+**规则**：本地 git 备份产物只留本机，**任何入库文档与 commit message 都不得描述**。
+回退 / 对照一律用会随仓库分发的发布点 tag（§3）；历史整理只记随仓库分发的 git 事实。
+
+- **禁止写入**：备份分支名与清单、备份 tag 名、`git checkout backup/*` / `git branch -f … backup/*`
+  一类回滚命令，以及「原始版本见 / 可从备份检出 / 经备份分支可达 / 需要 diff 时用备份分支」等查证指引；
+  旧哈希只标注「已不再对应当前主线」「仅作追溯用」，不给依赖本地备份的查证路径。
+- **只留本地**：放 `/.workbuddy/memory/`（`/.workbuddy/` 已被 `.gitignore` 排除）或
+  `/.review-tmp/`（临时，用完即删）；不入库、不进 commit message。
+- **仍可写入**：整理次数 / 组数 / 提交数、基线哈希、`origin/main` 关系、tag 未移动，
+  以及 ADR / 账本里的旧→新映射（不含备份产物名）。
+- **边界**：本节只管本地 git 备份。产品语义的 Backup 页 / `BackupRequired` / SQLite backup API /
+  恢复码与运维备份属于功能与 ADR 内容，照常描述，不受本节约束。
+- 改完文档自查：`git grep -n -E 'backup/(dev|main|wip|before)|backup 分支|备份分支|sync-backup' -- '*.md' ':(exclude)AGENTS.md'`；
+  有输出即违反本节，无输出时 `git grep` 退出码为 1（正常）。排除 `AGENTS.md` 是因为本节自身要引用这些模式。
 
 ---
 
@@ -401,7 +417,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 同一 durable E1 跨两轮 e2e 与三条 e2e 去脚本化。
 > 本机（Linux）基线：`cargo test --workspace --exclude menghunote-app` = **1006 passed**；sync = **417 passed**。
 > **`v0.4-sync` 已由 GPT 复审 APPROVE 并打 annotated tag**（无必修项；非生产，仅 localhost 开发验收）；
-> tag **未移动**，仍指向整理前历史，经 `backup/dev-20261122` 可达；旧锚点映射见 `docs/notes/history-rewrite-20261122.md`。
+> tag **未移动**，仍指向整理前历史；旧锚点映射见 `docs/notes/history-rewrite-20261122.md`。
 > **Windows 实机已由用户于 2026-11-13 实测通过**（产品代码与 `v0.4-sync` tag 树一致；命令/计数未逐条留档，复跑命令见 0007 §5）。
 > v0.4 **只支持修复后新建的 vault/身份**，旧开发 vault 失效（旧签名 checkpoint 无法仅靠本地版本拒绝隔离）。
 > 后置：`task-123`（**已完成**，见 2026-11-18/19 条目）、`task-124`（metadata 事件认证对账/续读）。
@@ -441,7 +457,7 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > **Stage A Windows 真机验收通过（2026-11-27）**：设备改名（Join 设备只能改自己、
 > 另一台可见）、附件链接保存与加固、15–20 MiB 保存 UI 响应均由用户 Windows 真机确认；
 > 这 4 项 `wip:` 改动在 2026-11-28 历史整理中并入 第 19 组 `578e74f`（设备名）与 第 21 组 `cab0902`（附件保存）；
-> 原始提交完整保留在 `backup/main-20261128`，验收事实不变，见
+> 验收事实不变，见
 > [`docs/notes/stage-a-acceptance-20261127.md`](docs/notes/stage-a-acceptance-20261127.md)。
 > **侧栏右键菜单/文件夹递归删除（2026-11-27）**：底部动作行避让、目录菜单 4 项、
 > 递归软删除整棵子树、恢复祖先链已在 第 23 组 `88a74ea` 实现；用户确认侧栏测试正常，
@@ -497,8 +513,8 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > **361**；新增 `headless_import`（10：粘贴 PNG/同图去重/多文件单事务+撤销重做/失败整批
 > 回滚/文本与强制文本/IME/对账幂等/拖放/SVG/持闸）、`attachment` 单测 6、
 > `editor::clipboard` 单测 6、`replace_asset_refs` 单测 4。
-> 历史整理：整理前 97 个提交完整保留在 `backup/dev-before-cleanup-20261116`；
-> `v0.4-sync` tag 未移动；`v0.5-sync-web` 打在整理前 12 组 tip（经 `backup/dev-20261122` 可达）。
+> 历史整理（2026-11-16）：97 个提交整理为 12 组语义提交；
+> `v0.4-sync` tag 未移动；`v0.5-sync-web` 打在整理前 12 组 tip。
 > **同步 UI 收口（2026-11-16，整理后归入 `72358b9` + 后续微调）**：主界面不常驻 DevSyncPanel；
 > 侧栏动作行（＋笔记/＋文件夹/导出）移到列表上方；唯一的「⚙ 设置」在侧栏底部，
 > 打开 AppRoot 设置页（relay/实例/安全指纹 + 可展开的同步面板）；底栏只保留紧凑同步状态
@@ -746,25 +762,26 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   按主题合并为 **30 组语义提交**；首个提交日期 **2026-11-22**，是独立 root，不与旧历史共祖；
   最终 tree 与整理前 tip `9e666d1` **逐字节一致**）。逐条映射与验证见
   [`docs/notes/history-rewrite-20261122.md`](docs/notes/history-rewrite-20261122.md)。
-  整理前完整历史保留在 **`backup/dev-20261122`**（303 提交，tip `9e666d1`）；
   旧 `dev` 分支保持原状，仅作历史参照，**不再作为开发主线**。
-  更早的历史整理留档：`backup/dev-before-cleanup-20261116`（97 提交）、
-  `backup/dev-20261113`（185 提交）、`backup/main-wip-20261110` / `backup/dev-wip-20261111` /
-  `backup/dev-wip-20261111b`（更早 wip 阶段）。
   6 个 annotated tag（`v0.1-slice6` / `v0.2-gpui-kit` / `v0.3-search` / `v0.4-sync` /
-  `v0.4-sync-backup-20261113` / `v0.5-sync-web`）**均未移动**，仍指向整理前历史，
-  经 backup 分支可达；tag 只打"已被真人验过"的状态。
+  `v0.5-sync-web` 等）**均未移动**，仍指向整理前历史；
+  tag 只打"已被真人验过"的状态。
   文档里的旧 commit 锚点已**清除**（历史文档）或**改指新语义提交**（当前状态）；
   `docs/notes/history-rewrite-20261113.md` / `history-rewrite-20261116.md` /
   `commit-attribution.md` 三份历史账本保留原哈希以便追溯。
   **2026-11-28 第二次整理（保留云端基座）**：以 `origin/main` / tag `0.1.0`（`d52f841`）为基线，
   把其后 **161 个未推送提交按主题合并为 29 组语义提交**；`main` 共 **60 个提交**，
-  `origin/main` 是祖先、push 为快进。整理前 192 提交完整保留在 **`backup/main-20261128`**；
-  云端之后 29 个提交的 message 与 tree 均不含整理前旧哈希，文档锚点已改指这些语义组。
+  `origin/main` 是祖先、push 为快进；云端之后 29 个提交的 message 与 tree 均不含整理前旧哈希，
+  文档锚点已改指这些语义组。
   整理结果已推送，`origin/main` 与本地同步。
-  **当前版本 `0.2.0`（2026-11-29）**：`Cargo.toml` `[workspace.package] version` 由 `0.1.0` 升为 `0.2.0`，
-  14 个 `menghunote-*` crate 通过 `version.workspace = true` 继承，设置页 About 由
-  `env!("CARGO_PKG_VERSION")` 读取；发布点为 annotated tag **`0.2.0`**。仍非生产放行版本。
+  **2026-12-06 第三次整理（未推送段）**：以 `origin/main` = `b3939c3` 为基线，把其后
+  **33 个未推送提交按主题合并为 8 组语义提交**；历史整理后 `main` = `b926db8`，共 **68 个提交 /
+  ahead origin 8**，`origin/main` 仍是祖先、push 快进无需 force；最终 tree 与整理前逐字节一致，
+  tag 未移动。
+  **当前版本 `0.3.0`（2026-12-06，待打 tag）**：`Cargo.toml` `[workspace.package] version` 由
+  `0.2.0` 升为 `0.3.0`，15 个 `menghunote-*` crate 通过 `version.workspace = true` 继承，
+  设置页 About 由 `env!("CARGO_PKG_VERSION")` 读取；Android `versionName` 同步为 `0.3.0`、
+  `versionCode` 为 `2`。annotated tag **`0.3.0` 尚未创建**，`0.2.0` 未移动。仍非生产放行版本。
   `target/`（体积很大，本机已超 100G）与本地 vault 不入库；**Lead review 一律看 `git diff`**，提交前必须三绿。
 - 已落盘：[`AGENTS.md`](AGENTS.md)、[`docs/outdated/0000-kickoff.md`](docs/outdated/0000-kickoff.md)、
   [`0001-storage-format.md`](docs/outdated/0001-storage-format.md)（**已作废**）、

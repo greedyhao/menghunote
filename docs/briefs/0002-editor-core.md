@@ -1,6 +1,6 @@
 # 决策简报 0002 — 编辑器内核（Typora 式所见即所得）
 
-> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；原始版本见 `backup/dev-20261122`，旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
+> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
 
 
 > 状态：**待 GPT 决策**（`bluetrum/gpt-6.1-sol`, `reasoning_effort: "max"`）

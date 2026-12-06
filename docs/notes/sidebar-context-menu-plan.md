@@ -357,5 +357,5 @@ T1、T2 可以并行但要**协调 `shell.rs`**（不同函数区，冲突概率
 - 用户确认侧栏测试正常；按用户要求，本轮不以 Windows 真机作为该侧栏切片的门禁。
 - `headless_sidebar_interactions` **13/13**、`headless_sidebar_multiselect` **10/10**、
   `headless_trash` / `headless_ui` 相关用例全绿；fmt/clippy 干净。
-- 该 `wip:` 改动已在 2026-11-28 历史整理中并入 第 23 组 `88a74ea`；原始提交完整保留在 `backup/main-20261128`，本记录作为验收事实。
+- 该 `wip:` 改动已在 2026-11-28 历史整理中并入 第 23 组 `88a74ea`；本记录作为验收事实。
 - 明确仍在的范围外：目录行进回收站 / 目录级彻底删除、结构删除 undo、Windows 像素/DPI 观感。

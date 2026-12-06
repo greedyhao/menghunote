@@ -2,20 +2,20 @@
 
 > **已归档（2026-11-22 文档整理）**：本文被判定为「已作废 / 被取代 / 已完成的待办」，移入 `docs/outdated/` 保留追溯，**不作为当前状态依据**。归档说明见 [`docs/outdated/README.md`](README.md)。
 
-> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；原始版本见 `backup/dev-20261122`，旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
+> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
 
 
-> 历史文档：以下 commit 哈希属于 2026-11-16 整理前历史；映射与 backup 分支见 [history-rewrite-20261116](../notes/history-rewrite-20261116.md)。
+> 历史文档：以下 commit 哈希属于 2026-11-16 整理前历史；映射见 [history-rewrite-20261116](../notes/history-rewrite-20261116.md)。
 
 
 > 状态：**v0.4-sync 已由 GPT 复审 APPROVE，并打 annotated tag**（非生产，仅 localhost 开发验收）。
 > 复审锚点：整理前的旧基线（等价于当时整理后的提交；APPROVE，无必修项）。
-> **tag 前移（2026-11-13）**：`v0.4-sync` 现指整理前的锚点（含 e2e 去脚本化 / 8 条 headless UI 测试 / 文档）；
-> 旧锚点保存在 `v0.4-sync-backup-20261113`（→ 旧基线）。产品 `crates/*/src` 逻辑与 旧基线 一致（新增仅 `debug_selector`）。
+> **tag 前移（2026-11-13）**：`v0.4-sync` 现指整理前的锚点（含 e2e 去脚本化 / 8 条 headless UI 测试 / 文档）。
+> 产品 `crates/*/src` 逻辑与 旧基线 一致（新增仅 `debug_selector`）。
 > **Windows 实机已验证**：用户于 2026-11-13 用 旧基线 源码包（`menghunote-v0.4-sync-整理前基线.zip`）实测通过；
 > 该包与 tag 的 `crates/*/src`、`Cargo.toml/lock` **完全一致**，差异仅为 e2e 驱动/文档/脚本（命令细节未逐条留档）。
-> **历史整理（2026-11-13）**：`dev` 已重建为 12 个语义提交（tree 与整理前的旧基线（backup tip）一致）；
-> 文中旧哈希（含 旧基线）只在 `backup/dev-20261113` 可达，见 [`docs/notes/history-rewrite-20261113.md`](../notes/history-rewrite-20261113.md)。
+> **历史整理（2026-11-13）**：`dev` 已重建为 12 个语义提交（tree 与整理前一致，未改写原有 commit 对象）；
+> 文中旧哈希（含 旧基线）已不再对应当前主线，见 [`docs/notes/history-rewrite-20261113.md`](../notes/history-rewrite-20261113.md)。
 > 代码 HEAD：旧基线（整理后；整理前的旧基线）。本机（Linux）基线：
 > `cargo test --workspace --exclude menghunote-app` = **1006 passed / 0 failed**；
 > `cargo test -p menghunote-sync --all-targets` = **417 passed / 0 failed**；

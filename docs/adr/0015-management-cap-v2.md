@@ -1,6 +1,6 @@
 # ADR 0015 — ManagementCapV2：设备管理能力的 wire/控制链契约
 
-> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；原始版本见 `backup/dev-20261122`，旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
+> 2026-11-22 历史整理：本文是整理前的历史文档，文中旧 commit 锚点已清除（原哈希不再对应新 `main`）；旧→新映射见 `docs/notes/history-rewrite-20261122.md`。
 
 
 > 状态：**已决**（2026-11-14，GPT 决策；S4a–S4c 实施）。
