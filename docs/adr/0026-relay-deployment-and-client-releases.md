@@ -3,7 +3,7 @@
 - 状态：已接受（2026-11-20）
 - 相关：[ADR 0013](0013-production-relay-pinning.md)、[ADR 0018](0018-embedded-web-admin.md)、[ADR 0014](0014-multi-vault-invites-management.md)
 - 操作指南：[Windows 下编译与部署 Linux ARM64 Relay](../guides/relay-build-deploy.md)
-- 部署地址：`https://zh-menghu-relay.odn.cc`
+- 部署地址：`https://<relay-host>`（2026-12 起文档脱敏；真实域名见运维私档）
 
 ## 背景
 

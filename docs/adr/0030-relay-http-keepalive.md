@@ -6,7 +6,7 @@
 
 ## 背景
 
-现场日志（`zh-menghu-relay.odn.cc`，大差异同步）显示：每轮同步先做 3 次认证请求，
+现场日志（`<relay-host>`，大差异同步）显示：每轮同步先做 3 次认证请求，
 然后 `/state`、`/log`、`/control`、每个对象分片各发一次请求；**每个请求都新建
 TCP+TLS 连接**（传输层固定 `Connection: close` + `read_to_end`）。一页 256 个事件、
 每个事件至少 1 次分片 + 1 次 `/state` + 1 次 `/control` 时，一轮会产生数百次握手。

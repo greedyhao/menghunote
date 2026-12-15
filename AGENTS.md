@@ -613,12 +613,15 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
 > 两阶段 SyncOnce 的 Finish 直接下发 `DevicesListed`，宿主不再补发 `ListDevices`；
 > 若成员刷新失败（`members=None`），宿主必须回退 `ListDevices`（`devices_refreshed`）。
 > **真实 TLS 验收（2026-11-27）**：用户提供的一次性 v2 创建票据已在
-> `https://zh-menghu-relay.odn.cc` 走通 create → publish → invite → join → 双向同步；
+> `https://<relay-host>`（地址已脱敏，真实域名见运维私档）走通 create → publish → invite → join → 双向同步；
 > Linux 客户端 + 系统信任根，真实 TLS 下 keep-alive/UPDATE 预取可用。Windows 侧本日
-> 真机确认；25s 代理空闲、401/403、4 worker 握手计数仍待 U5/U8。
+> 真机确认；25s 代理空闲、401/403、4 worker 握手计数当时仍待 U5/U8（2026-12-15 已在
+> Linux 真实 TLS 补验 25s 空闲、403/吊销重认证、轮换 apply、650s soak 与 worker 握手；
+> 401 由 `http_relay.rs` 单元测试覆盖，见下方「Linux P0 同步矩阵」）。
 > 结果见 [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)。
-> 当前持久实例：vault `49e23f25c552fd657429b1172232b2fc`，A/B 在
-> `target/tmp/real-tls-manual-49e23f25/`，A 恢复码 0600 保留；夹具接口见
+> 当前持久实例：vault `576939cb0e81bc4c170f4528eb914297`，A/B 在
+> `.acceptance/real-tls-576939cb0e81bc4c170f4528eb914297/`（仓库内、已 `.gitignore`；
+> 旧 `49e23f25` 的 `target/tmp` 实例已被清理），A 恢复码 0600 保留；夹具接口见
 > [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)。
 > 真实 TLS worker 池实测：24 条 UPDATE → `update_prefetch=24`、整轮只新增 **5 次**
 > TLS 握手（主路径 + 4 worker），7.00s；`tls_handshake_count()` 为只读诊断。
@@ -775,13 +778,16 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   文档锚点已改指这些语义组。
   整理结果已推送，`origin/main` 与本地同步。
   **2026-12-06 第三次整理（未推送段）**：以 `origin/main` = `b3939c3` 为基线，把其后
-  **33 个未推送提交按主题合并为 8 组语义提交**；历史整理后 `main` = `b926db8`，共 **68 个提交 /
+  **33 个未推送提交按主题合并为 8 组语义提交**；历史整理后 `main` = `b926db8`，共 **71 个提交 /
   ahead origin 8**，`origin/main` 仍是祖先、push 快进无需 force；最终 tree 与整理前逐字节一致，
   tag 未移动。
-  **当前版本 `0.3.0`（2026-12-06，待打 tag）**：`Cargo.toml` `[workspace.package] version` 由
+  **当前版本 `0.3.0`（2026-12-06，lightweight tag `0.3.0` = `a60410a` 已随 `origin/main` 推送）**：`Cargo.toml` `[workspace.package] version` 由
   `0.2.0` 升为 `0.3.0`，15 个 `menghunote-*` crate 通过 `version.workspace = true` 继承，
   设置页 About 由 `env!("CARGO_PKG_VERSION")` 读取；Android `versionName` 同步为 `0.3.0`、
-  `versionCode` 为 `2`。annotated tag **`0.3.0` 尚未创建**，`0.2.0` 未移动。仍非生产放行版本。
+  `versionCode` 为 `2`。`0.2.0` 未移动。仍非生产放行版本。
+  **2026-12-20 第四次整理（未推送段）**：以 `origin/main` = tag `0.3.0`（`a60410a`）为基线，
+  将其后本地提交整理为 **5 组语义提交**（合并 0.13.0 中间升级、关于页版本硬编码修正与文档清理）；
+  当前 `main` 共 **77 个提交 / ahead origin 5**，`origin/main` 仍是祖先、push 快进无需 force。
   `target/`（体积很大，本机已超 100G）与本地 vault 不入库；**Lead review 一律看 `git diff`**，提交前必须三绿。
 - 已落盘：[`AGENTS.md`](AGENTS.md)、[`docs/outdated/0000-kickoff.md`](docs/outdated/0000-kickoff.md)、
   [`0001-storage-format.md`](docs/outdated/0001-storage-format.md)（**已作废**）、
@@ -1879,3 +1885,17 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   **Windows 真机 UI smoke（IME/DPI/窗口/画布点哪画哪/工具栏观感）仍需用户验收**；
   Android 目标（`gpui-pre-wgpu` 0.3.15）本机无法交叉编译，静态核对 `WgpuSurfaceConfig` /
   `WgpuContext::new` 签名未变，仍需在 Android 构建机复验。
+
+- **Linux P0 同步矩阵（2026-12-15）**：在真实 TLS relay（系统信任根）上补齐 SYNC-02：
+  吊销后 `REVOKED` 显式失败 + 存活设备 403 清缓存重认证、密钥轮换到 epoch 2 后
+  apply 继续同步、25s keep-alive 空闲淘汰、`MN_REAL_SOAK_SECS=650` 连续 **176 轮**
+  soak；另在本地 TLS harness（`dev-relay`）新增 `DevRelay::restart()` 与
+  `crates/sync/tests/relay_restart.rs`，验证 relay 重启/断连后带共享连接池与缓存继续
+  双向同步（harness 验签放行，仅证明连接/重连语义）。401 清缓存重认证仍由
+  `http_relay.rs` 单元测试覆盖（真实 relay 上 `auth_rev` 前进触发 403 `REVOKED`，
+  同一重试路径）。持久实例改放仓库 `.acceptance/real-tls-576939cb0e81bc4c170f4528eb914297`
+  （已 `.gitignore`，含密钥材料不入库；不再放 `target/` 避免被清理），当前 epoch 2
+  并含一台已吊销的临时设备 C；本轮三条既有真实 TLS 用例亦重跑通过。剩余 Windows 专属：
+  DPAPI、Windows 系统证书存储、真机 UI。详见
+  [`docs/notes/real-tls-acceptance-20261127.md`](docs/notes/real-tls-acceptance-20261127.md)
+  末尾「2026-12-15 Linux P0 同步矩阵」。
