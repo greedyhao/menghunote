@@ -77,6 +77,10 @@ pub struct DevRelay {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<JoinHandle<()>>,
     dir: PathBuf,
+    /// 监听地址；`restart` 在同一端口重启。
+    addr: SocketAddr,
+    /// TLS 服务端配置（`restart` 复用同一证书）；明文监听为 `None`。
+    tls_server: Option<Arc<ServerConfig>>,
     /// TLS 监听时给测试客户端的自签 CA（DER）；明文监听为 `None`。
     tls_ca_der: Option<Vec<u8>>,
 }
@@ -132,90 +136,15 @@ impl DevRelay {
         let tls_server = tls_material
             .as_ref()
             .map(|material| material.server.clone());
-        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let server_state = state.clone();
-        let server = std::thread::Builder::new()
-            .name("e2e-inprocess-relay".to_owned())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = addr_tx.send(Err(format!("tokio runtime: {error}")));
-                        return;
-                    }
-                };
-                runtime.block_on(async move {
-                    // 只绑 loopback：放行验签的 relay 不得暴露到网络（生产另走 TLS 门禁）。
-                    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-                        Ok(listener) => listener,
-                        Err(error) => {
-                            let _ = addr_tx.send(Err(format!("bind 127.0.0.1:0: {error}")));
-                            return;
-                        }
-                    };
-                    let addr = match listener.local_addr() {
-                        Ok(addr) => addr,
-                        Err(error) => {
-                            let _ = addr_tx.send(Err(format!("local_addr: {error}")));
-                            return;
-                        }
-                    };
-                    let _ = addr_tx.send(Ok(addr));
-                    // 只打 method/path/status（不打印 query/header/body：可能含密文/秘密）。
-                    // 默认关闭：`E2E_RELAY_REQ_LOG=1` 时打开，便于定位某个 4xx/5xx 的出站请求。
-                    let app = relay::api::router(server_state);
-                    let app = if std::env::var_os("E2E_RELAY_REQ_LOG").is_some() {
-                        app.layer(middleware::from_fn(log_requests))
-                    } else {
-                        app
-                    };
-                    match tls_server {
-                        Some(config) => {
-                            let listener = TlsListener {
-                                inner: listener,
-                                acceptor: TlsAcceptor::from(config),
-                            };
-                            let served =
-                                axum::serve(listener, app).with_graceful_shutdown(async move {
-                                    let _ = shutdown_rx.await;
-                                });
-                            if let Err(error) = served.await {
-                                eprintln!("[dev-relay] tls server error: {error}");
-                            }
-                        }
-                        None => {
-                            // ADR 0017 S5a：管理端点按对端地址判定 loopback；明文 harness
-                            // 必须注入 ConnectInfo。TLS 分支的自定义 Listener 暂不注入
-                            // （远程 admin 后置；TLS e2e 不覆盖管理端点）。
-                            let served = axum::serve(
-                                listener,
-                                app.into_make_service_with_connect_info::<SocketAddr>(),
-                            )
-                            .with_graceful_shutdown(async move {
-                                let _ = shutdown_rx.await;
-                            });
-                            if let Err(error) = served.await {
-                                eprintln!("[dev-relay] server error: {error}");
-                            }
-                        }
-                    }
-                });
-            })?;
-        let addr = match addr_rx.recv() {
-            Ok(Ok(addr)) => addr,
-            Ok(Err(message)) => {
-                let _ = server.join();
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(message.into());
-            }
+        let (addr, shutdown_tx, server) = match spawn_serving(
+            state.clone(),
+            tls_server.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        ) {
+            Ok(started) => started,
             Err(error) => {
-                let _ = server.join();
                 let _ = std::fs::remove_dir_all(&dir);
-                return Err(format!("relay 线程未回报监听地址：{error}").into());
+                return Err(error);
             }
         };
         // TLS 的证书 SAN 是 `localhost`（IP SAN 也可，但 URL 固定用主机名以免与
@@ -240,8 +169,31 @@ impl DevRelay {
             shutdown: Some(shutdown_tx),
             server: Some(server),
             dir,
+            addr,
+            tls_server,
             tls_ca_der: tls_material.map(|material| material.ca_der),
         })
+    }
+
+    /// 停止并立即在同一端口、同一 DB / instance / TLS 证书上重启监听。
+    ///
+    /// 只用于测试：模拟真实 relay 进程重启（旧连接被切断、DB 中的 token/控制链/游标
+    /// 仍保留），验证客户端重连后能继续同步。
+    pub fn restart(&mut self) -> AnyResult<()> {
+        let state = self.state.clone().ok_or("relay 已停止")?;
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        let (addr, shutdown, server) = spawn_serving(state, self.tls_server.clone(), self.addr)?;
+        if addr != self.addr {
+            return Err(format!("重启后监听地址变化：{} → {addr}", self.addr).into());
+        }
+        self.shutdown = Some(shutdown);
+        self.server = Some(server);
+        Ok(())
     }
 
     /// 客户端使用的基础 URL（TLS 监听为 `https://localhost:<port>`）。
@@ -368,6 +320,100 @@ impl Drop for DevRelay {
         // 临时目录只含本 harness 的 SQLite（无私钥/身份），best-effort 清理。
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// 在后台线程里启动 axum 监听（明文或 TLS），返回实际监听地址与停机/等待句柄。
+///
+/// 默认绑定 `127.0.0.1:0`；`start_inner` 与 `restart` 共用，保证重启时状态不换。
+fn spawn_serving(
+    server_state: Arc<relay::api::AppState>,
+    tls_server: Option<Arc<ServerConfig>>,
+    bind: SocketAddr,
+) -> AnyResult<(SocketAddr, tokio::sync::oneshot::Sender<()>, JoinHandle<()>)> {
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = std::thread::Builder::new()
+        .name("e2e-inprocess-relay".to_owned())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = addr_tx.send(Err(format!("tokio runtime: {error}")));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                // 只绑 loopback：放行验签的 relay 不得暴露到网络（生产另走 TLS 门禁）。
+                let listener = match tokio::net::TcpListener::bind(bind).await {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        let _ = addr_tx.send(Err(format!("bind {bind}: {error}")));
+                        return;
+                    }
+                };
+                let addr = match listener.local_addr() {
+                    Ok(addr) => addr,
+                    Err(error) => {
+                        let _ = addr_tx.send(Err(format!("local_addr: {error}")));
+                        return;
+                    }
+                };
+                let _ = addr_tx.send(Ok(addr));
+                // 只打 method/path/status（不打印 query/header/body：可能含密文/秘密）。
+                // 默认关闭：`E2E_RELAY_REQ_LOG=1` 时打开，便于定位某个 4xx/5xx 的出站请求。
+                let app = relay::api::router(server_state);
+                let app = if std::env::var_os("E2E_RELAY_REQ_LOG").is_some() {
+                    app.layer(middleware::from_fn(log_requests))
+                } else {
+                    app
+                };
+                match tls_server {
+                    Some(config) => {
+                        let listener = TlsListener {
+                            inner: listener,
+                            acceptor: TlsAcceptor::from(config),
+                        };
+                        let served =
+                            axum::serve(listener, app).with_graceful_shutdown(async move {
+                                let _ = shutdown_rx.await;
+                            });
+                        if let Err(error) = served.await {
+                            eprintln!("[dev-relay] tls server error: {error}");
+                        }
+                    }
+                    None => {
+                        // ADR 0017 S5a：管理端点按对端地址判定 loopback；明文 harness
+                        // 必须注入 ConnectInfo。TLS 分支的自定义 Listener 暂不注入
+                        // （远程 admin 后置；TLS e2e 不覆盖管理端点）。
+                        let served = axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        });
+                        if let Err(error) = served.await {
+                            eprintln!("[dev-relay] server error: {error}");
+                        }
+                    }
+                }
+            });
+        })?;
+    let addr = match addr_rx.recv() {
+        Ok(Ok(addr)) => addr,
+        Ok(Err(message)) => {
+            let _ = server.join();
+            return Err(message.into());
+        }
+        Err(error) => {
+            let _ = server.join();
+            return Err(format!("relay 线程未回报监听地址：{error}").into());
+        }
+    };
+    Ok((addr, shutdown_tx, server))
 }
 
 /// 进程内 TLS relay 的证书材料（自签 CA + `localhost` 叶子证书 + rustls 服务器配置）。

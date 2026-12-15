@@ -28,5 +28,9 @@ desktop.ini
 # 一次性评审材料（喂模型的代码快照/分片/索引），用完即删，不入库
 /.review-tmp/
 
+# 真实 TLS 同步验收的持久实例（本地 vault / 受保护身份 / 恢复码）。
+# 含密钥材料，绝不入库；也不要放在 target/ 下（清理 target 会被误删）。
+/.acceptance/
+
 # Android 宿主包构建产物（ADR 0036 P0）：未签名/对齐/签名 APK、dex、class
 /android/build/
