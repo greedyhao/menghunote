@@ -2,6 +2,30 @@
 
 这些脚本**不入产品**，只服务于"每次改完 UI 立刻真机跑一遍"（AGENTS.md §1）。
 
+## gen-guide.ps1 / gen-guide.sh —— 用户手册生成
+
+```powershell
+# 生成（先跑契约测试，再写 docs/guides/）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gen-guide.ps1
+
+# CI：只校验文档是否最新（过期退出码 1）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gen-guide.ps1 -Check
+
+# 同时导出 2x PNG（贴 Word/PPT 用）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gen-guide.ps1 -Png
+```
+
+```bash
+# Linux/macOS 等价入口
+scripts/gen-guide.sh --check
+scripts/gen-guide.sh --png
+```
+
+流程：`cargo test -p menghunote-app --test guide_contract`（界面改了但手册没跟上 → 红）
+→ `cargo run -p menghunote-guide`。生成器原理与"为什么不是真截图"见
+[`docs/notes/guide-pipeline.md`](../docs/notes/guide-pipeline.md)。
+**不要手改** `docs/guides/user-manual.md` 与 `docs/guides/images/*.svg`。
+
 ## ui_smoke.ps1 —— UI 冒烟（真实鼠标 + 首帧就绪轮询）
 
 ```powershell

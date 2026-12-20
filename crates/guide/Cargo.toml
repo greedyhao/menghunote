@@ -1,0 +1,30 @@
+[package]
+name = "menghunote-guide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# 开发期文档工具：只在生成用户手册时构建，不发布、不进产品二进制。
+publish = false
+
+[lib]
+name = "menghunote_guide"
+path = "src/lib.rs"
+
+[[bin]]
+name = "menghunote-guide"
+path = "src/main.rs"
+
+[dependencies]
+# 界面文案不写死在手册里：直接复用应用自己的 i18n catalog，
+# 这样改文案后重新生成即可同步，不会出现"手册写「＋笔记」、界面改成「新建笔记」"。
+menghunote-i18n = { path = "../i18n" }
+
+# 可选：把 SVG 再光栅化成 PNG（--png），方便贴到 Word/PPT。
+# 只锁已经在 Cargo.lock 里的版本（crates/excalidraw 用的同一组），不引入新包。
+resvg = { version = "0.45.1", optional = true }
+usvg = { version = "0.45.1", optional = true }
+tiny-skia = { version = "0.11.4", optional = true }
+
+[features]
+default = []
+png = ["dep:resvg", "dep:usvg", "dep:tiny-skia"]

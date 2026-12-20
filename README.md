@@ -25,7 +25,7 @@
 | 层 | 选型 |
 | --- | --- |
 | UI | **`gpui-kit =1.0.0`**（门面：官方 `gpui 0.3.0` + `gpui-base` + `gpui-component`），平台入口 `gpui::platform::application()`；精确 pin，升级必须整套对齐（见 ADR 0004） |
-| 语言 / 构建 | Rust edition 2021，Cargo workspace（15 个 crate） |
+| 语言 / 构建 | Rust edition 2021，Cargo workspace（16 个 crate） |
 | 存储 | SQLite 单库 WAL（`rusqlite` bundled）+ Loro 分区 CRDT；本地明文，Markdown 单向导出 |
 | 检索 | Tantivy 0.27 + cang-jie `ForSearch`（索引可丢弃、可从 SQL 重建） |
 | Markdown | `pulldown-cmark` 语义扫描、syntect 只读语法高亮、merman Mermaid 渲染 |
@@ -87,6 +87,7 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 | `crates/sync` | 同步引擎、密钥与设备身份、加密中继客户端 |
 | `crates/relay` | 自建密文中继（生产二进制 + admin CLI） |
 | `crates/dev-relay` | 仅测试用的进程内 relay harness（`publish = false`） |
+| `crates/guide` | 开发期文档工具：生成用户手册与 SVG 界面图（`publish = false`，不进产品二进制） |
 | `crates/i18n` / `crates/plugin-api` | 纯基础设施：本地化 catalog / 插件 manifest 契约 |
 | `crates/excalidraw` | vendor 的 Excalidraw 视图（MIT） |
 
@@ -100,7 +101,8 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 | [`docs/adr/`](docs/adr/) | 34 篇架构决策记录（「为什么这样做」），不作为操作手册 |
 | [`docs/notes/`](docs/notes/) | 阶段性研发记录、功能说明、历史整理账本 |
 | [`docs/notes/backlog-20261128.md`](docs/notes/backlog-20261128.md) | 2026-11-28 项目盘点与待开发需求分级 |
-| [`docs/guides/`](docs/guides/README.md) | 面向开发者/部署者的可操作指南（构建、部署、配置） |
+| [`docs/guides/`](docs/guides/README.md) | 可操作指南：用户手册（[`user-manual.md`](docs/guides/user-manual.md)，界面图由 `cargo run -p menghunote-guide` 生成）与部署指南 |
+| [`docs/notes/guide-pipeline.md`](docs/notes/guide-pipeline.md) | 用户手册生成流水线：为什么不用 headless 截图、怎么重生成、界面改了怎么办 |
 | 评审结论 | 不单独设目录，直接并入对应 [ADR 0006](docs/adr/0006-sync-v1.md) §28/§31/§35；一次性评审材料不入库，见 `AGENTS.md` §3.1 |
 | [`docs/outdated/`](docs/outdated/README.md) | **已作废 / 被取代**文档的归档，仅用于追溯，不作当前状态依据 |
 | [`scripts/README.md`](scripts/README.md) | 开发期自动化脚本（UI 冒烟等） |
@@ -109,7 +111,7 @@ UI 改动另需按 [`scripts/README.md`](scripts/README.md) 跑 `ui_smoke.ps1` �
 
 ## 分支与历史
 
-- **当前版本 `0.3.0`（2026-12-06，lightweight tag `0.3.0` = `a60410a` 已随 `origin/main` 推送）**：`Cargo.toml` 的 `[workspace.package] version` 由 `0.2.0` 升为 `0.3.0`，15 个 `menghunote-*` crate 通过 `version.workspace = true` 继承；设置页 About 由 `env!("CARGO_PKG_VERSION")` 自动显示。`0.2.0` 与指向云端基座 `d52f841` 的 lightweight tag `0.1.0` 均未移动。**仍非生产放行版本**，请勿用于生产数据。
+- **当前版本 `0.3.0`（2026-12-06，lightweight tag `0.3.0` = `a60410a` 已随 `origin/main` 推送）**：`Cargo.toml` 的 `[workspace.package] version` 由 `0.2.0` 升为 `0.3.0`，16 个 `menghunote-*` crate 通过 `version.workspace = true` 继承；设置页 About 由 `env!("CARGO_PKG_VERSION")` 自动显示。`0.2.0` 与指向云端基座 `d52f841` 的 lightweight tag `0.1.0` 均未移动。**仍非生产放行版本**，请勿用于生产数据。
 - **`0.3.0` 主要变化**：新增 Android 平台后端、离线 APK 打包/签名链与平板手写笔验收；完成窄/宽屏侧栏折叠、ribbon、编辑器滚过末尾、画布底栏调色板与远端刷新；升级 `gpui-kit` 至 `0.12.0`；纳入触摸支持、附件面板，以及两阶段 Prepare 一轮拉多页的同步修复。
 - **`main`** 是开发主线：2026-11-22 从零重建为 **30 组主题语义提交**（独立 root）；2026-11-28 以 `origin/main` / tag `0.1.0` 为云端基座，把其后 **161 个提交整理为 29 组语义提交**；2026-12-06 再以 `origin/main` = `b3939c3` 为基线，把其后 **33 个未推送提交整理为 8 组语义提交**（历史整理后 `main` 共 71 个提交 / ahead origin 8）；2026-12-20 以 `origin/main` = tag `0.3.0`（`a60410a`）为基线，把其后本地提交整理为 **5 组语义提交**（当前 `main` 共 **77 个提交 / ahead origin 5**）。`origin/main` 是祖先，后续 push 为快进、无需 force。
 - 6 个早期 annotated tag（`v0.1-slice6` … `v0.5-sync-web`）与 `0.2.0` 均未移动。

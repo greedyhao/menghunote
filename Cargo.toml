@@ -17,6 +17,8 @@ members = [
     # ADR 0020 P2：纯插件 manifest/host 服务契约（无 GPUI/storage/sync/加载器）。
     "crates/plugin-api",
     "crates/search",
+    # 开发期文档工具：headless 生成用户手册的 SVG 界面图（不发布、不进产品依赖）。
+    "crates/guide",
     "crates/sync-proto",
     "crates/sync",
     "crates/relay",

@@ -9,6 +9,11 @@
 
 ## 指南
 
+- [menghunote 用户手册](user-manual.md) —— 界面与操作教程（**由代码生成，勿手改**；
+  改界面后重新生成：`cargo run -p menghunote-guide`）。
 - [Windows 下编译与部署 Linux ARM64 Relay](relay-build-deploy.md)
+
+> 用户手册里的界面图是矢量 SVG（`images/*.svg`），生成器与"防漂移"机制见
+> [`../notes/guide-pipeline.md`](../notes/guide-pipeline.md)。
 
 后续新增指南时，请在本页登记，并在文档开头说明适用平台、前置条件和所覆盖的流程。

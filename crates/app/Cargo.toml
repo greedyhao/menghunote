@@ -100,6 +100,9 @@ syntect = { version = "5.3.0", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# 用户手册生成器（crates/guide）：契约测试用真实 headless 布局校验手册里的
+# 颜色/尺寸/文案，界面改版后测试会红，提示重新生成。仅 dev 依赖。
+menghunote-guide = { path = "../guide" }
 # 原生 headless UI 测试（`#[gpui::test]` + `TestAppContext`）。
 # 与主依赖**同名同包**：feature 只在测试构建里并集生效，`cargo build -p menghunote-app`
 # 的产物不包含 test-support（不引入测试平台代码）。
