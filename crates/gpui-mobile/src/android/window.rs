@@ -1402,9 +1402,9 @@ impl AndroidWindow {
         // releases the window before the renderer creates its own surface.
         let surface = unsafe { instance.create_surface_unsafe(target) }
             .context("failed to create a probe surface")?;
-        // gpui-pre-wgpu 0.3.14 added an explicit WgpuSurfaceConfig argument
-        // (0.3.10 derived it internally). This is only a probe surface used to
-        // select an adapter; WgpuRenderer configures the real surface later.
+        // gpui_renderer_wgpu（原 gpui-pre-wgpu）从 0.3.14 起显式接收
+        // WgpuSurfaceConfig；这里只是选 adapter 的 probe surface，
+        // WgpuRenderer 之后会配置真实 surface。
         // TODO(integration): pass the actual window size instead of 1x1.
         let config = gpui_wgpu::WgpuSurfaceConfig {
             size: gpui::Size {
@@ -2210,6 +2210,7 @@ struct FallbackAtlas {
 struct FallbackAtlasState {
     next_id: u32,
     tiles: HashMap<AtlasKey, AtlasTile>,
+    glyphs_invalidated: bool,
 }
 
 impl FallbackAtlas {
@@ -2218,6 +2219,7 @@ impl FallbackAtlas {
             state: Mutex::new(FallbackAtlasState {
                 next_id: 1,
                 tiles: HashMap::new(),
+                glyphs_invalidated: false,
             }),
         }
     }
@@ -2263,7 +2265,37 @@ impl PlatformAtlas for FallbackAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().tiles.remove(key);
+        let mut state = self.state.lock();
+        state.tiles.remove(key);
+        if matches!(key, AtlasKey::Glyph(_)) {
+            state.glyphs_invalidated = true;
+        }
+    }
+
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        let mut state = self.state.lock();
+        let mut removed_glyph = false;
+        state.tiles.retain(|key, _| {
+            if predicate(key) {
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                false
+            } else {
+                true
+            }
+        });
+        if removed_glyph {
+            state.glyphs_invalidated = true;
+        }
+    }
+
+    fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
+        // FallbackAtlas 不持有真实纹理；真实 atlas 由 wgpu 渲染器提供。
+        0
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        let mut state = self.state.lock();
+        std::mem::take(&mut state.glyphs_invalidated)
     }
 }
 

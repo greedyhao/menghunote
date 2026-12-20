@@ -16,6 +16,11 @@
 
 use menghunote_i18n::{msg, t, t_count, t_with};
 
+/// 构建期由 `crates/app/build.rs` 从 `Cargo.lock` 解析出的实际 `gpui-kit` 版本。
+///
+/// 关于页只能使用这个值，禁止在 catalog/渲染代码里手写 GPUI Kit 版本号。
+pub const GPUI_KIT_VERSION: &str = env!("MENGHUNOTE_GPUI_KIT_VERSION");
+
 // ---------------------------------------------------------------------------
 // 侧栏
 // ---------------------------------------------------------------------------
@@ -2633,10 +2638,13 @@ pub fn settings_about_title() -> String {
     t(msg::settings::ABOUT_TITLE)
 }
 
-/// 「关于」区版本行（`{version}` = Cargo 包版本）。
+/// 「关于」区版本行（`{version}` = Cargo 包版本；GPUI Kit 版本来自构建期解析的锁定版本）。
 #[must_use]
 pub fn settings_about_version(version: &str) -> String {
-    t_with(msg::settings::ABOUT_VERSION, &[("version", version)])
+    t_with(
+        msg::settings::ABOUT_VERSION,
+        &[("version", version), ("gpui_kit_version", GPUI_KIT_VERSION)],
+    )
 }
 
 /// 「关于」区构建行（`{build}` = 编译期 feature 列表）。
@@ -5220,6 +5228,56 @@ pub fn onboarding_error_retry_create_form() -> String {
 mod tests {
     use super::*;
     use menghunote_i18n::{lock_for_test, Locale, LocaleMode};
+
+    /// 在测试侧独立读取一次锁文件，确认构建期注入值与真正解算的依赖版本一致。
+    fn locked_gpui_kit_version(lock: &str) -> &str {
+        lock.split("[[package]]")
+            .skip(1)
+            .find_map(|block| {
+                let name = block.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("name = \"")
+                        .and_then(|rest| rest.strip_suffix('"'))
+                });
+                if name != Some("gpui-kit") {
+                    return None;
+                }
+                block.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("version = \"")
+                        .and_then(|rest| rest.strip_suffix('"'))
+                })
+            })
+            .expect("Cargo.lock 中应有唯一一个 gpui-kit 包")
+    }
+
+    #[test]
+    fn about_version_uses_the_locked_gpui_kit_version() {
+        let guard = lock_for_test();
+        let locked = locked_gpui_kit_version(include_str!("../../../Cargo.lock"));
+
+        assert_eq!(
+            GPUI_KIT_VERSION, locked,
+            "关于页的 GPUI Kit 版本必须等于 Cargo.lock 中实际解算的 gpui-kit 版本"
+        );
+
+        for locale in [Locale::ZhCn, Locale::En] {
+            guard.reset(locale);
+            let rendered = settings_about_version("9.9.9");
+            assert!(
+                rendered.contains(&format!("GPUI Kit {locked}")),
+                "关于页文案应使用锁定版本，实际为：{rendered}"
+            );
+            assert!(
+                rendered.contains("9.9.9"),
+                "应用版本仍应正常插值：{rendered}"
+            );
+            assert!(
+                !rendered.contains("{version}") && !rendered.contains("{gpui_kit_version}"),
+                "关于页文案不应残留未替换占位符：{rendered}"
+            );
+        }
+    }
 
     #[test]
     fn migrated_labels_follow_the_global_locale() {

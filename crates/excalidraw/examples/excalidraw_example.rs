@@ -28,6 +28,8 @@ fn main() {
                     editor
                 })
             })
-            .expect("failed to open window");
+            // gpui-kit 0.13.0 起 `open_window` 是异步的：
+            // 返回的 `Task` 必须交给执行器，**直接 drop 会取消开窗**。
+            .detach_and_log_err(cx);
         });
 }

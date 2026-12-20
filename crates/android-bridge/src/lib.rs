@@ -11,7 +11,7 @@
 
 #[cfg(target_os = "android")]
 mod platform_entry {
-    use gpui::{App, AppContext as _, Application, WindowOptions};
+    use gpui::{App, AppContext as _, Application, TaskExt as _, WindowOptions};
     use gpui_mobile::android::jni;
     use menghunote_app::assets::AppAssets;
     use menghunote_app::onboarding::layout::ProfileLayout;
@@ -81,7 +81,11 @@ mod platform_entry {
                         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
                     },
                 )
-                .expect("open AppRoot window on Android");
+                // gpui-kit 0.13.0 起 `open_window` 是异步的，返回
+                // `Task<Result<WindowHandle<_>>>`；**任务被 drop 会取消开窗**。
+                // Android 侧已装 `android_logger`，所以用 `detach_and_log_err`
+                // （错误进 logcat）而不是桌面端的 `eprintln!` 出口。
+                .detach_and_log_err(cx);
             });
         log::info!("android_main: Application.run returned");
     }

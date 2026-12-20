@@ -136,9 +136,9 @@ WHPX 加速）：
 ## 后果与风险
 
 - **正面**：现有 UI、触摸识别器、窄屏抽屉、headless 测试、SQLite 数据格式全部复用；
-  `gpui-kit` 精确 pin 机制不变（2026-12-03 已整体升到 0.12.0 / `gpui-pre 0.3.15`，
+  `gpui-kit` 精确 pin 机制不变（2026-12-15 已整体升到 1.0.0 / 官方 `gpui 0.3.0`，
   `crates/gpui-mobile` 与 `crates/android-bridge` 的 pin 同步更新），升级路径不受影响；
-  上游预留了官方接入点。
+ 上游预留了官方接入点。
 - **负面 / 风险**（⚠️ 下面前两条关于「必须自研平台层 / wgpu 是数人月」的估算，
   已被文末「补充调研」推翻；保留原文以便追溯，实际风险以补充调研为准）：
   - `Platform` 约 70 个必需方法、`PlatformWindow` 约 50 个必需方法，另有
@@ -330,3 +330,25 @@ P3 长文本 IME 组合输入真机实测、P4 `filesDir` 持久化与真实 vau
 
 > 本节记录的是 2026-11-30 当时的裁剪版包；之后手写笔版、提交前整理版又各重出过，
 > 最终交付包的体积与哈希见 [ADR 0037](0037-tablet-and-stylus.md)。
+
+## 2026-12-15：随 gpui-kit 1.0.0 迁到官方 GPUI 0.3.0
+
+`gpui-kit 1.0.0` 的默认后端从 `gpui-pre 0.3.16` 换成官方独立发布的
+`gpui 0.3.0`（`gpui_platform` / `gpui_platform_ios` / `gpui_renderer_wgpu` 同步为
+`=0.3.0`）。官方 `gpui_platform` 尚无 Android 后端，因此 vendored
+`crates/gpui-mobile` 继续提供 Android 的 `Platform` 实现，但内核改为官方
+`gpui 0.3.0` + `gpui_renderer_wgpu 0.3.0`（Cargo 里用 `gpui_wgpu` 别名保持源码路径）：
+
+- `gpui-pre-mobile` 包名保持不变以缩小改动面，内部四处 `gpui` pin 改为官方
+  `gpui = "=0.3.0"`，`gpui_wgpu` 改为 `gpui_renderer_wgpu = "=0.3.0"`；
+- 官方 `gpui 0.3.0` 依赖 `accesskit 0.24.1`，`accesskit_android` 从 `0.9.1`
+  **回退到 `0.7.5`** 以对齐同一条 `TreeUpdate`/Handler 类型路径；0.7.5 与 0.9.1
+  的 public API 与 Java/dex 字节此前已核对一致；
+- `PlatformAtlas` 新增 `take_glyphs_invalidated`（0.3.16 已要求 `remove_where` /
+  `texture_bytes`，vendored 的 Android/iOS `FallbackAtlas` 一并补齐）；
+- iOS 侧同步修复：`WgpuContext::new` 补 `&WgpuSurfaceConfig`、`wgpu` 30 → 31.0.1、
+  `ShapedGlyphs::with_capacity`、默认窗口改用异步 `open_window` 任务；
+- 跨目标验证：`cargo check -p gpui-pre-mobile --target aarch64-linux-android` 与
+  `--target aarch64-apple-ios` 均通过；宿主桌面 `cargo check -p gpui-pre-mobile`
+  通过。完整 Android APK 仍需在带 NDK 的构建机复验（本机缺 NDK，android-bridge
+  的 C 依赖在 `cargo check` 阶段即失败于缺少 `aarch64-linux-android-clang`）。

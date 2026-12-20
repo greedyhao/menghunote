@@ -570,15 +570,19 @@ pub fn run_app() {
             cb(cx);
         } else {
             log::warn!("GPUI iOS: No app callback registered — opening default empty window");
-            cx.open_window(
+            let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: None,
                     ..Default::default()
                 },
                 |_, cx| cx.new(|_| gpui::Empty),
-            )
-            .expect("Failed to open default window");
-            cx.activate(true);
+            );
+            // `App::open_window` 返回的 Task 被提前 drop 会取消开窗，必须持有并等待。
+            cx.spawn(async move |cx| match opened.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(error) => log::error!("Failed to open default window: {error}"),
+            })
+            .detach();
         }
     });
 

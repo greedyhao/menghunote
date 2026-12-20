@@ -21,11 +21,14 @@ use crate::locale::Locale;
 pub const ZH_CN: &[(&str, &str)] = &[
     // ---- settings.nav（设置页左侧分类导航）----
     ("settings.about.build", "构建：{build}"),
-    ("settings.about.hint", "版本号来自 Cargo 清单；构建特性只读展示，不改任何运行行为"),
+    (
+        "settings.about.hint",
+        "版本号来自 Cargo 清单与依赖锁文件；构建特性只读展示，不改任何运行行为",
+    ),
     ("settings.about.title", "关于"),
     (
         "settings.about.version",
-        "menghunote {version}（GPUI Kit 0.12.0；SQLite 单库为持久化真源）",
+        "menghunote {version}（GPUI Kit {gpui_kit_version}；SQLite 单库为持久化真源）",
     ),
     ("settings.nav.trash", "回收站"),
     ("settings.nav.about", "关于"),
@@ -1383,12 +1386,12 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.about.build", "Build: {build}"),
     (
         "settings.about.hint",
-        "Version comes from the Cargo manifest; build features are shown read-only and change no behavior",
+        "Versions come from the Cargo manifest and lockfile; build features are shown read-only and change no behavior",
     ),
     ("settings.about.title", "About"),
     (
         "settings.about.version",
-        "menghunote {version} (GPUI Kit 0.12.0; single SQLite database is the source of truth)",
+        "menghunote {version} (GPUI Kit {gpui_kit_version}; single SQLite database is the source of truth)",
     ),
     ("settings.nav.trash", "Trash"),
     ("settings.nav.about", "About"),
@@ -2948,7 +2951,7 @@ mod tests {
     /// 占位符必须成对、只允许已知名字（防止模板拼写错误静默留在 UI 上）。
     #[test]
     fn placeholders_are_balanced_and_known() {
-        const ALLOWED: [&str; 91] = [
+        const ALLOWED: [&str; 92] = [
             "count",
             "mode",
             "theme",
@@ -2968,6 +2971,8 @@ mod tests {
             "format",
             "build",
             "version",
+            // 关于页的 GPUI Kit 版本来自编译期解析的 Cargo.lock，不是手写文案。
+            "gpui_kit_version",
             "db",
             "wal",
             "assets",

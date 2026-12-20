@@ -20,7 +20,7 @@
 | Android 窗口逻辑尺寸由 gpui-mobile 按系统密度换算，安全区已接入 | `crates/gpui-mobile/src/android/window.rs` 的 `scale_factor` / `safe_area_insets` |
 | upstream gpui-mobile 只传 `id/x/y/action`，笔与手指不可区分 | `crates/gpui-mobile/src/android/mod.rs:TouchPoint`、`jni.rs` 输入分发 |
 | `android-activity 0.6.1` 的 `Pointer` 已暴露 `tool_type()` / `pressure()` / `axis_value(Tilt/Orientation/Distance)` | 本地 registry 源码核对 |
-| GPUI `TouchEvent` 有 `force: Option<f32>`，但没有倾斜/方位/笔键；画布落笔仍走鼠标事件 | `gpui-pre 0.3.14/src/interactive.rs`、ADR 0034 |
+| GPUI `TouchEvent` 有 `force: Option<f32>`，但没有倾斜/方位/笔键；画布落笔仍走鼠标事件 | 官方 `gpui 0.3.0/src/interactive.rs`（当时为 `gpui-pre 0.3.14`）、ADR 0034 |
 | Android 标准 `MotionEvent` 提供 `TOOL_TYPE_STYLUS/ERASER`、`AXIS_PRESSURE/TILT/ORIENTATION/DISTANCE`，并有 `ACTION_CANCEL` / `FLAG_CANCELED` 掌托拒绝信号 | Android Developers 文档 |
 
 因此荣耀手写笔**不需要私有 SDK** 即可做基础接入；压感曲线与低延迟渲染是另一档工作。
@@ -130,9 +130,9 @@
 
 **先回答一个容易误判的问题**：不是「底层没用 gpui-pre-mobile」。证据：
 
-- `crates/excalidraw` 的依赖是 `gpui-kit = "=0.12.0"`（2026-12-03 升级后；当时为
-  `=0.11.0`），与 app 同一条 `gpui-pre 0.3.15` 血脉；`Cargo.lock` 里只有一套
-  `gpui-pre`，不存在两套类型。
+- `crates/excalidraw` 的依赖是 `gpui-kit = "=1.0.0"`（2026-12-15 升级后；当时为
+  `=0.13.0`），与 app 同一条官方 `gpui 0.3.0` 血脉；`Cargo.lock` 里只有一套
+  `gpui`，不存在两套类型。
 - 画布源码里没有 `Application` / `open_window` / `WgpuContext` / `gpui_kit::platform`
   的引用，它不创建独立窗口或渲染后端，而是作为 `AppRoot` 的子视图画在同一个
   gpui-pre-mobile 窗口里。

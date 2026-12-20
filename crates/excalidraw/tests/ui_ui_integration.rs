@@ -13,13 +13,16 @@ fn open_editor_sized(
     width: f32,
     height: f32,
 ) -> (WindowHandle<gpui_kit::base::Root>, Entity<Editor>) {
-    cx.update(|cx| {
+    // gpui-kit 0.13.0 起 `open_window` 是**异步**的，返回
+    // `Task<Result<(AnyWindowHandle, Entity<V>)>>`；测试里用 `block_test` 同步驱动到完成
+    // （`TestAppContext::add_window` 虽仍同步，但它不建 `base::Root` 包装）。
+    let opened = cx.update(|cx| {
         gpui_kit::init(cx);
         let bounds = Bounds {
             origin: Point::default(),
             size: size(px(width), px(height)),
         };
-        let (window, content) = gpui_kit::open_window(
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -31,12 +34,15 @@ fn open_editor_sized(
                 cx.new(|_| editor)
             },
         )
+    });
+    let (window, content) = cx
+        .foreground_executor()
+        .block_test(opened)
         .expect("open test window");
-        (
-            window.downcast::<gpui_kit::base::Root>().expect("root"),
-            content,
-        )
-    })
+    (
+        window.downcast::<gpui_kit::base::Root>().expect("root"),
+        content,
+    )
 }
 
 #[gpui_kit::test]
@@ -2355,7 +2361,8 @@ fn inline_canvas_hit_testing_subtracts_container_origin(cx: &mut TestAppContext)
         }
     }
 
-    let (window, content) = cx.update(|cx| {
+    // gpui-kit 0.13.0：`open_window` 异步化，测试里用 `block_test` 同步驱动到完成。
+    let (opened, content) = cx.update(|cx| {
         gpui_kit::init(cx);
         let bounds = gpui_kit::Bounds {
             origin: Point::default(),
@@ -2365,20 +2372,21 @@ fn inline_canvas_hit_testing_subtracts_container_origin(cx: &mut TestAppContext)
         let view = cx.new(|_| InlineEditor {
             editor: editor.clone(),
         });
-        let (window, _content) = gpui_kit::open_window(
+        let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             cx,
             move |_, _| view,
-        )
-        .expect("open test window");
-        (
-            window.downcast::<gpui_kit::base::Root>().expect("root"),
-            editor,
-        )
+        );
+        (opened, editor)
     });
+    let (window, _content) = cx
+        .foreground_executor()
+        .block_test(opened)
+        .expect("open test window");
+    let window = window.downcast::<gpui_kit::base::Root>().expect("root");
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -2436,7 +2444,8 @@ fn nested_content_canvas_hit_testing_subtracts_container_origin(cx: &mut TestApp
         }
     }
 
-    let (window, content) = cx.update(|cx| {
+    // gpui-kit 0.13.0：`open_window` 异步化，测试里用 `block_test` 同步驱动到完成。
+    let (opened, content) = cx.update(|cx| {
         gpui_kit::init(cx);
         let bounds = gpui_kit::Bounds {
             origin: Point::default(),
@@ -2446,20 +2455,21 @@ fn nested_content_canvas_hit_testing_subtracts_container_origin(cx: &mut TestApp
         let view = cx.new(|_| Host {
             editor: editor.clone(),
         });
-        let (window, _) = gpui_kit::open_window(
+        let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             cx,
             move |_, _| view,
-        )
-        .expect("open test window");
-        (
-            window.downcast::<gpui_kit::base::Root>().expect("root"),
-            editor,
-        )
+        );
+        (opened, editor)
     });
+    let (window, _content) = cx
+        .foreground_executor()
+        .block_test(opened)
+        .expect("open test window");
+    let window = window.downcast::<gpui_kit::base::Root>().expect("root");
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -2834,7 +2844,8 @@ fn the_style_panel_anchors_to_the_embedded_canvas_not_the_window(cx: &mut TestAp
         }
     }
 
-    let (window, content) = cx.update(|cx| {
+    // gpui-kit 0.13.0：`open_window` 异步化，测试里用 `block_test` 同步驱动到完成。
+    let (opened, content) = cx.update(|cx| {
         gpui_kit::init(cx);
         let bounds = gpui_kit::Bounds {
             origin: Point::default(),
@@ -2844,20 +2855,21 @@ fn the_style_panel_anchors_to_the_embedded_canvas_not_the_window(cx: &mut TestAp
         let view = cx.new(|_| Host {
             editor: editor.clone(),
         });
-        let (window, _) = gpui_kit::open_window(
+        let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             cx,
             move |_, _| view,
-        )
-        .expect("open test window");
-        (
-            window.downcast::<gpui_kit::base::Root>().expect("root"),
-            editor,
-        )
+        );
+        (opened, editor)
     });
+    let (window, _content) = cx
+        .foreground_executor()
+        .block_test(opened)
+        .expect("open test window");
+    let window = window.downcast::<gpui_kit::base::Root>().expect("root");
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);

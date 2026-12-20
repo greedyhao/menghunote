@@ -12,11 +12,12 @@
 //!
 //! ## Integration with GPUI
 //!
-//! This crate depends on the `gpui-pre` snapshot (imported as `gpui`) for all
-//! core types: `Platform`, `PlatformWindow`, `PlatformDisplay`, `Pixels`,
-//! `DevicePixels`, `Size`, `Point`, `Bounds`, event types, text system traits,
-//! etc. It also depends on `gpui-pre-wgpu` for the GPU renderer (`WgpuRenderer`)
-//! and text system (`CosmicTextSystem`) on both platforms.
+//! This crate depends on official standalone `gpui 0.3.0` (imported as `gpui`)
+//! for all core types: `Platform`, `PlatformWindow`, `PlatformDisplay`,
+//! `Pixels`, `DevicePixels`, `Size`, `Point`, `Bounds`, event types, text
+//! system traits, etc. It also depends on `gpui_renderer_wgpu 0.3.0` (Cargo
+//! alias `gpui_wgpu`) for the GPU renderer (`WgpuRenderer`) and text system
+//! (`CosmicTextSystem`) on both platforms.
 //!
 //! ## iOS
 //!

@@ -92,8 +92,10 @@
 - 标题非编辑态与编辑态统一 **28px BOLD**；编辑输入框占满 **48px 行高**（`is_large_title()`
   时 `style.size.height = relative(1.0)`），所以点击后文字基线不跳、不再「上移 7px」。
 - 标题与编辑输入框都挂 **`cursor_text()`** 文本光标（不再用手形指针）。
-- 设置 →「关于」版本文案为 **`menghunote {version}（GPUI Kit 0.12.0；SQLite 单库为持久化真源）`**，
-  中英 catalog（zh-CN / en）同步更新。
+- 设置 →「关于」版本文案为 **`menghunote {version}（GPUI Kit {gpui_kit_version}；SQLite 单库为持久化真源）`**，
+  其中 `gpui_kit_version` 由 `crates/app/build.rs` 从 `Cargo.lock` 中实际解算的 `gpui-kit`
+  版本解析并注入（`MENGHUNOTE_GPUI_KIT_VERSION`），不再手写版本号；中英 catalog
+  （zh-CN / en）共用同一占位符，升级依赖后自动跟随。
 
 ## 测试
 

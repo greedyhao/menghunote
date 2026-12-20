@@ -768,7 +768,7 @@ impl IosWindow {
 
             let surface_result = metal_instance.create_surface_unsafe(target);
             match surface_result {
-                Ok(surface) => match WgpuContext::new(metal_instance, &surface, None) {
+                Ok(surface) => match WgpuContext::new(metal_instance, &surface, &config, None) {
                     Ok(context) => {
                         // Pre-populate gpu_context so WgpuRenderer::new()
                         // reuses our Metal-backed context (and its instance)
@@ -1618,6 +1618,7 @@ struct FallbackAtlas {
 struct FallbackAtlasState {
     next_id: u32,
     tiles: HashMap<AtlasKey, AtlasTile>,
+    glyphs_invalidated: bool,
 }
 
 impl FallbackAtlas {
@@ -1626,6 +1627,7 @@ impl FallbackAtlas {
             state: Mutex::new(FallbackAtlasState {
                 next_id: 1,
                 tiles: HashMap::new(),
+                glyphs_invalidated: false,
             }),
         }
     }
@@ -1671,6 +1673,36 @@ impl PlatformAtlas for FallbackAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().tiles.remove(key);
+        let mut state = self.state.lock();
+        state.tiles.remove(key);
+        if matches!(key, AtlasKey::Glyph(_)) {
+            state.glyphs_invalidated = true;
+        }
+    }
+
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        let mut state = self.state.lock();
+        let mut removed_glyph = false;
+        state.tiles.retain(|key, _| {
+            if predicate(key) {
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                false
+            } else {
+                true
+            }
+        });
+        if removed_glyph {
+            state.glyphs_invalidated = true;
+        }
+    }
+
+    fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
+        // FallbackAtlas 不持有真实纹理；真实 atlas 由 wgpu 渲染器提供。
+        0
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        let mut state = self.state.lock();
+        std::mem::take(&mut state.glyphs_invalidated)
     }
 }

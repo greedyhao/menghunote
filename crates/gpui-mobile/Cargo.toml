@@ -15,11 +15,14 @@ readme = "README.md"
 # ---------------------------------------------------------------------------
 # Vendored from longbridge/gpui-mobile main @ 7548ebc (2026-11-03), see ADR 0036.
 # Changes vs upstream:
-#   1. gpui-pre / gpui-pre-wgpu pins: =0.3.10 -> =0.3.15 (matches gpui-kit 0.12.0)
+#   1. gpui / gpui_renderer_wgpu pins: =0.3.10 -> =0.3.0（官方 GPUI，匹配 gpui-kit 1.0.0）
 #   2. dropped [patch.crates-io] on vendor/gpui-pre-wgpu (only needed by `offscreen`)
 #   3. `offscreen` no longer references the removed gpui_wgpu/offscreen feature
 #   4. src/android/window.rs: WgpuContext::new gains &WgpuSurfaceConfig (0.3.14 API)
 #   5. license field narrowed to Apache-2.0; homepage removed as redundant
+#   6. `offscreen` 未随 0.13.0 的异步 `App::open_window` 改造：feature 默认关闭、
+#      仓库内无调用点；启用前须把 `OffscreenWindow::open` 改成 async 并 await
+#      返回的 Task（同步签名下阻塞前台执行器会死锁）。
 # Upstream license text GPL/AGPL kept alongside Apache for provenance only.
 # ---------------------------------------------------------------------------
 
@@ -60,7 +63,7 @@ calendar = []
 deeplink = []
 microphone = []
 media_session = []
-# `offscreen` needs the vendored gpui-pre-wgpu headless renderer; P0 disables it.
+# `offscreen` needs the gpui_renderer_wgpu headless renderer; P0 disables it.
 offscreen = ["dep:image"]
 
 [lib]
@@ -82,7 +85,7 @@ raw-window-handle = "0.6"
 image        = { version = "0.25", default-features = false, optional = true }
 
 # GPUI core crate (provides Platform trait, event types, geometry, etc.)
-gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+gpui = { package = "gpui", version = "=0.3.0", default-features = false }
 
 # -- iOS ---------------------------------------------------------------------
 
@@ -95,8 +98,8 @@ core-text           = "=21.0.0"
 uuid                = { version = "1", features = ["v4", "v5"] }
 block2              = "0.6"
 libc = "=0.2.189"
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.15", features = ["font-kit"] }
-wgpu = "30.0.1"
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0", features = ["font-kit"] }
+wgpu = "31.0.1"
 pathfinder_geometry = "0.5"
 smallvec            = { version = "1.6", features = ["union", "const_new"] }
 font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
@@ -111,21 +114,22 @@ ndk-context = "0.1"
 ndk-sys     = "0.6"
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.15" }
-# 必须与 gpui-pre 0.3.15 的 accesskit 对齐：0.3.15 精确依赖 accesskit **0.25.2** /
-# accesskit_consumer 0.39.2，而 0.7.5 钉 accesskit 0.24.1 → 两版并存时，vendored
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
+# 必须与官方 gpui 0.3.0 的 accesskit 对齐：0.3.0 依赖 accesskit **0.24.1** /
+# accesskit_consumer 0.38.x，而 0.9.1 钉 accesskit 0.25.2 / consumer 0.39.2 →
+# 两版并存时，vendored
 # 的 accesskit 注入层（`src/android/accesskit_adapter.rs` 同时引用 `gpui::accesskit`
 # 的类型与 `accesskit_android::Adapter`）会跨版本传 `TreeUpdate`/Handler，Android
-# 编译必然失败。0.9.1 的 accesskit 要求正好是 0.25.2 / 0.39.2。
-# 已核对 0.7.5 → 0.9.1 的 public API 与 Java/dex 字节（含 `Delegate.java`）未变，
+# 编译必然失败。0.7.5 的 accesskit 要求正好是 0.24.1 / 0.38.x。
+# 已核对 0.7.5 与 0.9.1 的 public API 与 Java/dex 字节（含 `Delegate.java`）未变，
 # 因此这里只改依赖版本。
-accesskit_android = "0.9.1"
+accesskit_android = "0.7.5"
 rustc-hash = "2"
 uuid       = { version = "1", features = ["v5"] }
 
 # -- dev ---------------------------------------------------------------------
 
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false, features = ["test-support"] }
+gpui = { package = "gpui", version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 # Profiles are inherited from the menghunote workspace root (non-root profiles ignored).

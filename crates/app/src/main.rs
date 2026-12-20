@@ -35,6 +35,25 @@ use menghunote_app::platform;
 #[cfg(any(not(feature = "sync-ui"), feature = "dev-sync"))]
 use menghunote_app::shell::AppShell;
 
+/// gpui-kit 0.13.0（当时内核 gpui-pre 0.3.16）起 `App::open_window` 是**异步**的，返回
+/// `Task<Result<WindowHandle<V>>>`；**任务被提前 drop 会取消开窗**（0.13.0 breaking change）。
+///
+/// 三条启动路径统一走这里，原因：
+/// - 不能用 `TaskExt::detach_and_log_err`——它只写 `log` crate，而本应用没有安装 logger，
+///   开窗失败会被静默吞掉；这里保留 `eprintln!` 的中文错误出口；
+/// - `cx.activate(true)` 挪进任务：同步版是「先开窗、再 activate」，现在必须等窗口
+///   真的建出来再请求激活，否则拿不到前台焦点。
+fn finish_open_window<V: 'static>(
+    opened: gpui::Task<anyhow::Result<gpui::WindowHandle<V>>>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| match opened.await {
+        Ok(_) => cx.update(|cx| cx.activate(true)),
+        Err(error) => eprintln!("[menghunote] 无法创建主窗口：{error}"),
+    })
+    .detach();
+}
+
 fn main() -> Result<()> {
     // 第一行就记启动时刻：后面所有 `t=+…ms`（含「首帧就绪」）都以它为基准。
     platform::mark_app_start();
@@ -122,11 +141,7 @@ fn run_default_window() -> Result<()> {
                 });
                 shell
             });
-            if let Err(error) = opened {
-                eprintln!("[menghunote] 无法创建主窗口：{error}");
-                return;
-            }
-            cx.activate(true);
+            finish_open_window(opened, cx);
         });
     Ok(())
 }
@@ -162,11 +177,7 @@ fn run_onboarding_window() -> Result<()> {
                 AppRoot::install_close_handler(window, root.clone(), cx);
                 root
             });
-            if let Err(error) = opened {
-                eprintln!("[menghunote] 无法创建主窗口：{error}");
-                return;
-            }
-            cx.activate(true);
+            finish_open_window(opened, cx);
         });
     Ok(())
 }
@@ -277,11 +288,7 @@ fn run_dev_sync_window(
                 });
                 shell
             });
-            if let Err(error) = opened {
-                eprintln!("[menghunote] 无法创建主窗口：{error}");
-                return;
-            }
-            cx.activate(true);
+            finish_open_window(opened, cx);
         });
     Ok(())
 }
