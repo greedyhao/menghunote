@@ -133,6 +133,20 @@ pub enum RowHeight {
     High,
 }
 
+/// 嵌入视图未注入 / 高度未知时的占位高度（也是嵌入内容的最高高度）。
+///
+/// 普通笔记里的 `.base` 块按内容收缩（见 [`BaseView::embedded_height`]）；
+/// 超过这个高度时表格主体在嵌入视图内部滚动，避免把正文行撑得过高。
+pub const EMBED_HEIGHT_MAX: f32 = 360.0;
+/// 嵌入视图的最小高度（工具条 + 至少两行可见区域/空态）。
+pub const EMBED_HEIGHT_MIN: f32 = 96.0;
+/// 嵌入视图工具条高度：按钮 24 + 上下 `py_1`（4 + 4）+ 底边框 1。
+const EMBED_TOOLBAR_HEIGHT: f32 = 33.0;
+/// 表头行高度：正文行高 22 + 上下 `py_1`（4 + 4）+ 底边框 1。
+const EMBED_HEADER_HEIGHT: f32 = 31.0;
+/// 分组标题 / 汇总行高度（与表头同一套文字行高与内边距）。
+const EMBED_ROW_CHROME_HEIGHT: f32 = 31.0;
+
 impl RowHeight {
     /// 下拉顺序（低 → 中 → 高）。
     pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
@@ -1192,6 +1206,69 @@ impl BaseView {
     pub fn set_embedded(&mut self, embedded: bool, cx: &mut Context<Self>) {
         self.embedded = embedded;
         cx.notify();
+    }
+
+    /// 嵌入视图的内容高度（普通笔记里的 `.base` 块）。
+    ///
+    /// 表格按可见行数收缩到内容高度（工具条 + 表头 + 行 + 分组/汇总），
+    /// 不再固定占满 360px 留下大片空白；行数多、打开内联面板、卡片/列表/看板
+    /// 或非表格状态时回落/封顶到 [`EMBED_HEIGHT_MAX`]，由内部滚动区承接溢出。
+    ///
+    /// 只读自身状态，不依赖 GPUI 布局；`EditorView` 用同一高度排正文行，
+    /// 因此嵌入框底边与正文后续行之间不会出现错位。
+    #[must_use]
+    pub fn embedded_height(&self) -> f32 {
+        if self.panel.is_some() {
+            return EMBED_HEIGHT_MAX;
+        }
+        if self.document.error().is_some() || self.document.mode() != BaseMode::Table {
+            return EMBED_HEIGHT_MAX;
+        }
+        let Some(table) = self.document.table() else {
+            return EMBED_HEIGHT_MIN;
+        };
+        if table.unsupported.is_some() {
+            return EMBED_HEIGHT_MIN;
+        }
+        if table.rows.is_empty() {
+            return EMBED_HEIGHT_MIN;
+        }
+        let visible = self.visible_row_indices();
+        if visible.is_empty() {
+            return EMBED_HEIGHT_MIN;
+        }
+        if self.document.is_kanban()
+            || self
+                .document
+                .view()
+                .is_some_and(|view| matches!(view.view_type, ViewType::Cards | ViewType::List))
+        {
+            return EMBED_HEIGHT_MAX;
+        }
+        let visible: std::collections::HashSet<usize> = visible.into_iter().collect();
+        let mut height = EMBED_TOOLBAR_HEIGHT + EMBED_HEADER_HEIGHT;
+        if table.groups.is_empty() {
+            height += visible.len() as f32 * self.row_height.height();
+        } else {
+            for group in &table.groups {
+                let rows = group
+                    .row_indices
+                    .iter()
+                    .filter(|index| visible.contains(index))
+                    .count();
+                if rows == 0 {
+                    continue;
+                }
+                height += EMBED_ROW_CHROME_HEIGHT;
+                if !self.group_collapse.is_collapsed(&group.key) {
+                    height += rows as f32 * self.row_height.height();
+                }
+            }
+        }
+        if !table.summaries.is_empty() {
+            height += EMBED_ROW_CHROME_HEIGHT;
+        }
+        height.clamp(EMBED_HEIGHT_MIN, EMBED_HEIGHT_MAX)
     }
 
     /// 当前列的汇总表达式（无汇总 / 无视图时为 `None`）。

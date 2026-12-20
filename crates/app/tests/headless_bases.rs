@@ -1570,3 +1570,217 @@ fn inline_fenced_base_renders_snapshot(cx: &mut TestAppContext) {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(names, vec!["Alpha", "Beta", "Home"]);
 }
+
+#[gpui::test]
+fn embedded_base_follows_scroll_and_shrinks_to_content(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("base-embed-scroll");
+    seed_note(&vault, "Alpha", "Alpha 正文");
+    seed_note(&vault, "Beta", "Beta 正文");
+    seed_note(&vault, "Books.base", TABLE_YAML);
+    let mut home = String::from("前言\n\n![[Books.base]]\n\n");
+    for index in 0..80 {
+        home.push_str(&format!("第 {index} 行正文内容\n"));
+    }
+    seed_note(&vault, "Home", &home);
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let editor = cx.update(|_window, app| {
+        shell
+            .read(app)
+            .active_editor_view()
+            .expect("普通笔记必须有 EditorView")
+    });
+    let base = cx
+        .read(|app| editor.read(app).embedded_base("Books.base").cloned())
+        .expect("嵌入视图必须注入");
+    let content_height = cx.read(|app| base.read(app).embedded_height());
+    assert!(
+        content_height < 360.0,
+        "8 行数据以内的嵌入表格必须按内容收缩，不再固定 360：{content_height}"
+    );
+
+    let wrapper = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("嵌入外框必须画出");
+    let base_view = cx
+        .debug_bounds("base-view")
+        .expect("嵌入 BaseView 必须画出");
+    let summary = cx
+        .debug_bounds("base-summary-row")
+        .expect("嵌入表格的汇总行必须画出");
+    // 边框：嵌入块必须画一圈可见描边（否则与正文连成一片）。
+    let scale = cx.update(|window, _| window.scale_factor());
+    let quads = cx.update(|window, _| window.painted_quads());
+    let has_border = quads.iter().any(|quad| {
+        (quad.bounds.origin.x.as_f32() - wrapper.origin.x.as_f32() * scale).abs() < 2.0
+            && (quad.bounds.origin.y.as_f32() - wrapper.origin.y.as_f32() * scale).abs() < 2.0
+            && (quad.bounds.size.width.as_f32() - wrapper.size.width.as_f32() * scale).abs() < 2.0
+            && (quad.bounds.size.height.as_f32() - wrapper.size.height.as_f32() * scale).abs() < 2.0
+            && quad.border_widths.top.as_f32() > 0.0
+            && quad.border_widths.left.as_f32() > 0.0
+            && quad.border_widths.right.as_f32() > 0.0
+            && quad.border_widths.bottom.as_f32() > 0.0
+    });
+    assert!(
+        has_border,
+        "嵌入块外框必须画 1px 描边，否则看不出表格在哪里结束：{wrapper:?}"
+    );
+    assert!(
+        (wrapper.size.height.as_f32() - (content_height + 2.0)).abs() < 0.5,
+        "外框高度 = 内容高度 + 上下 1px 边框：{wrapper:?} / {content_height}"
+    );
+    assert!(
+        (base_view.size.height.as_f32() - content_height).abs() < 0.5,
+        "子视图必须恰好填满边框内侧：{base_view:?} / {content_height}"
+    );
+    assert!(
+        (summary.origin.y.as_f32() + summary.size.height.as_f32()
+            - (wrapper.origin.y.as_f32() + wrapper.size.height.as_f32() - 1.0))
+            .abs()
+            < 1.0,
+        "最后一行（汇总行）必须贴住外框底边，不能再留固定 360 的空白：{summary:?} / {wrapper:?}"
+    );
+
+    // 嵌入滚出视口 → 子视图不再渲染；再滚回顶部时当帧就要出现（旧实现只记录
+    // 可见对象，滚回来会先空白一帧）。
+    cx.update(|_window, app| {
+        editor.update(app, |view, cx| view.scroll_by(1_000_000.0, cx));
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("embedded-base-Books.base").is_none(),
+        "嵌入滚出视口后不应继续占子实体"
+    );
+    cx.update(|_window, app| {
+        editor.update(app, |view, cx| view.scroll_by(-1_000_000.0, cx));
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let restored = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("滚回顶部当帧嵌入必须立刻出现（不能空白一帧）");
+    assert!((restored.origin.y.as_f32() - wrapper.origin.y.as_f32()).abs() < 0.5);
+
+    // 滚动后外框当帧跟随（旧实现使用上一帧滚动矩形，会慢一拍）。
+    let before_top = wrapper.origin.y.as_f32();
+    cx.update(|_window, app| {
+        editor.update(app, |view, cx| view.scroll_by(20.0, cx));
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let scroll = cx.update(|_window, app| editor.read(app).scroll_y());
+    assert_eq!(scroll, 20.0, "测试前提：正文必须真的滚动了 20px");
+    let after = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("滚动后嵌入外框仍在视口内");
+    assert!(
+        (after.origin.y.as_f32() - (before_top - 20.0)).abs() < 0.5,
+        "嵌入外框必须与正文同一帧滚动 20px（旧值 {before_top}，新值 {:?}）",
+        after.origin.y
+    );
+
+    // 筛选后内容变少：嵌入高度必须跟着收缩，子视图观察者已接入。
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| {
+            view.add_filter("file.name == \"Alpha\"".to_owned(), cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let shrunk = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("筛选后嵌入外框仍可见");
+    assert!(
+        shrunk.size.height.as_f32() < wrapper.size.height.as_f32() - 1.0,
+        "筛选到 1 行后嵌入框必须变矮：{} -> {}",
+        wrapper.size.height,
+        shrunk.size.height
+    );
+
+    // 打开内联面板：嵌入框临时撑到上限（内容高度 360 + 边框 2），面板关闭后收回。
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.toggle_panel(BasePanel::Sort, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let expanded = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("打开面板后嵌入外框仍可见");
+    assert!(
+        (expanded.size.height.as_f32() - 362.0).abs() < 0.5,
+        "打开内联面板时嵌入框必须撑到上限：{expanded:?}"
+    );
+    cx.update(|_window, app| {
+        base.update(app, |view, cx| view.toggle_panel(BasePanel::Sort, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let collapsed = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("关闭面板后嵌入外框仍可见");
+    assert!(
+        (collapsed.size.height.as_f32() - shrunk.size.height.as_f32()).abs() < 0.5,
+        "关闭面板后嵌入框必须回到内容高度：{collapsed:?} / {shrunk:?}"
+    );
+}
+
+#[gpui::test]
+fn embedded_base_grouped_height_matches_rendered_rows(cx: &mut TestAppContext) {
+    let (_dir, vault) = temp_vault("base-embed-groups");
+    seed_note(&vault, "Alpha", "---\nstatus: Todo\n---\nAlpha 正文");
+    seed_note(&vault, "Beta", "---\nstatus: Done\n---\nBeta 正文");
+    seed_note(
+        &vault,
+        "Books.base",
+        "views:\n  - type: table\n    groupBy:\n      property: note.status\n    order:\n      - file.name\n",
+    );
+    seed_note(
+        &vault,
+        "Home",
+        "---\nstatus: Todo\n---\n前言\n\n![[Books.base]]\n",
+    );
+    let (host, cx) = open_shell(cx, vault);
+    let shell = shell_of(cx, &host);
+    open_note(cx, &shell, "Home");
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let wrapper = cx
+        .debug_bounds("embedded-base-Books.base")
+        .expect("分组嵌入必须有外框");
+    let base_view = cx
+        .debug_bounds("base-view")
+        .expect("分组嵌入必须有 BaseView");
+    assert!(
+        (wrapper.size.height.as_f32() - (base_view.size.height.as_f32() + 2.0)).abs() < 0.5,
+        "外框高度必须等于 BaseView + 上下 1px 边框：{wrapper:?} / {base_view:?}"
+    );
+    let mut content_bottom = 0.0_f32;
+    for selector in [
+        "base-group-Todo",
+        "base-group-Done",
+        "base-row-0",
+        "base-row-1",
+        "base-row-2",
+    ] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("`{selector}` 必须渲染"));
+        content_bottom = content_bottom.max(bounds.bottom().as_f32());
+    }
+    let expected_bottom = wrapper.bottom().as_f32() - 1.0;
+    assert!(
+        (content_bottom - expected_bottom).abs() < 1.0,
+        "分组内容必须贴住外框底边（不能因高度算错而裁掉或留白）：{content_bottom} vs {expected_bottom}"
+    );
+}

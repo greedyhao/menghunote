@@ -43,14 +43,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bases::embed::is_base_embed_target;
-use crate::bases::view::BaseView;
+use crate::bases::view::{BaseView, EMBED_HEIGHT_MAX};
 use gpui::prelude::*;
 use gpui::ClickEvent;
 use gpui::{
     div, img, point, px, size, svg, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem,
     ClipboardString, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, Image,
     ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels,
-    Point, Render, SharedString, Window,
+    Point, Render, SharedString, Subscription, Window,
 };
 use menghunote_editor::model::frontmatter;
 use menghunote_editor::model::markdown::MarkdownDrawing;
@@ -234,8 +234,10 @@ const CONTEXT_MENU_PAD: f32 = 4.0;
 /// 右键菜单行间距。
 const CONTEXT_MENU_GAP: f32 = 2.0;
 
-/// 正文里 `.base` 嵌入的固定内容高度（表头 + 约 7 行 + 底部提示）。
-const BASE_EMBED_HEIGHT: f32 = 360.0;
+/// 正文里 `.base` 嵌入加载中 / 高度未知时的占位高度（也是嵌入视图的高度上限）。
+const BASE_EMBED_HEIGHT: f32 = EMBED_HEIGHT_MAX;
+/// 嵌入视图外框线宽（左右/上下各 1px；边框占布局，内容区要额外让出 2px）。
+const BASE_EMBED_BORDER: f32 = 1.0;
 
 /// 普通笔记转写的默认高度（第一版；超出部分在嵌入视图里滚动）。
 const NOTE_EMBED_HEIGHT: f32 = 360.0;
@@ -960,6 +962,9 @@ pub struct EditorView {
     mermaid: MermaidService,
     /// 正文里 `.base` / fenced ```base 的完整视图实体（宿主创建并注入）。
     embedded_bases: HashMap<String, Entity<BaseView>>,
+    /// 嵌入 BaseView 的变更订阅：面板/搜索/行高变化会改变嵌入内容高度，
+    /// 需要让编辑器重新排正文行高（子视图 notify 不会自动重绘父视图）。
+    embedded_base_observations: HashMap<String, Subscription>,
     /// 普通笔记转写：宿主注入的只读 `EditorView`（key = target:line）。
     embedded_notes: HashMap<String, Entity<EditorView>>,
     /// 已点右上角「放大」的转写 key（只影响高度，不改变子视图内容）。
@@ -978,7 +983,12 @@ pub struct EditorView {
     note_embeds_enabled: bool,
     /// 嵌入 key → 对象源码行（`</>` 编辑源码用）。
     embedded_base_lines: std::collections::HashMap<String, usize>,
-    /// 上一帧对象绘制时记录的嵌入矩形（元素局部坐标；本帧 render 摆子实体用）。
+    /// 嵌入矩形（**文档坐标**：元素局部坐标 + `scroll_y`，由 prepaint 写入）。
+    ///
+    /// 本帧 render 用当前 `scroll_y` 减回去摆子实体。这样滚动当帧就能跟手：
+    /// 若像旧实现那样存"带滚动量的上一帧矩形"，子视图会永远落后一帧，拖动时
+    /// 出现滞后和空白。也记录**所有**嵌入对象（不只可见行），滚入视口时无需
+    /// 再等一帧才会有子视图。
     embedded_rects: std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>,
     /// 已发过请求、等待宿主回填的 key（防每帧重复 emit）。
     base_embed_loading: std::collections::HashSet<String>,
@@ -1134,6 +1144,7 @@ impl EditorView {
             // SvgRenderer 只在 worker 线程内构造；这里只传 GPUI 的资产源（bundled fonts）。
             mermaid: MermaidService::new(cx.asset_source().clone()),
             embedded_bases: HashMap::new(),
+            embedded_base_observations: HashMap::new(),
             embedded_notes: HashMap::new(),
             expanded_note_embeds: HashSet::new(),
             embedded_note_rects: std::cell::RefCell::new(HashMap::new()),
@@ -1461,6 +1472,10 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.base_embed_loading.remove(key);
+        // 子视图的面板/筛选/行高变化会改变嵌入高度；观察它并重排正文行高。
+        let observation = cx.observe(&view, |_editor, _view, cx| cx.notify());
+        self.embedded_base_observations
+            .insert(key.to_owned(), observation);
         self.embedded_bases.insert(key.to_owned(), view);
         self.embedded_base_lines.insert(key.to_owned(), line);
         cx.notify();
@@ -1678,9 +1693,41 @@ impl EditorView {
         }
     }
 
-    /// `.base` 嵌入的行高（固定高度：表头 + 最多约 7 行 + 内边距）。
-    const fn base_embed_row_height() -> f32 {
-        BASE_EMBED_HEIGHT + theme::OBJECT_PADDING * 2.0
+    /// 正文对象若是 `.base` 嵌入，返回它的 key（文件目标或内联 YAML 源码）。
+    fn base_embed_key_of_object(&self, object: &menghunote_editor::ObjectBlock) -> Option<String> {
+        match object.kind() {
+            menghunote_editor::ObjectKind::Base => {
+                let block = self.controller.base_block_of(object)?;
+                let content = block.content();
+                self.controller
+                    .source_text()
+                    .get(content.start().get()..content.end().get())
+                    .map(str::to_owned)
+            }
+            menghunote_editor::ObjectKind::Drawing => {
+                let drawing = self.controller.drawing_of(object)?;
+                is_base_embed_target(drawing.target()).then(|| drawing.target().to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    /// 嵌入视图当前的内容高度（未注入时用占位上限）。
+    fn base_embed_height(&self, key: &str, app: &App) -> f32 {
+        self.embedded_bases
+            .get(key)
+            .map_or(BASE_EMBED_HEIGHT, |view| view.read(app).embedded_height())
+    }
+
+    /// 嵌入视图在正文内容区里的实际高度：内容高度 + 上下边框
+    /// （边框占布局，子视图内容区要额外让出 2px，否则最后一行会被边框裁掉）。
+    fn base_embed_content_height(&self, key: &str, app: &App) -> f32 {
+        self.base_embed_height(key, app) + BASE_EMBED_BORDER * 2.0
+    }
+
+    /// `.base` 嵌入的正文行高：对象矩形（内容 + 边框）+ 上下对象内边距。
+    fn base_embed_row_height(&self, key: &str, app: &App) -> f32 {
+        self.base_embed_content_height(key, app) + theme::OBJECT_PADDING * 2.0
     }
 
     // ---- 内嵌画布 Object Block（ADR 0025 后续切片）----
@@ -2195,9 +2242,11 @@ impl EditorView {
     /// 由调用方加上 `bounds.origin`。行高已经等于 `内容高 + 2 × 内边距`，
     /// 所以这里的矩形与 `LayoutFrame` 的行顶/行高几何完全一致。
     /// `viewport_height` 用于把长表格按行裁剪（只 shaping 与视口相交的行）。
+    #[allow(clippy::too_many_arguments)] // 绘制上下文参数多，拆结构会牵动整条调用链。
     pub(crate) fn object_paints(
         &self,
         window: &Window,
+        app: &App,
         frame: &LayoutFrame,
         scroll: f32,
         content_width: f32,
@@ -2225,11 +2274,45 @@ impl EditorView {
                 continue;
             }
             let row = frame.row_of_byte(display_range.start);
+            let left = theme::PAD_X + frame.row_indent(row);
+            let row_top = theme::PAD_Y - scroll + frame.row_top_offset(row);
+            // 子视图 overlay 用**文档坐标**（不含 scroll）记录矩形：滚动当帧 render
+            // 用当前 scroll_y 减回去，子实体就不会落后一帧。这里对可见行之外的
+            // 对象也记录，滚入视口时无需等下一帧 prepaint 再补。
+            let document_top = theme::PAD_Y + frame.row_top_offset(row) + theme::OBJECT_PADDING;
+            match object.kind() {
+                menghunote_editor::ObjectKind::Base => {
+                    if let Some(key) = self.base_embed_key_of_object(object) {
+                        let height = self.base_embed_content_height(&key, app);
+                        self.embedded_rects.borrow_mut().insert(
+                            key,
+                            Bounds::new(
+                                point(px(left), px(document_top)),
+                                size(px(content_width), px(height)),
+                            ),
+                        );
+                    }
+                }
+                menghunote_editor::ObjectKind::Drawing => {
+                    if let Some(drawing) = self.controller.drawing_of(object) {
+                        if is_base_embed_target(drawing.target()) {
+                            let key = drawing.target().to_owned();
+                            let height = self.base_embed_content_height(&key, app);
+                            self.embedded_rects.borrow_mut().insert(
+                                key,
+                                Bounds::new(
+                                    point(px(left), px(document_top)),
+                                    size(px(content_width), px(height)),
+                                ),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
             if row < visible.start || row >= visible.end {
                 continue;
             }
-            let left = theme::PAD_X + frame.row_indent(row);
-            let row_top = theme::PAD_Y - scroll + frame.row_top_offset(row);
             let selected = highlighted.contains(&object.line());
             // 内嵌画布：块矩形铺满整行，预览图只占左侧（`preview_rect`）。
             let mut preview_rect: Option<Bounds<Pixels>> = None;
@@ -2404,12 +2487,12 @@ impl EditorView {
                     } else {
                         // `.base` 嵌入：画只读表格快照（宿主按 BaseEmbedRequested 回填）。
                         if is_base_embed_target(drawing.target()) {
+                            let key = drawing.target().to_owned();
+                            let height = self.base_embed_content_height(&key, app);
                             let rect = Bounds::new(
                                 point(px(left), px(row_top + theme::OBJECT_PADDING)),
-                                size(px(content_width), px(BASE_EMBED_HEIGHT)),
+                                size(px(content_width), px(height)),
                             );
-                            let key = drawing.target().to_owned();
-                            self.embedded_rects.borrow_mut().insert(key.clone(), rect);
                             let label = if self.embedded_bases.contains_key(&key) {
                                 ""
                             } else {
@@ -2497,13 +2580,11 @@ impl EditorView {
                     let source = text
                         .get(content.start().get()..content.end().get())
                         .unwrap_or_default();
+                    let height = self.base_embed_content_height(source, app);
                     let rect = Bounds::new(
                         point(px(left), px(row_top + theme::OBJECT_PADDING)),
-                        size(px(content_width), px(BASE_EMBED_HEIGHT)),
+                        size(px(content_width), px(height)),
                     );
-                    self.embedded_rects
-                        .borrow_mut()
-                        .insert(source.to_owned(), rect);
                     let label = if self.embedded_bases.contains_key(source) {
                         ""
                     } else {
@@ -5320,6 +5401,7 @@ impl EditorView {
         &self,
         window: &Window,
         content_width: f32,
+        app: &App,
     ) -> Vec<super::layout::LineMetric> {
         use menghunote_editor::{BlockKind, MarkdownLineKind};
         use std::collections::HashMap;
@@ -5507,7 +5589,14 @@ impl EditorView {
                                     |mermaid| self.mermaid_row_height(mermaid, content_width),
                                 )
                             }
-                            menghunote_editor::ObjectKind::Base => Self::base_embed_row_height(),
+                            menghunote_editor::ObjectKind::Base => {
+                                self.base_embed_key_of_object(object).map_or(
+                                    BASE_EMBED_HEIGHT
+                                        + BASE_EMBED_BORDER * 2.0
+                                        + theme::OBJECT_PADDING * 2.0,
+                                    |key| self.base_embed_row_height(&key, app),
+                                )
+                            }
                             menghunote_editor::ObjectKind::Drawing => {
                                 self.controller.drawing_of(object).map_or(
                                     theme::OBJECT_PLACEHOLDER_HEIGHT + theme::OBJECT_PADDING * 2.0,
@@ -5518,7 +5607,7 @@ impl EditorView {
                                             self.note_embed_height(&key)
                                                 + theme::OBJECT_PADDING * 2.0
                                         } else if is_base_embed_target(drawing.target()) {
-                                            Self::base_embed_row_height()
+                                            self.base_embed_row_height(drawing.target(), app)
                                         } else {
                                             self.drawing_row_height(drawing, content_width)
                                         }
@@ -10901,21 +10990,43 @@ impl Render for EditorView {
         });
         let scrollbar = self.render_scrollbar();
 
-        // 嵌入的 BaseView 子实体：摆在上一次 object_paints 记录的矩形上。
-        // 坐标是元素局部坐标（与 `LayoutFrame` 行几何同源），直接用 absolute 定位。
+        // 嵌入的 BaseView 子实体：`embedded_rects` 存的是**文档坐标**（见字段说明），
+        // 这里用当前 `scroll_y` 现算本帧位置，滚动当帧就跟手；只渲染与视口相交的
+        // 嵌入，滚出视口的子实体不再白占布局。
+        let embed_scroll = self.scroll_y;
+        let embed_viewport_height = self.shared.viewport().1;
         let embedded_bases: Vec<_> = self
             .embedded_bases
             .iter()
             .filter_map(|(key, view)| {
-                let rect = *self.embedded_rects.borrow().get(key)?;
+                let document_rect = *self.embedded_rects.borrow().get(key)?;
+                let top = document_rect.origin.y - px(embed_scroll);
+                // 高度直接读子视图当前状态：面板/筛选/行高变化后，嵌入框当帧
+                // 就按新高度绘制，不用等下一帧 prepaint 刷新 `embedded_rects`。
+                let height = view.read(cx).embedded_height() + BASE_EMBED_BORDER * 2.0;
+                if top + px(height) <= px(0.0) || top >= px(embed_viewport_height) {
+                    return None;
+                }
+                let rect = Bounds::new(
+                    point(document_rect.origin.x, top),
+                    size(document_rect.size.width, px(height)),
+                );
+                let selector = format!("embedded-base-{key}");
+                let selector_for_id = selector.clone();
                 Some(
                     div()
+                        .id(SharedString::from(selector_for_id))
+                        .debug_selector(move || selector.clone())
                         .absolute()
                         .left(rect.origin.x)
                         .top(rect.origin.y)
                         .w(rect.size.width)
                         .h(rect.size.height)
                         .overflow_hidden()
+                        // 嵌入需要外框，否则与正文连成一片、看不出表格在哪里结束。
+                        .rounded(px(6.0))
+                        .border(px(BASE_EMBED_BORDER))
+                        .border_color(theme::table_border())
                         // 嵌入视图自己处理点击/滚动，不能冒泡成“正文按下”（否则
                         // 宿主会提交编辑并重建编辑器，按钮的 mouse-up 就丢了）。
                         .on_mouse_down(

@@ -1229,7 +1229,7 @@ impl Element for EditorElement {
             (bounds.size.width.as_f32() - theme::PAD_X * 2.0).max(super::layout::MIN_WRAP_WIDTH);
         let content_width = wrap_width;
         // 块级度量（标题字号 / 代码块等宽 / 图片对象行高）：连同文本一起进 `WrapCache` 的键。
-        let metrics = self.view.read(cx).block_metrics(window, content_width);
+        let metrics = self.view.read(cx).block_metrics(window, content_width, cx);
 
         let frame = self.shared.frame(super::shared::WrapRequest {
             text: &text,
@@ -1294,6 +1294,7 @@ impl Element for EditorElement {
         // 图片对象：几何矩形按 LayoutFrame 的行顶/行高算（元素局部坐标，下面再加 origin）。
         let objects_local = self.view.read(cx).object_paints(
             window,
+            cx,
             &frame,
             scroll,
             content_width,
