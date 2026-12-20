@@ -4,7 +4,7 @@
 >
 > 界面改版后重新生成即可；CI 用 `cargo run -p menghunote-guide -- --check` 校验文档是否过期。
 
-适用版本：`0.3.0` · 生成器：`menghunote-guide 0.3.0` · 主题：浅色
+适用版本：`0.4.0` · 生成器：`menghunote-guide 0.4.0` · 主题：浅色
 
 ## 快速上手
 

@@ -244,6 +244,9 @@ GPT 看不到仓库时，简报质量决定决策质量。**必须**包含：
   （教训：早期一次「先提交后验证」的产物随后被下一次提交整体推翻。）
 - **发布点用 annotated tag 标记**（首个：`v0.1-slice6` = 切片 6 真机验收通过的完整闭环）。
   需要回滚、对照或复现时 `git checkout <tag>`；tag 只打"已被真人验过"的状态，不打 WIP。
+- **版本发布同步更新 [`CHANGELOG.md`](CHANGELOG.md)**：按 Keep a Changelog 1.1.0 的
+  Added / Changed / Deprecated / Removed / Fixed / Security 分类与 ISO 8601 日期记录发布日期与
+  更新摘要，版本号遵循 SemVer；`0.4.0` 起每次发布随版本提交一并更新。
 
 ### 3.1 评审材料入库分级（2026-11-22 定）
 
@@ -808,13 +811,15 @@ Lead 在给出"完成"结论前，必须实际执行并贴出结果。
   **33 个未推送提交按主题合并为 8 组语义提交**；历史整理后 `main` = `b926db8`，共 **71 个提交 /
   ahead origin 8**，`origin/main` 仍是祖先、push 快进无需 force；最终 tree 与整理前逐字节一致，
   tag 未移动。
-  **当前版本 `0.3.0`（2026-12-06，lightweight tag `0.3.0` = `a60410a` 已随 `origin/main` 推送）**：`Cargo.toml` `[workspace.package] version` 由
-  `0.2.0` 升为 `0.3.0`，15 个 `menghunote-*` crate 通过 `version.workspace = true` 继承，
-  设置页 About 由 `env!("CARGO_PKG_VERSION")` 读取；Android `versionName` 同步为 `0.3.0`、
-  `versionCode` 为 `2`。`0.2.0` 未移动。仍非生产放行版本。
+  **当前版本 `0.4.0`（2026-12-20，annotated tag `0.4.0`）**：`Cargo.toml` `[workspace.package] version` 由
+  `0.3.0` 升为 `0.4.0`，16 个 `menghunote-*` crate 通过 `version.workspace = true` 继承，
+  设置页 About 由 `env!("CARGO_PKG_VERSION")` 读取（GPUI Kit 版本构建期读 `Cargo.lock`）；
+  Android `versionName` 同步为 `0.4.0`、`versionCode` 为 `3`。`0.3.0`（lightweight `a60410a`）、
+  `0.2.0` 未移动。仍非生产放行版本。发布摘要与后续版本记录见 [`CHANGELOG.md`](CHANGELOG.md)。
   **2026-12-20 第四次整理（未推送段）**：以 `origin/main` = tag `0.3.0`（`a60410a`）为基线，
-  将其后本地提交整理为 **5 组语义提交**（合并 0.13.0 中间升级、关于页版本硬编码修正与文档清理）；
-  当前 `main` 共 **77 个提交 / ahead origin 5**，`origin/main` 仍是祖先、push 快进无需 force。
+  将其后本地提交整理为 **5 组语义提交**（合并 0.13.0 中间升级、关于页版本硬编码修正与文档清理），
+  整理后 `main` 共 77 个提交；随后发布 `0.4.0`（当前 `main` 共 **78 个提交 / ahead origin 6**，
+  `origin/main` 仍是祖先、push 快进无需 force）。
   `target/`（体积很大，本机已超 100G）与本地 vault 不入库；**Lead review 一律看 `git diff`**，提交前必须三绿。
 - 已落盘：[`AGENTS.md`](AGENTS.md)、[`docs/outdated/0000-kickoff.md`](docs/outdated/0000-kickoff.md)、
   [`0001-storage-format.md`](docs/outdated/0001-storage-format.md)（**已作废**）、

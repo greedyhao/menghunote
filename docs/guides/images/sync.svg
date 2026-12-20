@@ -180,7 +180,7 @@
     <text x="452" y="358.6" font-size="12" font-weight="400" text-anchor="middle" fill="#1f2328">同步日志…</text>
     <text x="296" y="394.8" font-size="11" font-weight="400" fill="#59636e">安全指纹</text>
     <text x="296" y="414.4" font-family="Consolas, Cascadia Mono, JetBrains Mono, SFMono-Regular, Menlo, DejaVu Sans Mono, Liberation Mono, monospace" font-size="13" font-weight="400" fill="#1f2328">•••• •••• •••• 8A04</text>
-    <text x="296" y="692.8" font-size="11" font-weight="400" fill="#59636e">版本 0.3.0 · 端到端加密 · relay 只见密文</text>
+    <text x="296" y="692.8" font-size="11" font-weight="400" fill="#59636e">版本 0.4.0 · 端到端加密 · relay 只见密文</text>
   </g>
   <rect x="44.5" y="44.5" width="1023" height="767" rx="8" fill="none" stroke="#d0d7de" stroke-width="1"/>
   <line x1="34" y1="144.5" x2="180" y2="144.5" stroke="#0969da" stroke-width="1" stroke-opacity="0.63"/>
