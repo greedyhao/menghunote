@@ -32,6 +32,7 @@
 //! compiles in isolation.  Replace the stub section with `use gpui::*` when
 //! building inside the full workspace.
 
+use super::text_system::AndroidTextSystem;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
@@ -41,7 +42,6 @@ use gpui::{
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState,
     WindowAppearance, WindowParams,
 };
-use gpui_wgpu::CosmicTextSystem;
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
@@ -156,7 +156,7 @@ struct AndroidPlatformState {
     displays: DisplayList,
 
     // ── text ──────────────────────────────────────────────────────────────────
-    text_system: Arc<CosmicTextSystem>,
+    text_system: Arc<AndroidTextSystem>,
 
     // ── I/O ───────────────────────────────────────────────────────────────────
     clipboard: AndroidClipboard,
@@ -283,8 +283,13 @@ const BUNDLED_EMOJI_FONT: &str = "fonts/NotoColorEmoji.ttf";
 /// The text system still waiting for the bundled emoji font. On the host-driven
 /// path the platform can start before `set_host_activity` has provided an
 /// AssetManager; the font is then loaded when it does.
-static EMOJI_FONT_PENDING: std::sync::Mutex<Option<Arc<CosmicTextSystem>>> =
+static EMOJI_FONT_PENDING: std::sync::Mutex<Option<Arc<AndroidTextSystem>>> =
     std::sync::Mutex::new(None);
+
+/// 设备实际装载的系统主字体族（`/system/fonts/Roboto-Regular.ttf`）。
+/// 既是 `.SystemUIFont` 的解析目标，也是 [`super::text_system`] 回退层
+/// 对缺失桌面比例字体的落点。
+pub(crate) const SYSTEM_FONT_FAMILY: &str = "Roboto";
 
 /// Load the bundled emoji font into a text system that started without an
 /// AssetManager. Called by `set_host_activity` once it has one.
@@ -334,7 +339,9 @@ impl AndroidPlatform {
             AndroidDispatcher::new()
         };
 
-        let text_system = Arc::new(CosmicTextSystem::new("Roboto"));
+        // 外层 `AndroidTextSystem` 负责把桌面/通用字体族映射到本平台装载的真实字体，
+        // 避免官方 GPUI 0.3.0 在解析不到族名时直接 panic（打开应用即闪退的根因）。
+        let text_system = AndroidTextSystem::new(SYSTEM_FONT_FAMILY);
 
         // Load Android system fonts so GPUI's fallback chain can resolve.
         // GPUI tries ".SystemUIFont" → ".ZedMono" → … → "Noto Sans" → "DejaVu Sans" → "Arial".
@@ -511,13 +518,6 @@ impl AndroidPlatform {
     /// Returns the foreground-task executor (ALooper main-thread queue).
     pub fn foreground_executor(&self) -> Arc<AndroidDispatcher> {
         self.state.lock().dispatcher.clone()
-    }
-
-    // ── text system ───────────────────────────────────────────────────────────
-
-    /// Returns the text system.
-    pub fn text_system(&self) -> Arc<CosmicTextSystem> {
-        self.state.lock().text_system.clone()
     }
 
     // ── lifecycle ─────────────────────────────────────────────────────────────
@@ -1071,8 +1071,14 @@ impl AndroidPlatform {
     /// Drain all pending main-thread tasks synchronously.
     ///
     /// Useful in headless tests where there is no real ALooper.
+    ///
+    /// **不能持锁刷新**：GPUI 0.3.0 起 `App::open_window` 是异步任务，首帧
+    /// `window.draw` 就在这个队列里同步执行；绘制/造窗口会回调 `Platform`
+    /// （`text_system()`、`primary_window()` 等）再次锁 `self.state`，持锁会自死锁
+    /// （表现为启动后黑屏、无心跳）。先克隆 `Arc<AndroidDispatcher>` 再释放锁。
     pub fn flush_main_thread_tasks(&self) {
-        self.state.lock().dispatcher.flush_main_thread_tasks();
+        let dispatcher = self.state.lock().dispatcher.clone();
+        dispatcher.flush_main_thread_tasks();
     }
 }
 
@@ -1819,7 +1825,7 @@ mod tests {
     fn text_system_accessible() {
         let p = headless();
         // Just confirm the text system can be retrieved without panicking.
-        let _ts = p.text_system();
+        let _ts = Platform::text_system(&p);
     }
 
     // ── open-URLs callback ────────────────────────────────────────────────────

@@ -352,3 +352,63 @@ P3 长文本 IME 组合输入真机实测、P4 `filesDir` 持久化与真实 vau
   `--target aarch64-apple-ios` 均通过；宿主桌面 `cargo check -p gpui-pre-mobile`
   通过。完整 Android APK 仍需在带 NDK 的构建机复验（本机缺 NDK，android-bridge
   的 C 依赖在 `cargo check` 阶段即失败于缺少 `aarch64-linux-android-clang`）。
+
+## 2026-12-21：官方 GPUI 0.3.0 下 Android 启动闪退修复
+
+**现象**：0.4.0（`gpui-kit 1.0.0` / 官方 `gpui 0.3.0`）APK 在 Android 上打开即退出，
+画面黑屏或直接回到桌面。模拟器 `Medium_Phone_API_35` 复现 logcat：
+
+```
+W/menghunote: gpui::text_system: failed to load font Font { family: "DejaVu Sans Mono", … }
+E/menghunote: PANIC at gpui-0.3.0/src/text_system.rs:629:13:
+failed to resolve font 'DejaVu Sans Mono' or any of the fallbacks:
+.ZedMono, .ZedSans, Helvetica, Segoe UI, Ubuntu, Adwaita Sans, Cantarell, Noto Sans,
+DejaVu Sans, Arial
+```
+
+### 根因 1：GPUI 固定回退链在 Android 上一个族都不存在
+
+`gpui-component 1.0.0` 初始化主题时（`gpui_kit::init` 内 `Theme::change`）探测默认等宽族
+`DejaVu Sans Mono`（非 macOS / Windows 的默认值）。GPUI 0.3.0 的 `resolve_font` 对解析
+不到的族名**直接 panic**，而它的固定回退链（`.ZedMono → .ZedSans → Helvetica → Segoe UI →
+Ubuntu → Adwaita Sans → Cantarell → Noto Sans → DejaVu Sans → Arial`）在 Android 全空：
+`gpui-mobile` 只装载 `/system/fonts` 下的 `Roboto` / `Droid Sans` / `Droid Sans Mono` 等
+真实族名。0.3.0 之前启动路径没有触发这段默认等宽探测，所以只在画布阶段暴露（见 ADR 0037）。
+
+**修复**：新增 `crates/gpui-mobile/src/android/text_system.rs` 的 `AndroidTextSystem` 包装
+`CosmicTextSystem`，仅覆写 `PlatformTextSystem::font_id`，在解析前做族名别名：
+
+- 等宽类（`DejaVu Sans Mono`、`monospace`、`Noto Sans Mono`、`Consolas`、`Menlo`、
+  `Cascadia Mono/Code` 等）→ `Droid Sans Mono`（缺失时退 `Roboto`）；
+- 比例类（`Noto Sans`、`DejaVu Sans`、`Helvetica`、`Arial`、`Segoe UI`、`Ubuntu`、
+  `Adwaita Sans`、`Cantarell`、`Microsoft YaHei UI`）→ `Roboto`。
+
+因此任何未知族都会沿 GPUI 回退链落到 `Helvetica → Roboto` 而非 panic；同时
+`DejaVu Sans Mono` 解析为 `Droid Sans Mono`，而探测用的不存在的族落到 `Roboto`，
+gpui-component 的字体探针会判定默认等宽可用并保留、等宽语义不丢。**不**别名
+`.ZedMono` / `.ZedSans` / `Lilex` / `IBM Plex Sans`（否则探测族与默认等宽解析成同一字体会把
+主题等宽族退成 `.SystemUIFont`）。
+
+### 根因 2：`flush_main_thread_tasks` 持平台状态锁执行队列任务导致首帧自锁
+
+修掉字体后进程不再退出，但停在 `NATIVE_INITIALIZED = true` 后：`android_main` 0% CPU、
+无心跳、画面全黑。官方 GPUI 0.3.0 把 `App::open_window` 改成异步任务，首帧
+`window.draw` 在 `platform.flush_main_thread_tasks()` 里同步执行；而
+`AndroidPlatform::flush_main_thread_tasks` 原来是 `self.state.lock().dispatcher.flush_main_thread_tasks()`，
+执行任务期间一直持有平台 `state` 互斥锁。绘制/建视图回调 `Platform::text_system()` 等方法
+再次请求同一把锁，形成自死锁。
+
+**修复**：先 `let dispatcher = self.state.lock().dispatcher.clone();` 释放锁，再
+`dispatcher.flush_main_thread_tasks();`；同时去掉只被测试使用的 `AndroidPlatform::text_system`
+固有方法，测试改走 `Platform::text_system`。
+
+### 验证（AVD `Medium_Phone_API_35`，`-gpu host` + AMD Vulkan）
+
+- 清空应用数据冷启动：正常显示欢迎页（新建/打开/同步远程仓库三入口），无 panic；
+- 保留已有实例数据启动：直接打开原画布并渲染内容，底部心跳持续
+  （`run_event_loop: heartbeat … init_done=true, active=true`）；
+- logcat 仅剩 `gpui-kit-font-that-is-not-installed` 的探测警告（已由回退链解析到 Roboto，
+  不 panic）与随包 emoji 字体缺失警告；进程稳定存活；
+- 最终签名包 `android/build/out/menghunote-0.4.0-arm64-v8a-signed.apk`
+  （78,394,781 B，SHA-256 `9281422D3E001D860D2066EAACE8D7C581BA4496E695F1DBF4B6A6D517C0691C`）；
+- 模拟器复验通过；荣耀真机待用户复验。

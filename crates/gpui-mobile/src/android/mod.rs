@@ -161,6 +161,7 @@ pub mod keyboard;
 pub mod platform;
 pub mod platform_view;
 mod text_input;
+mod text_system;
 pub mod window;
 
 // ── public re-exports ─────────────────────────────────────────────────────────
